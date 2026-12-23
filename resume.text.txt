@@ -1,0 +1,5 @@
+继续执行 docs/superpowers/plans/2026-12-23-implementation.md，先阅读 docs/superpowers/HANDOFF.md
+ 了解暂停时的真实进度、3 个失败测试、剩余未修审核项和未提交文件边界，按 HANDOFF.md 第 3 节的顺序接着实现、独立审核、提交并推送。注意不要提交或回滚用户原有的 README.md
+、AGENTS.md
+、docs/design.md
+ 和 docs/superpowers/ 下原有未提交改动
