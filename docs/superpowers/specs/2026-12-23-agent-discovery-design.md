@@ -41,8 +41,11 @@ internal/agent/
 
 ### Discoverer 接口
 
+与 design.md §7.1 原有的 `Agent.Probe(ctx) (Caps, error)` **合并为一个方法**（带 candidates），Caps 并入结果：
+
 ```go
 // Discoverer 由适配器实现：报告自己能否被发现、在哪、什么版本、配了哪些模型。
+// dsh 适配器在 Probe 内一并完成 --help 能力位探测，写入 Caps。
 type Discoverer interface {
     // Probe 在候选位置中定位并验证本 CLI；candidates 由注册表声明 + PATH 扫描生成。
     Probe(ctx context.Context, candidates []string) (ProbeResult, error)
@@ -55,6 +58,7 @@ type ProbeResult struct {
     RuntimeOK bool        // 运行时依赖满足（如 Node 版本）
     Status    AgentStatus // available | broken | pending-driver
     Models    []ModelInfo // 该 CLI 配置/可用的模型
+    Caps      Caps        // 能力位；dsh 适配器填写，stub 为零值
     Err       string      // broken 时的错误摘要（不存凭证）
 }
 
@@ -71,8 +75,11 @@ const (
     AgentAvailable     AgentStatus = "available"     // 可执行 + 版本可读
     AgentBroken        AgentStatus = "broken"        // 找到但 --version 失败/超时/解析失败
     AgentPendingDriver AgentStatus = "pending-driver" // 可用但 v1 无适配器，待 M4 接入
+    AgentUninstalled   AgentStatus = "uninstalled"   // 上次扫描到、本次重扫未找到；条目保留供角色页提示
 )
 ```
+
+`uninstalled` 只出现在 agents.json 里（重扫时对消失条目的标记），不会由 Probe 返回。
 
 - stub 适配器是一个通用实现，从注册表条目取参实例化，不是 19 个文件。
 - stub 的 `Run()` 一律返回 `ErrNotSupported`（"该 CLI 的适配器在 M4 ACP 落地后接入"）；Engine 不会把工作派给它，UI 可列出它。
@@ -88,7 +95,7 @@ const (
            - Windows：注册表 HKCU\Environment\Path + HKLM\...\Session Manager\Environment\Path
              （golang.org/x/sys/windows/registry，纯 Go 无 cgo）
            - macOS/Linux：SHELL -lc 'echo $PATH'（超时 3 秒，失败静默跳过）
-        2. 依注册表逐家调 adapter.Probe(ctx, candidates)
+        2. 固定并发度 4 个 worker，并行对注册表各条目调 adapter.Probe(ctx, candidates)
            ├─ 定位可执行文件（dsh / deepseek、claude、codex、gemini…）
            ├─ 跑 --version 解析版本（失败 → status = broken，记录 Err）
            └─ 模型探测（见 3.3）
@@ -102,12 +109,18 @@ const (
 - 扫描页全程可**跳过**：跳过后扫描在后台继续，写完照样落盘，完成后 UI 通知。
 - 扫完 0 家可用：照常进主界面，工作区页顶部提示「未发现任何可用 agent CLI，请检查安装或到设置页手动添加」。
 
-### 3.3 模型探测优先级（每家适配器内部）
+### 3.3 模型探测
+
+**v1 范围**：只有 dsh 做真实模型探测；stub 家族（其余 ~19 家）v1 统一只返回「默认」一项（不解析各家配置——各家格式不一，成本高且它们暂不可运行）。其余各家的真实模型探测（命令面 / 配置文件解析）列为下一步开发计划（见 §8）。
+
+dsh 的模型探测优先级：
 
 1. **命令面**：该 CLI 有 `models` 子命令或 `--list-models` 之类就跑它（5 秒超时；失败不算 overall 失败）。
 2. **配置文件**：只读该 CLI 自己的配置目录（`~/.codex/config.toml`、`~/.claude/settings.json`、`~/.dsh/` 等）。只读、绝不写，跳过疑似凭证字段（apiKey、token 等），不读取不落盘不展示。
 3. **静态清单兜底**：适配器内置该家已知模型清单（`builtin.toml` 每家一段），全部标 `Source: "static"`、`IsDefault: false`；另把探到的默认模型标 `IsDefault: true`。
 4. **全失败**：`Models` 至少含一条 `{ID: "", Name: "默认（跟随 CLI 配置）", IsDefault: true}`，保证「默认模型」选项永远可用。
+
+**去重合并**：命令面 / 配置文件探到的模型与静态清单里同 ID 的条目合并为一条，`Source` 升级为 `probe`；清单不重复列出同一 ID。
 
 配置文件解析失败/字段缺失/编码异常：静默降级到下一优先级，不影响 CLI 本身的 available 状态。
 
@@ -115,6 +128,7 @@ const (
 
 - 按现有设计「路径+版本」缓存。模型清单跟随整体缓存，刷新时对每个 agent 重探（用户可能改过配置而 CLI 未升级）。
 - 不做文件监听；重新打开应用不自动重扫（用缓存），刷新仅手动触发。
+- **条目消失**：重扫时某 agent 未再找到，条目**保留**在 agents.json 并标 `status: "uninstalled"`（不删除）。角色页提示「agent 已卸载」，run 启动校验依据此状态（见 §6）。
 
 ## 4. 数据
 
@@ -151,7 +165,7 @@ const (
       "version": "0.3.0-rc.4",
       "status": "available",
       "driver": "native-dsh",
-      "models": [],
+      "models": [{"id": "", "name": "默认（跟随 CLI 配置）", "isDefault": true, "source": "probe"}],
       "addedBy": "user"
     }
   ]
@@ -159,6 +173,7 @@ const (
 ```
 
 - `manual` 数组与自动扫描结果分开存储；手动条目刷新不清除。手动添加的「验证」= 对该路径运行一次完整 Probe（含模型探测），验证通过才入列表。
+- **id 唯一化**：手动添加的条目若 id 与已有条目冲突，自动加数字后缀（`dsh` → `dsh-2`、`dsh-3`…），保证 agents.json 内所有条目 id 唯一；角色 TOML 用这个唯一 id 绑定。设置页可删除手动条目（删除后引用它的角色按 §6「agent 消失」处理）。
 - 刷新时若自动扫描发现与手动条目同 ID 的 CLI（路径不同），两条都保留，UI 提示疑似重复。
 
 ### 4.2 角色配置（修订 §10.1 TOML）
@@ -204,6 +219,7 @@ Model: [ 默认（跟随 CLI 配置） ▾ ]   （选项随 Agent 切换联动�
 
 - 静态清单来源的模型在 UI 标注「内置清单」，让用户知道这不是从 CLI 读到的。
 - 选 pending-driver 的 agent 时立即提示「待 ACP 适配器（M4）接入」。
+- **模型下拉置灰**：若该 agent 的 `Caps.ModelOverride = false`（不支持选非默认模型），模型下拉置灰，旁边一个 `?` 小按钮，点击显示原因说明（如「该 CLI 版本不支持按轮覆盖模型，将使用其默认配置」）。能力位未知的 agent（stub 家族）模型下拉同样置灰。
 
 ## 6. 错误处理与边界
 
@@ -212,33 +228,41 @@ Model: [ 默认（跟随 CLI 配置） ▾ ]   （选项随 Agent 切换联动�
 | CLI 找到但 `--version` 失败/超时/解析不出 | status = broken，记 Err（"退出码 1" 或 "超时"），列表可见、绑定置灰，可单家重探 |
 | 模型探测全失败 | 至少保留「默认」选项，UI 不阻塞 |
 | 绑定的 agent 重扫后消失 | run 启动前校验：绑定失效的成员标「agent 已卸载」，该 run 拒绝启动并列出受影响成员；角色 TOML 不自动改写 |
+| 绑定的 agent 为 uninstalled / 手动条目被删除 | 同上：run 拒绝启动，列出受影响成员 |
 | 绑定的模型 ID 重扫后不在清单里 | 校验后回退为「默认」并告警；不拒绝启动（模型失效可用默认跑） |
 | stub（待接入）被角色绑定 | 选择时提示；`Run()` 返回 `ErrNotSupported` 兜底 |
 | GUI PATH 差异（终端有、应用没有） | 已通过合并系统级 PATH 缓解；Windows 基本覆盖，macOS/Linux 登录 shell 补齐 |
 | 权限/安全 | 只读不写任何 CLI 配置；跳过疑似凭证字段；不读取、不保存、不展示 Key |
+
+**数据路径**：agents.json 统一放在 `~/.coagents/agents.json`（用户已确认；不随平台数据目录变化）。
 
 ## 7. 对 docs/design.md 的修订清单
 
 实施本设计时同步修订：
 
 1. **§5.1**：扫描范围从"仅 dsh"扩为"注册表 ~20 家可发现、dsh 可驱动"；补充模型发现；补充系统级 PATH 合并。
-2. **§7**：新增 `Discoverer` 接口、`ProbeResult`、`ModelInfo`、`AgentStatus`；新增 stub 适配器说明；§7.3 dsh 适配器补充"Probe 同时产出模型清单"。
-3. **§10.1**：角色 TOML `model` 字段语义明确为下拉选择值，空 = 跟随 CLI 默认。
+2. **§7**：`Agent.Probe` 与新发现逻辑合并为一个带 candidates 的 `Probe(ctx, candidates) (ProbeResult, error)`（Caps 并入 ProbeResult）；新增 `Discoverer` 接口、`ModelInfo`、`AgentStatus`（available / broken / pending-driver / uninstalled）；新增 stub 适配器说明；§7.3 dsh 适配器补充"Probe 同时产出模型清单"。
+3. **§10.1**：角色 TOML 改用 `[role]` 表格式（与规格 §4.2 一致）；`model` 字段语义明确为下拉选择值，空 = 跟随 CLI 默认。
 4. **§13**：设置页增加 Agent 区块（列表/重扫/手动添加）；工作区页增加默认 agent 选择与刷新按钮；新增首启扫描页。
 5. **§14**：数据目录新增 `agents.json`（全局 agent 清单与模型缓存）。
 6. **§16 待定项**：新增第 9 条——各家 CLI 模型清单的具体探测方式（命令面/配置文件路径/静态清单内容）需逐家在实现期校准（与现有第 8 条 dsh 命令面校准同类）。
+7. **README**：正文与路线图同步——"自动发现"扩为 20 家可发现列表（仅 dsh 可驱动），角色页支持 agent + 模型两级选择。
 
 ## 8. 里程碑归属
 
-- **M1**：Discoverer 接口 + registry + dsh 适配器 Probe（含模型探测）+ scan.go + agents.json 读写 + coagents-cli 扫描子命令。
+- **M1**：Discoverer 接口（合并后的 Probe）+ registry + dsh 适配器 Probe（含模型探测，v1 唯一做真实模型探测的适配器）+ scan.go（4 worker 并行）+ agents.json 读写 + coagents-cli 扫描子命令。
+- **下一步（M1 后待排期）**：为 stub 家族逐家实现真实模型探测（命令面 / 配置文件解析 / 静态清单内容校准）——与 §16 待定项第 9 条联动。
 - **M3**（v1 UI）：首启扫描页、设置页 Agent 区块、工作区默认 agent 下拉 + 刷新、角色页 agent + 模型联动选择。
 - **M4**：stub-acp 家族转正为 ACP 适配器；发现层零改动。
 
 ## 9. 测试要点
 
 - `scan.go`：候选路径去重、超时（可用假慢 CLI 脚本）、0 家可用提示。
+- `scan.go`：4 worker 并发正确性（无竞态、结果顺序与注册表一致）、uninstalled 标记保留。
 - dsh Probe：`--version` 解析、`--help` 能力位、模型探测四级降级。
+- 模型去重：probe 与 static 同 ID 合并、Source 升级。
 - stub Probe：按注册表条目定位、pending-driver 状态、`Run()` 返回 ErrNotSupported。
-- agents.json：读写 round-trip、手动条目不被刷新清除、同 ID 疑似重复提示。
+- agents.json：读写 round-trip、手动条目不被刷新清除、手动条目 id 后缀唯一化、手动条目可删除。
 - 角色绑定校验：agent 消失拒启动、模型失效回退默认。
+- 模型覆盖能力位：Caps.ModelOverride=false 时模型下拉置灰与原因提示。
 - Windows：注册表 PATH 读取（HKCU/HKLM）、长路径、`.cmd` shim 处理。
