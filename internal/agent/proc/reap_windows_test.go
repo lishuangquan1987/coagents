@@ -1,4 +1,4 @@
-//go:build windows
+﻿//go:build windows
 
 package proc_test
 
@@ -34,7 +34,7 @@ func TestGrandchildProcessReapedTargetOS(t *testing.T) {
 	if len(pids) < 2 {
 		t.Fatalf("expected parent and grandchild PIDs, got %v", pids)
 	}
-	grandchild := pids[0]
+	grandchild := pids[len(pids)-1]
 	if !proc.ProcessAliveForTest(grandchild) {
 		t.Fatalf("grandchild %d was not alive before cancel", grandchild)
 	}

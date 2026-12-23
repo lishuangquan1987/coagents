@@ -1,4 +1,4 @@
-//go:build darwin
+﻿//go:build darwin
 
 package proc_test
 
@@ -42,8 +42,8 @@ func TestGrandchildProcessReapedTargetOS(t *testing.T) {
 	if err := ex.Cancel(); err != nil {
 		t.Fatalf("Cancel failed on macOS process group: %v", err)
 	}
-	if proc.ProcessAliveForTest(pids[0]) {
-		t.Fatalf("grandchild %d still alive after macOS process group cancel", pids[0])
+	if proc.ProcessAliveForTest(pids[len(pids)-1]) {
+		t.Fatalf("grandchild %d still alive after macOS process group cancel", pids[len(pids)-1])
 	}
 	// macOS 上无法对脱离进程组的远程/daemon 副作用提供完整可观测范围，StopFacts 必须保守不证完全停止。
 	if facts := ex.StopFacts(); facts.ProvenStopped() {

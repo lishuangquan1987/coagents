@@ -1,4 +1,4 @@
-//go:build linux
+﻿//go:build linux
 
 package proc_test
 
@@ -36,8 +36,8 @@ func TestGrandchildProcessReapedTargetOS(t *testing.T) {
 	if err := ex.Cancel(); err != nil {
 		t.Fatalf("Cancel failed on Linux process group: %v", err)
 	}
-	if proc.ProcessAliveForTest(pids[0]) {
-		t.Fatalf("grandchild %d still alive after Linux process group SIGKILL", pids[0])
+	if proc.ProcessAliveForTest(pids[len(pids)-1]) {
+		t.Fatalf("grandchild %d still alive after Linux process group SIGKILL", pids[len(pids)-1])
 	}
 	if facts := ex.StopFacts(); facts.ProvenStopped() {
 		t.Fatal("process reap alone must not prove tool/effect stopped")
