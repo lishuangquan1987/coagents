@@ -1,11 +1,12 @@
 # Coagents 设计文档
 
-> 状态：Draft v0.1 · 2026-12-23
+> 状态：Draft v0.2 · 2026-12-23
 > 范围：本地优先的多角色编程智能体编排台。本文汇总立项讨论的结论；标 **待定** 的部分见 §16。
+> 变更：v0.2 — 角色支持多成员（一个角色可由多个智能体实例共同承担）；新增可配置的自动合并策略。
 
 ## 1. 一句话
 
-**Coagents 是本地优先的多角色编程智能体编排台**：不登录、不注册，打开一个 Git 工作区，自动发现本机已装好的编程 Agent CLI，用三个内置角色（需求分析师 / 代码编写者 / 代码审核者）组队并行完成任务；审查不合格就带着意见打回给编写者重做，直到通过或达到轮次上限交还给人。
+**Coagents 是本地优先的多角色编程智能体编排台**：不登录、不注册，打开一个 Git 工作区，自动发现本机已装好的编程 Agent CLI，用三个内置角色（需求分析师 / 代码编写者 / 代码审核者）组队并行完成任务；一个角色可以由多个智能体成员共同承担（例如两个写代码成员各领一个工作包）；审查不合格就带着意见打回给对应成员续改，通过后自动合并到 mission 分支（合并策略可配置为手动），直到通过或达到轮次上限交还给人。
 
 ## 2. 背景与定位
 
@@ -22,18 +23,20 @@ Coagents 的四个差异点：
 
 1. **零账号**：打开即用，不登录、不注册、无云端；凭证完全沿用各 CLI 自己的配置。
 2. **单二进制桌面应用**：纯 Go UI（mygo-antdesign）+ 内置编排引擎，三端一致。
-3. **角色即配置**：内置三角色开箱可用，提示词、沙箱、输出 schema 全部可改，支持自定义角色。
-4. **闭环而非流水线**：审查失败不是“报告给你”，而是自动带意见回到写代码的同一会话续改。
+3. **角色即配置，角色可由多个成员承担**：内置三角色开箱可用，提示词、沙箱、输出 schema 全部可改，支持自定义角色；一个角色可配 N 个成员（各自的会话 / worktree / 可选不同 CLI 与模型），写代码角色可以由多个智能体并行认领工作包。
+4. **闭环 + 可配置的自动合并**：审查失败不是“报告给你”，而是自动带意见回到写代码成员的同一会话续改；审查通过后按 `[merge]` 配置自动合入 mission 分支（默认 `work = "auto"`，可改 `manual`；回主分支默认仍需人点）。
 
 ## 3. 产品原则
 
 1. **本地优先、无账号**：所有状态落盘本机；不转售模型、不存 API Key、不读 CLI 凭证文件。
 2. **角色是配置，轮次是状态**：角色是可编辑的声明（TOML）；run / step / 轮次是持久化状态。
 3. **用 agent 已经配好的模型**：默认不传模型参数，走 CLI 默认配置；按角色覆盖模型是可选能力（能力位允许时）。
-4. **审查不通过 = 打回同一个人**：resume 同一会话续改，它记得自己写过什么。
-5. **并行从 v1 开始，隔离靠 git worktree**，不靠提示词里写“请不要改同一个文件”。
-6. **可审计**：任务、每轮提示词、事件流、退出码、判定结果全部留档，可回放。
-7. **不自建智能体**：不自带模型、不自带 agent 循环，只做编排与呈现。
+4. **审查不通过 = 打回同一个成员**：resume 同一会话续改，它记得自己写过什么。
+5. **角色可以由多个成员共同承担**：一个角色是一份职责声明，可配 N 个成员（各自 agent / 会话 / worktree）；写角色按工作包分发，审角色按分片出结论后由引擎合并。
+6. **并行从 v1 开始，隔离靠 git worktree**，不靠提示词里写“请不要改同一个文件”。
+7. **合并可配置**：工作包 → mission 默认自动（`work = "auto"`），也可切手动；mission → 工作区主分支默认手动（`main = "manual"`）。
+8. **可审计**：任务、每轮提示词、事件流、退出码、判定结果、每次合并全部留档，可回放。
+9. **不自建智能体**：不自带模型、不自带 agent 循环，只做编排与呈现。
 
 v1 明确不做（Non-goals）：云托管、多人成员/权限/审批流、移动端、远程执行、远程 agent（A2A）、非 Git 工作区的并行、提示词市场。
 
@@ -43,11 +46,12 @@ v1 明确不做（Non-goals）：云托管、多人成员/权限/审批流、移
 | --- | --- |
 | Workspace 工作区 | 用户打开的一个 Git 仓库目录 |
 | Agent CLI | 本机可执行的编程智能体后端（v1：DeepSeek Harness；后续 ACP 系） |
-| Role 角色 | 一份可编辑的角色声明：提示词 + 沙箱策略 + 输出 schema + 可选 agent/模型 |
+| Role 角色 | 一份可编辑的职责声明：提示词 + 沙箱策略 + 输出 schema + 可选 agent/模型；可包含多个 Member |
+| Member 成员 | 角色下的一个智能体实例：独立会话、独立 worktree（写角色）、独立 outbox、可选独立 agent/模型；一个角色至少 1 个成员，不配置即隐含 1 个（id 同角色 id） |
 | Run | 一次任务执行，从用户提交到验收/失败/取消 |
-| Step / Turn | 某个角色的一轮执行 |
-| Session | 后端自己的会话 id（dsh `sessionId` / ACP `sessionId`），记忆载体 |
-| Worktree | 每个写角色独占的 Git 工作树 + 分支，隔离载体 |
+| Step / Turn | 某个角色的**某个成员**的一轮执行 |
+| Session | 后端自己的会话 id（dsh `sessionId` / ACP `sessionId`），记忆载体，按成员独立 |
+| Worktree | 每个写成员独占的 Git 工作树 + 分支，隔离载体 |
 | Handoff | 角色之间交换文件的目录（spec / review / verdict / report） |
 | Caps | 适配器探测出的能力位 |
 
@@ -77,6 +81,8 @@ v1 明确不做（Non-goals）：云托管、多人成员/权限/审批流、移
 
 （“主 Agent”与“需求分析师”当前合为一个角色；是否拆成两个见 §16 待定。）
 
+**每个角色默认 1 个成员，可增删成员**：成员是调度单位（见 §10.4）。例如给 `coder` 加两个成员 `coder-1`、`coder-2`（可分别绑定不同 agent / 模型），拆解出的两个工作包就会分给两个智能体并行完成；`reviewer` 也可以有多个成员，各审一部分后由引擎合并结论。
+
 ### 5.4 一轮任务的主流程
 
 ```mermaid
@@ -84,37 +90,43 @@ sequenceDiagram
     participant U as 用户
     participant E as Engine
     participant A as 需求分析师
-    participant C as 代码编写者
-    participant R as 代码审核者
+    participant C as 代码编写者·成员 1..n
+    participant R as 代码审核者·成员 1..n
 
     U->>E: 提交任务
     E->>A: 澄清 + 输出 questions.json / spec.md
     A-->>E: 有问题 → UI 呈现给用户，回答后继续
     E->>A: 冻结 spec，拆解工作包（文件所有权、依赖）
-    E->>C: 并行启动各工作包（各自 worktree）
-    C-->>E: commit + report.md
-    E->>R: 审该 commit（detached worktree 快照，只读）
-    R-->>E: review.json（pass / fail + issues）
-    alt fail 且轮次 ≤ maxRounds
-        E->>C: resume 同会话 + 指明 issue 编号，续改
-    else pass
-        E->>A: 终验（逐条 AC 对照 verdict.json）
-        A-->>E: verdict
-        E->>U: 待验收：diff / 合并 / 打回
+    loop 每个工作包（可并行，按成员空闲分配）
+        E->>C: 分给某个 coder 成员（各自 worktree / 会话）
+        C-->>E: commit + report.md
+        E->>R: 审该 commit（detached worktree 快照，只读）
+        R-->>E: review（pass / fail + issues）
+        alt fail 且轮次 ≤ maxRounds
+            E->>C: resume 该成员同会话 + 指明 issue 编号，续改
+        else pass
+            E->>E: 按 [merge].work 合并到 mission（默认 auto）；冲突 → needs-human
+        end
     end
+    E->>A: 终验（逐条 AC 对照 verdict.json）
+    A-->>E: verdict
+    E->>U: 待验收：diff / 合并主分支 / 打回
 ```
 
 要点：
 
 - **需求不明确时由分析师提问**，问题结构化（`questions.json`），由 UI 询问用户，而不是分析师自问自答。
 - **拆解必须声明文件所有权**（每工作包 owns 哪些路径）；引擎检查重叠，重叠的工作包排队串行，不并行。
+- **工作包分给成员**：同一角色有多个 coder 成员时，引擎按「依赖就绪 + 文件不重叠 + 成员空闲」把工作包派给成员，一个成员同一时刻只做一个工作包；plan 可选指定 `assignee`，否则按成员顺序轮转。成员数是 1 就退化为串行。
+- **多审员分片**：reviewer 有多个成员时按工作包或 AC 分片分配，各出各的 `review.json`，引擎汇总成 `reviews.json`；任一 blocker 即 fail。
 - **审查对象是 commit 快照**（`base...head`），不是工作区未提交改动。
-- **打回 = resume 写者的同一个会话**：保留它“为什么这么写”的上下文。每条 issue 有 id，打回提示只需引用“处理 B-1、M-2”。
-- **超限交人**：同一任务打回超过 `maxRounds`（默认 3）仍未通过，run 进入 `needs-human`，由用户决定继续、改需求或放弃。
+- **打回 = resume 该写成员的同一个会话**：保留它“为什么这么写”的上下文。每条 issue 有 id，打回提示只需引用“处理 B-1、M-2”。
+- **通过即按配置合并**：审查无 blocker 后，`[merge].work = "auto"`（默认）由引擎把该成员分支 `--no-ff` 合入 mission 分支；冲突或改动越出 owns 范围 → 停下标 `needs-human`。`manual` 则进“待验收”等用户点。
+- **超限交人**：同一工作包打回超过 `maxRounds`（默认 3）仍未通过，run 进入 `needs-human`，由用户决定继续、改需求或放弃。
 
 ### 5.5 运行页动作
 
-暂停/取消（终止当前子进程）、手动打回（不必等判定）、手动通过、合并到 mission 分支、查看 diff、查看某角色完整事件流。headless 模式下不能中途插话，取消后重跑或 resume 是可行路径（见 §14 风险）。
+暂停/取消（终止各成员当前子进程）、手动打回（不必等判定）、手动通过、手动合并（`work = "manual"` 时）、合并到主分支（`main = "manual"` 时需人点）、查看 diff、查看某成员完整事件流。headless 模式下不能中途插话，取消后重跑或 resume 是可行路径（见 §14 风险）。
 
 ## 6. 系统架构
 
@@ -171,8 +183,9 @@ internal/verdict/        # review / verdict schema 与校验
 ### 6.3 并发模型
 
 - 每个 Step 一个 goroutine；所有状态迁移只在 Engine 单线程循环里发生（channel 收事件、定时器、UI 命令）。
-- 每角色同一时刻只允许一个 in-flight 的 Step（per-session 互斥锁）；不同角色可并行。
-- 每个 worktree 同一时刻只允许一个写者；只读审查可并发。
+- **每成员同一时刻只允许一个 in-flight 的 Step**（per-member 互斥锁）；同角色不同成员可并行，不同角色可并行。
+- 每个 worktree 同一时刻只允许一个写者；只读审查可并发（各自 detached worktree 互不影响）。
+- 成员间不共享会话与内存，只通过 handoff 文件交互。
 - 事件总线：Engine →（channel）→ UI 主线程；MyGo 信号是否允许跨 goroutine 写入需实测，不允许就由 UI 自己维护接收循环（§16）。
 
 ## 7. Agent CLI 抽象接口
@@ -193,7 +206,8 @@ type Agent interface {
 
 type Request struct {
     SessionID string        // 空 = 新会话；非空 = resume（Cwd 必须与创建时一致）
-    Cwd       string        // 工作目录（某个 worktree）
+    MemberID  string        // 角色成员 id（会话、worktree、outbox 归属）
+    Cwd       string        // 工作目录（该成员自己的 worktree）
     Prompt    string        // 本轮用户/引擎消息
     Role      RoleSpec      // 角色提示词与策略（适配器决定怎么注入）
     Schema    json.RawMessage // 可选：结构化输出 JSON Schema
@@ -275,37 +289,50 @@ type Event struct {
 
 ### 8.2 sessionId 与 cwd 成对存档
 
-- run 记录里每个 Step 存 `{roleId, agent, sessionId, cwd, promptHash, round}`。
-- resume 必须原 cwd；角色工作目录一经创建不移动。若用户移动了工作区目录，可续跑能力失效，需冷启动并提示。
-- 同一 session 同时只允许一个进程（dsh 会拒绝；我们自己也加互斥锁）。
+- run 记录里每个 Step 存 `{roleId, memberId, agent, sessionId, cwd, promptHash, round}`。
+- 每个**成员**一条独立 session，互不共享；同角色不同成员之间不 resume 对方会话。
+- resume 必须原 cwd；成员工作目录一经创建不移动。若用户移动了工作区目录，可续跑能力失效，需冷启动并提示。
+- 同一 session 同时只允许一个进程（dsh 会拒绝；我们自己也加 per-member 互斥锁）。
 - 未知/过期 sessionId（resume 失败）→ 记录告警，自动降级冷启动并注入 handoff 摘要。
 
 ### 8.3 handoff 的落点与同步
 
 - **权威副本**在 `~/.coagents/runs/<run-id>/handoff/`。
-- 每个 Step 开始前，Engine 把当前需要的文件**复制进该 Step 的 cwd**：`<worktree>/.coagents/handoff/`（只读语义）与 `<worktree>/.coagents/outbox/`（该角色写产出）。这样不依赖沙箱是否允许读工作区之外的路径。
-- 角色只读 `handoff/`、只写 `outbox/<role>.md|json`；Step 结束后 Engine 收集 `outbox` 回权威目录，按文件名校验（如 `review.json` 必须过 schema）。
+- 每个 Step 开始前，Engine 把当前需要的文件**复制进该 Step 的 cwd**：`<worktree>/.coagents/handoff/`（只读语义）与 `<worktree>/.coagents/outbox/<memberId>/`（该成员写产出）。这样不依赖沙箱是否允许读工作区之外的路径。
+- 成员只读 `handoff/`、只写 `outbox/<memberId>/` 下白名单内的固定文件名（`report.md` / `review.json` / `verdict.json` 等）；这样多个成员并存时产出不互相覆盖。
+- Step 结束后 Engine 收集 `outbox/<memberId>/` 回权威目录 `handoff/members/<memberId>/`，按文件名校验（如 `review.json` 必须过 schema）。
 - `.coagents/` 通过 `.git/info/exclude` 排除，不污染提交。
 
 ### 8.4 文件契约
 
-| 文件 | 产出者 | 消费方 | 格式 |
+| 文件（相对成员 outbox / handoff） | 产出者 | 消费方 | 格式 |
 | --- | --- | --- | --- |
 | `spec.md` | analyst | 全部 | Markdown：目标 / 非目标 / AC-1..n / 风险 / 约束 |
 | `questions.json` | analyst | 用户（UI） | `{"questions":[{"id","text","options"?,"blocking":bool}]}` |
-| `plan.json` | analyst | Engine、coder | 工作包：id / 目标 / owns 路径 / 依赖 / 验收点 |
-| `report.md` | coder | reviewer、analyst | 改动摘要、验证方式、未决问题 |
-| `review.json` | reviewer | Engine、coder | 见 §11 |
+| `plan.json` | analyst | Engine、coder 成员 | 工作包：id / 目标 / owns 路径 / 依赖 / 验收点 / `assignee`? |
+| `report.md` | coder 成员（各自） | reviewer、analyst | 改动摘要、验证方式、未决问题；落到 `handoff/members/<memberId>/report.md` |
+| `review.json` | reviewer 成员（各自） | Engine、对应 coder 成员 | 见 §11；引擎汇总为 `handoff/reviews.json` |
 | `verdict.json` | analyst | Engine/UI | 逐条 AC 的通过/未通过核对 |
-| `notes.md` | 任意 | 后续轮次 | 硬事实（约定、坑），防止会话丢失后失忆 |
+| `notes.md` | 任意成员 | 后续轮次 | 硬事实（约定、坑），防止会话丢失后失忆 |
 
 ## 9. 隔离：worktree 管理
 
 - 每个 run 一个 mission 分支：`coagents/<run-id>`（从工作区当前 HEAD 拉出）。
-- 每个写角色一个孤立 worktree + 分支：`coagents/<run-id>/<role>`，路径 `<repo>/.coagents/worktrees/<run-id>/<role>`。
-- 审查在**detached worktree** 上签出目标 commit（`git worktree add --detach`），从文件系统层面保证审的是快照而非半成品。
-- 合并：Engine 把通过的工作包分支合到 mission 分支（`--no-ff`）；冲突 → `needs-human`，附冲突文件列表，不搞“自动重试三次”。是否自动合并到用户主分支由用户点。
-- 清理：run 完成/删除后 `git worktree remove --force` + 分支按保留策略清理（默认保留 mission 分支，删除角色分支）。
+- 每个**写成员**一个孤立 worktree + 分支：`coagents/<run-id>/<memberId>`，路径 `<repo>/.coagents/worktrees/<run-id>/<memberId>`。一个角色多个成员时，就是多个 worktree 并行。
+- 审查在**detached worktree** 上签出目标 commit（`git worktree add --detach`），从文件系统层面保证审的是快照而非半成品；多个审员各签各的，互不影响。
+- 合并策略（工作区级 `[merge]` 配置，run 启动前可在 UI 改）：
+
+```toml
+[merge]
+work = "auto"     # auto（默认）| manual：审查通过的成员分支 → mission 分支
+main = "manual"   # manual（默认）| auto：mission 分支 → 工作区当前分支
+```
+
+  - `work = "auto"`：审查无 blocker（且引擎确认改动未越出 owns 范围）即由引擎 `git merge --no-ff` 合入 mission。**冲突不自动解**：停在该工作包，标 `needs-human`，附冲突文件列表。
+  - `work = "manual"`：通过的分支进“待验收”，用户点合并才进 mission。
+  - `main = "manual"`：终验通过后由用户决定是否把 mission 合回工作区主分支（工作区脏或当前分支不是 mission 起点时直接拒绝并说明）。
+  - 每次合并（含失败）追加一条 `merge` 事件到 `events.jsonl`：源分支、目标分支、commit、结果。
+- 清理：run 完成/删除后 `git worktree remove --force` + 分支按保留策略清理（默认保留 mission 分支，删除成员分支）。
 - 边界：Windows 长路径、CRLF 自动换行（仓库级 `.gitattributes` 建议）、符号链接。非 Git 工作区无隔离（§5.2 降级）。
 
 ## 10. 角色系统
@@ -327,6 +354,16 @@ owns = ["outbox/review.json"]  # 允许产出的文件白名单
 prompt = '''
 你是代码审核者。只读，不改文件。...
 '''
+
+# 成员：不写则隐含 1 个（id 同角色 id）
+[[member]]
+id = "coder-1"
+# agent = ""                  # 可覆盖角色/工作区的默认 agent
+# model = ""                  # 可覆盖，空 = agent 默认模型
+
+[[member]]
+id = "coder-2"
+agent = "codex"               # 例：同一角色不同成员绑不同 CLI
 ```
 
 ### 10.2 内置、覆盖与版本
@@ -357,6 +394,17 @@ prompt = '''
 - 只提**可执行**的问题，标 blocker / major / minor，带文件与行号；blocker 才触发打回，major/minor 默认不阻塞。
 - 给出 `review.json`，不改代码、不给整段重写建议。
 
+### 10.4 多成员（Members）
+
+- **成员是调度单位**：独立 session、独立 worktree（写角色）、独立 `outbox/<memberId>/`、独立并发锁（同成员串行，跨成员并行）。
+- **成员可以不同 agent / 模型**：TOML `[[member]]` 逐项覆盖；同一角色混编（如 coder-1 用 dsh、coder-2 用 ACP 系 CLI）是 v1.5 之后的自然用法，v1 先支持同一 CLI 的多个实例。
+- **工作分配**：
+  - `coder` 成员：领取 `plan.json` 的工作包；一个成员同时只做一个；依赖未就绪或文件与在跑工作包重叠时排队；`assignee` 可指定成员。
+  - `reviewer` 成员：按工作包或 AC 分片审；引擎汇总 `reviews.json`，任一 blocker → 该工作包 fail。
+  - `analyst` 成员：默认 1 个（多成员会导致 spec 分裂，不推荐）；确需多成员时只有第一个可写 `spec.md` / `plan.json`。
+- **成员之间不共享记忆**：不互相 resume 会话；交流只走 handoff 与 `notes.md`。
+- 约束：一个角色建议 ≤ 8 个成员（UI 软限制）；成员 id 在角色内唯一、全局 `memberId` 为 `<role>.<member>` 形式（如 `coder.coder-1`），分支名与目录名用它，避免两个角色各有一个 `1` 号。
+
 ## 11. 判定与验收 schema
 
 `review.json`：
@@ -382,9 +430,10 @@ prompt = '''
 
 规则：
 
-- `verdict` 只取 `pass` / `fail`；`issues[].id` 在本次 run 内唯一（`B-`/`M-`/`m-` 前缀），打回提示只引用 id。
+- `verdict` 只取 `pass` / `fail`；`issues[].id` 在**成员内**唯一（`B-`/`M-`/`m-` 前缀），引擎汇总到 `reviews.json` 时加成员前缀（`coder.coder-1~B-1`），打回提示只引用汇总后的 id。
 - 引擎校验：JSON 语法 → 字段齐全 → id 唯一 → `fail` 至少有一个 blocker（否则按 `pass` 处理并记一条告警）。
 - 校验失败：用同一 session 请它「只重发合法 JSON」（一次）；仍失败按 `fail` 处理且 `needs-human`。
+- 多审员：任一成员给出 blocker 即该工作包 fail；`reviews.json` 保留每个成员原始判定与合并结论，便于追溯。
 - `verdict.json`：`{"items":[{"ac":"AC-1","pass":true,"evidence":"..."}],"overall":"pass|fail"}`。
 
 ## 12. 协议选型
@@ -405,8 +454,8 @@ prompt = '''
 - 技术约束：mygo-antdesign v2 是 MyGo 桌面控件库（保留模式 + 信号），**不是 Web**；要求 Go 1.27.5+、MyGo v1（当前 beta）；v2 仍是 rc，API 可能在正式版前变；Linux 需要 X11/Wayland 库与 CJK 字体；沙箱无显示器，窗口只能在用户本机验证。
 - 页面：
   1. **工作区**：最近工作区 + 选择目录；不登录。
-  2. **角色**：内置三个 + 自定义；启用/停用、agent 绑定、提示词编辑（已修改/恢复默认）、schema 选择。
-  3. **运行**：每角色一列的时间线卡片（状态、轮次、当前工具、思考/文本摘要）；顶部 run 状态与轮次；底部动作（暂停/取消/打回/通过/合并）；右侧抽屉看 review 问题单与 diff。
+  2. **角色**：内置三个 + 自定义；启用/停用、agent 绑定、**成员列表**（增删成员、每成员可覆盖 agent/模型）、提示词编辑（已修改/恢复默认）、schema 选择。
+  3. **运行**：**每成员**一列的时间线卡片（状态、轮次、当前工作包、当前工具、思考/文本摘要）；顶部 run 状态与轮次；底部动作（暂停/取消/打回/通过/手动合并/合并主分支）；右侧抽屉看 review 问题单与 diff；合并策略开关（`.work` / `.main`）。
   4. **设置**：agent 探测结果、版本、重新探测；数据目录；语言。
 - 线程：Engine 的事件经 channel 交 UI；**MyGo 信号能否跨 goroutine 写入待实测**，不确定就由一个 UI 收件循环统一写。
 - 长列表用虚拟滚动；diff 先做 unify 文本着色，后续再做双栏。
@@ -441,9 +490,9 @@ runs/<run-id>/
 | --- | --- |
 | **M0** | 设计文档、仓库骨架、许可证（本次） |
 | **M1** | `Agent` 接口 + Caps + dsh 原生适配器 + 探测；`coagents-cli` 串行跑通一轮；run 记录与事件流 |
-| **M2** | worktree 隔离；三角色 + 判定 schema + 打回 resume；`maxRounds`；needs-human |
-| **M3** | **v1 发布**：并行工作包 + 只读快照审查 + 桌面 UI（工作区/角色/运行）+ 角色编辑与覆盖 |
-| **M4** | ACP 客户端适配器；接入至少一家 ACP CLI；dsh 双通道对比实测 |
+| **M2** | worktree 隔离；三角色（每角色单成员）+ 多成员调度骨架（worktree/会话/outbox 按成员分）；判定 schema + 打回 resume；`maxRounds`；needs-human |
+| **M3** | **v1 发布**：多成员并行工作包 + 只读快照审查 + 可配置自动合并（`work` 默认 auto，`main` 默认 manual）+ 桌面 UI（工作区/角色/成员/运行）+ 角色与成员编辑、覆盖 |
+| **M4** | ACP 客户端适配器；接入至少一家 ACP CLI；同角色跨 CLI 混编；dsh 双通道对比实测 |
 | **M5** | 三端打包、i18n、token/耗时显示、清理策略、崩溃恢复细化 |
 
 ## 16. 待定与风险
@@ -453,10 +502,13 @@ runs/<run-id>/
 1. **名称**：当前仓库用 `coagents`；备选 `Dramatis`。若更名只需改 README 与远程仓库名。
 2. **角色 1 的语义**：现在“主 Agent / 需求分析师”合为一个角色。要不要拆成“主 Agent（编排与终验）”+“需求分析师（澄清与 spec）”两个角色？
 3. `maxRounds` 默认 3 是否合适；blocker 之外的 major 是否也该触发打回。
-4. 合并策略：v1 是默认“用户点合并”，还是允许“通过即自动合 mission 分支”。
-5. 内置角色提示词用中文写还是英文写（或双语模板）。
-6. mygo-antdesign v2 / MyGo v1 beta 的信号跨 goroutine 行为；若不可用，UI 的收件循环方案。
-7. dsh 本机实际命令面（`dsh --profile headless` 还是 `deepseek exec`）与版本——需要用户本机 `--help` 输出校准适配器。
+4. **多成员默认值**：内置 `coder` 默认配 1 个成员（用户按需加），还是出厂就 2 个？单角色成员上限暂定 8，是否合适？
+5. **自动合并的触发点**：当前设计是“审查无 blocker 即按 `work` 合入 mission”，`main` 才等终验通过并需人点；是否要改成终验通过后才合 mission？
+6. 内置角色提示词用中文写还是英文写（或双语模板）。
+7. mygo-antdesign v2 / MyGo v1 beta 的信号跨 goroutine 行为；若不可用，UI 的收件循环方案。
+8. dsh 本机实际命令面（`dsh --profile headless` 还是 `deepseek exec`）与版本——需要用户本机 `--help` 输出校准适配器。
+
+> 已定：合并策略可配置（v0.2 起不再作为待定项），见 §9。
 
 **风险**
 
