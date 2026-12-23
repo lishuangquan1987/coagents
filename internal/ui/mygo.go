@@ -485,3 +485,512 @@ func RunDesktopApp(title string, controller *Controller) error {
 	})
 	return mygo.App.Run()
 }
+
+// M3Actions 汇总 M3 群聊桌面视图的控件回调（供 RenderM3Desktop 纯渲染使用）。
+type M3Actions struct {
+	OpenWorkspace  func(path string)
+	NewSession     func()
+	SelectRole     func(role string)
+	SelectModel    func(model string)
+	ToggleFold     func(messageID string)
+	OpenMember     func(memberID string)
+	OpenBubble     func(messageID string)
+	CloseDetail    func()
+	DetailFilter   func(filter string)
+	DetailPrevPage func()
+	DetailNextPage func()
+	DetailAction   func(actionID string)
+	RunAction      func(actionID string)
+	SetDraftInput  func(text string)
+	SubmitInput    func(text string) bool
+	Cancel         func()
+}
+
+// RenderM3Desktop 用 mygo-antdesign v2 控件把 M3View 渲染为保留模式控件树。
+// 传入可选 rev 信号时读取它以建立动态依赖；普通测试无需调用本函数。
+func RenderM3Desktop(view *M3View, actions M3Actions, rev ...*ui.Signal[int]) {
+	var sig *ui.Signal[int]
+	if len(rev) > 0 {
+		sig = rev[0]
+	}
+	renderM3Root(*view, nil, defaultM3Actions(nil, actions), sig)
+}
+
+// NewM3WindowContent 返回供 mygo.WindowOptions.Content 使用的 M3 视图构造函数。
+func NewM3WindowContent(c *M3Controller) func() {
+	return func() {
+		ant.Apply(ant.Light())
+		renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
+	}
+}
+
+func buildM3DesktopView(c *M3Controller, getWin func() *mygo.Window, stopCh chan struct{}) func() {
+	return func() {
+		ant.Apply(ant.Light())
+		rev := ui.NewSignal(0)
+		go func() {
+			t := time.NewTicker(400 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-t.C:
+					if win := getWin(); win != nil {
+						w, _ := win.Size()
+						win.Update(func() {
+							if w > 0 && c.View().Width != w {
+								c.SetWindowWidth(w)
+							}
+							rev.Update(func(n int) int { return n + 1 })
+						})
+					}
+				}
+			}
+		}()
+		renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), rev)
+	}
+}
+
+func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
+	if c == nil {
+		return in
+	}
+	if in.OpenWorkspace == nil {
+		in.OpenWorkspace = func(p string) { _ = c.OpenWorkspace(p) }
+	}
+	if in.NewSession == nil {
+		in.NewSession = func() { _ = c.NewSession() }
+	}
+	if in.SelectRole == nil {
+		in.SelectRole = func(r string) { _ = c.SetDefaultRole(r) }
+	}
+	if in.SelectModel == nil {
+		in.SelectModel = func(m string) { _ = c.SetDefaultModel(m) }
+	}
+	if in.ToggleFold == nil {
+		in.ToggleFold = c.ToggleFold
+	}
+	if in.OpenMember == nil {
+		in.OpenMember = c.OpenMember
+	}
+	if in.OpenBubble == nil {
+		in.OpenBubble = c.OpenBubble
+	}
+	if in.CloseDetail == nil {
+		in.CloseDetail = c.CloseDetail
+	}
+	if in.DetailFilter == nil {
+		in.DetailFilter = c.SetDetailFilter
+	}
+	if in.DetailPrevPage == nil {
+		in.DetailPrevPage = func() { c.SetDetailPage(maxInt(1, c.View().DetailView.Page-1)) }
+	}
+	if in.DetailNextPage == nil {
+		in.DetailNextPage = func() { c.SetDetailPage(c.View().DetailView.Page + 1) }
+	}
+	if in.SetDraftInput == nil {
+		in.SetDraftInput = c.SetDraftInput
+	}
+	if in.SubmitInput == nil {
+		in.SubmitInput = func(text string) bool { return c.SubmitInput(text) == nil }
+	}
+	if in.Cancel == nil {
+		in.Cancel = func() { _ = c.Cancel() }
+	}
+	return in
+}
+
+func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, rev *ui.Signal[int]) {
+	repoSig := ui.NewSignal(initial.Workspace)
+	roleSig := ui.NewSignal(initial.DefaultRole)
+	modelSig := ui.NewSignal(initial.Model)
+	promptSig := ui.NewSignal(initial.DraftInput)
+	filterSig := ui.NewSignal("all")
+
+	snapshot := func() M3View {
+		if rev != nil {
+			_ = rev.Get()
+		}
+		if controller != nil {
+			return controller.View()
+		}
+		return initial
+	}
+
+	ui.Column().Style(style.Padding(12), style.Gap(8), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+			ant.Title("Coagents · M3 群聊工作台", ant.H3)
+			ant.Tag("M3", ant.TagPrimary())
+			ui.Dynamic(func() {
+				v := snapshot()
+				if v.Frozen {
+					ant.Tag("规则已冻结", ant.TagPrimary())
+				} else {
+					ant.Tag("规则未冻结 · 可编辑", ant.TagSuccess())
+				}
+			})
+		})
+		ui.Row().Style(style.Gap(8)).Children(func() {
+			ant.TextInput(repoSig, ant.Placeholder("Git 工作区目录"))
+			ant.Button("打开工作区", ant.OnClick(func() {
+				if actions.OpenWorkspace != nil {
+					actions.OpenWorkspace(repoSig.Peek())
+				}
+			}))
+			ant.Button("新建会话", ant.OnClick(func() {
+				if actions.NewSession != nil {
+					actions.NewSession()
+				}
+			}))
+		})
+		ui.Dynamic(func() {
+			v := snapshot()
+			if v.StopBanner != "" {
+				ant.Alert("停止未证实警告", ant.AlertType(ant.StatusWarning), ant.AlertDescription(v.StopBanner))
+			}
+			if v.Notice != "" {
+				ant.Alert("提示", ant.AlertType(ant.StatusInfo), ant.AlertDescription(v.Notice))
+			}
+		})
+
+		// 会话规则选择器：未冻结可编辑并提交命令，冻结后只读。
+		ui.DynamicOn(func() string {
+			v := snapshot()
+			return fmt.Sprintf("%s|%t|%s|%s|%s", v.ActiveSessionID, v.CanEditSelectors, v.DefaultRole, v.Model, strings.Join(v.RoleOptions, ","))
+		}, func(string) {
+			v := snapshot()
+			if roleSig.Peek() != v.DefaultRole {
+				roleSig.Set(v.DefaultRole)
+			}
+			if modelSig.Peek() != v.Model {
+				modelSig.Set(v.Model)
+			}
+			roleOpts := append([]string(nil), v.RoleOptions...)
+			if len(roleOpts) == 0 {
+				roleOpts = []string{v.DefaultRole}
+			}
+			ant.Card("会话规则与选择器", func() {
+				ui.Row().Style(style.Gap(10)).Children(func() {
+					ant.Paragraph("默认角色", ant.TextSecondary())
+					ant.Select(roleSig, roleOpts, ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+						if actions.SelectRole != nil {
+							actions.SelectRole(roleSig.Peek())
+						}
+					}))
+					ant.Paragraph("模型", ant.TextSecondary())
+					ant.TextInput(modelSig, ant.Placeholder("留空跟随 CLI 默认"), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+						if actions.SelectModel != nil {
+							actions.SelectModel(modelSig.Peek())
+						}
+					}))
+					ant.Tag(modelLabel(v.DriverID), ant.TagCyan())
+				})
+			})
+		})
+
+		// 中部：窄窗整页 page 模式时群聊让位给整页详情；宽窗为群聊 + 右侧 drawer。
+		ui.DynamicOn(func() string {
+			v := snapshot()
+			return fmt.Sprintf("%s|%t", v.DetailPresentation, v.DetailOpen)
+		}, func(string) {
+			ui.Row().Style(style.Gap(12), style.Grow(1)).Children(func() {
+				ui.Dynamic(func() {
+					v := snapshot()
+					if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
+						return
+					}
+					renderM3ChatPanel(snapshot(), actions)
+				})
+				ui.Dynamic(func() {
+					v := snapshot()
+					if !v.DetailOpen {
+						return
+					}
+					if v.DetailPresentation == DetailPresentationPage {
+						ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8)).Children(func() {
+							renderM3DetailPanel(snapshot(), filterSig, actions)
+						})
+					} else {
+						ui.Column().Style(style.Width(380), style.Gap(8)).Children(func() {
+							renderM3DetailPanel(snapshot(), filterSig, actions)
+						})
+					}
+				})
+			})
+		})
+
+		// 底部输入框：只有提交成功才清空输入框，失败保留草稿。
+		ant.Card("发送消息", func() {
+			ui.Column().Style(style.Gap(6)).Children(func() {
+				ui.Dynamic(func() {
+					v := snapshot()
+					if v.DraftInput != promptSig.Peek() {
+						promptSig.Set(v.DraftInput)
+					}
+					if len(v.QueuedInputs) > 0 {
+						ant.Paragraph(fmt.Sprintf("已排队 %d 条消息（任务进行中不会实时插话）", len(v.QueuedInputs)), ant.TextSecondary())
+					}
+					if v.Layout.InputPlaceholder != "" {
+						ant.Paragraph(v.Layout.InputPlaceholder, ant.TextSecondary())
+					}
+				})
+				ant.TextArea(promptSig, ant.TextAreaRows(3), ant.Placeholder(initial.Layout.InputPlaceholder), ant.OnChange(func() {
+					if actions.SetDraftInput != nil {
+						actions.SetDraftInput(promptSig.Peek())
+					}
+				}))
+				ui.Row().Style(style.Gap(8)).Children(func() {
+					ant.Button("发送", ant.Primary(), ant.OnClick(func() {
+						text := promptSig.Peek()
+						ok := false
+						if actions.SubmitInput != nil {
+							ok = actions.SubmitInput(text)
+						}
+						if ok {
+							promptSig.Set("")
+							if actions.SetDraftInput != nil {
+								actions.SetDraftInput("")
+							}
+						}
+					}))
+					ant.Button("取消运行", ant.Danger(), ant.OnClick(func() {
+						if actions.Cancel != nil {
+							actions.Cancel()
+						}
+					}))
+				})
+			})
+		})
+	})
+}
+
+func renderM3ChatPanel(v M3View, actions M3Actions) {
+	ui.Column().Style(style.Grow(1), style.Gap(8)).Children(func() {
+		// 成员头像横条：点击头像打开该成员详情。
+		if len(v.Members) > 0 {
+			ui.Row().Style(style.Gap(10)).Children(func() {
+				for _, mb := range v.Members {
+					member := mb
+					ui.Column().Style(style.Gap(2)).Children(func() {
+						ant.Avatar(member.Label, ant.AvatarSize(ant.Middle)).OnClick(func() {
+							if actions.OpenMember != nil {
+								actions.OpenMember(member.MemberID)
+							}
+						})
+						ant.Button(member.Label, ant.ButtonText(), ant.Size(ant.Small), ant.OnClick(func() {
+							if actions.OpenMember != nil {
+								actions.OpenMember(member.MemberID)
+							}
+						}))
+					})
+				}
+			})
+		}
+		ant.Card("群聊消息流", func() {
+			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(380)).Children(func() {
+				ui.Column().Style(style.Gap(8), style.Padding(4)).Children(func() {
+					for _, b := range v.Bubbles {
+						bub := b
+						renderM3Bubble(bub, v.Layout.BubbleMaxWidth, actions)
+					}
+					if len(v.Bubbles) == 0 {
+						ant.Paragraph("暂无群聊消息：在底部输入任务说明后发送首条指令。", ant.TextSecondary())
+					}
+				})
+			})
+		})
+	})
+}
+
+func renderM3Bubble(b BubbleView, maxW int, actions M3Actions) {
+	m := b.Message
+	if m.Author == "system" {
+		ui.Row().Style(style.Justify(style.Center), style.Gap(6)).Children(func() {
+			ant.Tag("系统", ant.TagWarning())
+			ant.Paragraph(b.BodyText, ant.TextSecondary())
+			if b.CanToggle {
+				label := "展开"
+				if !b.Collapsed {
+					label = "收起"
+				}
+				ant.Button(label, ant.Size(ant.Small), ant.OnClick(func() {
+					if actions.ToggleFold != nil {
+						actions.ToggleFold(m.ID)
+					}
+				}))
+			}
+		})
+		return
+	}
+
+	memberID := m.Author
+	if maxW <= 0 {
+		maxW = 640
+	}
+	ui.Row().Style(style.Gap(8), style.Align(style.Start)).Children(func() {
+		if memberID != "user" {
+			ant.Avatar(b.AuthorName, ant.AvatarSize(ant.Small)).OnClick(func() {
+				if actions.OpenMember != nil {
+					actions.OpenMember(memberID)
+				}
+			})
+		}
+		ui.Column().Style(style.Gap(2), style.MaxWidth(maxW)).Children(func() {
+			ui.Row().Style(style.Gap(6)).Children(func() {
+				if memberID != "user" {
+					ant.Button(b.AuthorName, ant.ButtonText(), ant.Size(ant.Small), ant.OnClick(func() {
+						if actions.OpenMember != nil {
+							actions.OpenMember(memberID)
+						}
+					}))
+				} else {
+					ant.Paragraph(b.AuthorName, ant.TextStrong())
+				}
+				ant.Paragraph(fmt.Sprintf("run=%s · %s", m.RunID, m.Kind), ant.TextSecondary())
+			})
+			ant.Card("", func() {
+				if b.Summary != "" && b.Summary != b.BodyText {
+					ant.Paragraph(b.Summary, ant.TextStrong())
+				}
+				ant.Paragraph(b.BodyText)
+				if len(b.Refs) > 0 {
+					ant.Paragraph("refs: "+strings.Join(b.Refs, ", "), ant.TextSecondary())
+				}
+				ui.Row().Style(style.Gap(6)).Children(func() {
+					if b.CanToggle {
+						label := "展开全文"
+						if !b.Collapsed {
+							label = "收起"
+						}
+						ant.Button(label, ant.Size(ant.Small), ant.OnClick(func() {
+							if actions.ToggleFold != nil {
+								actions.ToggleFold(m.ID)
+							}
+						}))
+					}
+					if memberID != "user" && actions.OpenBubble != nil {
+						ant.Button("查看详情", ant.Size(ant.Small), ant.OnClick(func() {
+							actions.OpenBubble(m.ID)
+						}))
+					}
+				})
+			}, ant.CardSize(ant.Small), ant.CardBordered(true))
+		})
+	})
+}
+
+func renderM3DetailPanel(v M3View, filterSig *ui.Signal[string], actions M3Actions) {
+	ant.Card(v.DetailTitle, func() {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ui.Row().Style(style.Gap(8)).Children(func() {
+				ant.Button("← 返回群聊", ant.Primary(), ant.OnClick(func() {
+					if actions.CloseDetail != nil {
+						actions.CloseDetail()
+					}
+				}))
+				ant.Tag(v.DetailPresentation, ant.TagPrimary())
+			})
+			ant.Paragraph(fmt.Sprintf("模式=%s · RunID=%s · MemberID=%s · StepID=%s", v.DetailPresentation, v.DetailView.RunID, v.DetailView.MemberID, v.DetailView.StepID), ant.TextSecondary())
+			if v.DetailView.Meta.Cwd != "" {
+				ant.Paragraph("cwd: "+v.DetailView.Meta.Cwd, ant.TextSecondary())
+			}
+			ant.Alert(v.DetailView.Stop.Label, ant.AlertType(alertTypeForSeverity(v.DetailView.Stop.Severity)), ant.AlertDescription(v.DetailView.Stop.WarningBanner))
+
+			filterOpts := append([]string(nil), v.DetailView.FilterOptions...)
+			if len(filterOpts) == 0 {
+				filterOpts = []string{"all", "tool", "text", "error"}
+			}
+			ant.Select(filterSig, filterOpts, ant.OnChange(func() {
+				if actions.DetailFilter != nil {
+					actions.DetailFilter(filterSig.Peek())
+				}
+			}))
+			ui.Row().Style(style.Gap(6)).Children(func() {
+				ant.Button("上一页", ant.Size(ant.Small), ant.OnClick(func() {
+					if actions.DetailPrevPage != nil {
+						actions.DetailPrevPage()
+					}
+				}))
+				ant.Paragraph(fmt.Sprintf("第 %d 页（共 %d 条）", v.DetailView.Page, v.DetailView.Total), ant.TextSecondary())
+				ant.Button("下一页", ant.Size(ant.Small), ant.OnClick(func() {
+					if actions.DetailNextPage != nil {
+						actions.DetailNextPage()
+					}
+				}))
+			})
+
+			// 详情动作按钮（固定 4 个，无「暂停」），禁用时显示原因文本。
+			ui.Row().Style(style.Gap(6)).Children(func() {
+				for _, b := range v.DetailView.Actions {
+					btn := b
+					if btn.Hidden {
+						continue
+					}
+					ant.Button(btn.Label, ant.Disabled(btn.Disabled), ant.Size(ant.Small), ant.OnClick(func() {
+						if actions.DetailAction != nil {
+							actions.DetailAction(btn.ID)
+						}
+					}))
+				}
+			})
+			for _, b := range v.DetailView.Actions {
+				if b.Disabled && b.Reason != "" {
+					ant.Paragraph(b.Label+" 禁用："+b.Reason, ant.TextWarning())
+				}
+			}
+			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(300)).Children(func() {
+				ui.Column().Style(style.Gap(4)).Children(func() {
+					for _, it := range v.DetailView.Items {
+						mark := ""
+						if it.Truncated {
+							mark = " [已截断]"
+						}
+						if it.IsDiagnostic {
+							mark += " [仅诊断]"
+						}
+						ant.Paragraph(fmt.Sprintf("#%d [%s] %s%s", it.Seq, it.Kind, it.Body, mark), ant.TextSecondary())
+					}
+				})
+			})
+		})
+	})
+}
+
+func alertTypeForSeverity(sev string) ant.Status {
+	switch sev {
+	case "ok":
+		return ant.StatusSuccess
+	case "danger":
+		return ant.StatusError
+	default:
+		return ant.StatusWarning
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// RunM3DesktopApp 通过 mygo-antdesign v2 渲染 M3 群聊桌面窗口并进入主循环。
+// 仅由 cmd/coagents 主入口调用；普通测试不得调用本函数。
+func RunM3DesktopApp(title string, c *M3Controller) error {
+	mygo.App.SetLocale("zh-Hans")
+	var win *mygo.Window
+	stopCh := make(chan struct{})
+	mygo.App.WhenReady(func() {
+		win = mygo.NewWindow(mygo.WindowOptions{
+			Title:     title,
+			Width:     1280,
+			Height:    860,
+			MinWidth:  640,
+			MinHeight: 560,
+			Content:   ui.View(buildM3DesktopView(c, func() *mygo.Window { return win }, stopCh)),
+		})
+		win.OnClosed(func() { close(stopCh) })
+	})
+	return mygo.App.Run()
+}

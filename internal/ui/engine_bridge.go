@@ -1229,3 +1229,44 @@ func (e *LocalEngine) Projection() Projection {
 	}
 	return p
 }
+
+// M3SessionDetail 为 M3 成员详情提供 LocalEngine 当前会话运行成员的只读快照、
+// 可用动作 claims 与真实事件条目；纯只读，不启动模型或修改会话状态。
+func (e *LocalEngine) M3SessionDetail(runID, memberID string) (DetailLiveState, DetailClaims, []DetailItemView) {
+	p := e.Projection()
+	var sess SessionProjection
+	ok := false
+	for _, s := range p.Sessions {
+		if s.Run != nil && s.Run.RunID == runID {
+			sess, ok = s, true
+			break
+		}
+	}
+	if !ok {
+		sess, ok = findSessionProjection(p, p.ActiveSessionID)
+	}
+	if !ok || sess.Run == nil {
+		return DetailLiveState{}, DetailClaims{}, nil
+	}
+	r := sess.Run
+	live := DetailLiveState{
+		RunID: r.RunID, MemberID: memberID, StepID: runID + ":" + memberID, StepMemberID: memberID,
+		Status: r.Status, PromptStored: true,
+		ProcessTreeReaped: r.ProcessTreeReaped, ClosedOutputs: r.OutputsClosed,
+		ToolsStopped: r.ToolsStopped, EffectsStopped: r.EffectsStopped,
+		CancelRequested: r.Status == "cancelling" || r.StopEvidence != "",
+		Caps:            r.Caps,
+		Meta:            DetailMetaView{Cwd: sess.Dir, WorkPackage: memberID},
+	}
+	claims := DetailClaims{
+		AllowViewPrompt: true, AllowCancel: true,
+		AllowRetry: r.Caps.Resume, AllowRework: r.Caps.Resume, Caps: r.Caps,
+	}
+	items := make([]DetailItemView, 0, len(r.Events))
+	for _, ev := range r.Events {
+		items = append(items, DetailItemView{
+			Seq: uint64(ev.Seq), Kind: ev.Kind, Origin: "LocalEngine", Body: ev.Text, Truncated: ev.Truncated,
+		})
+	}
+	return live, claims, items
+}

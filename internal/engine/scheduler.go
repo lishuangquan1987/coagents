@@ -1,0 +1,391 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"coagents/internal/agent"
+	"coagents/internal/worktree"
+)
+
+// scheduleAfterChange 在每次命令/事件归约后尝试启动可准入的排队步骤。
+func (e *Engine) scheduleAfterChange() {
+	// 先处理重试清理、再按队列顺序启动 ready 的包/步骤
+	for len(e.queue) > 0 {
+		progress := false
+		n := len(e.queue)
+		for i := 0; i < n && i < len(e.queue); i++ {
+			j := e.queue[i]
+			st := e.runs[j.RunID]
+			if st == nil {
+				e.queue = append(e.queue[:i], e.queue[i+1:]...)
+				i--
+				n--
+				continue
+			}
+			step := st.Steps[j.StepID]
+			if step == nil || (step.Status != StepQueued) {
+				e.queue = append(e.queue[:i], e.queue[i+1:]...)
+				i--
+				n--
+				continue
+			}
+			ok, reason := e.canAdmit(st, step)
+			if !ok {
+				if reason != step.Reason {
+					step.Reason = reason
+				}
+				continue
+			}
+			e.queue = append(e.queue[:i], e.queue[i+1:]...)
+			i--
+			n--
+			if err := e.launchStep(st, step); err != nil {
+				step.Status = StepNeedsHuman
+				step.Err = err.Error()
+				st.NeedsHuman = true
+				st.Reason = err.Error()
+			} else {
+				progress = true
+			}
+		}
+		if !progress {
+			break
+		}
+	}
+}
+
+// canAdmit 判断一个步骤当前是否可准入执行（成员互斥、写域/Unknown 互斥、tombstone、依赖已发布）。
+func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
+	if st.NeedsHuman && step.Status == StepQueued && step.Kind == StepKindRework {
+		return false, "run 处于 needs-human，禁止自动派写者"
+	}
+	mb, hasMB := stMemberBinding(e.sessions[st.SessionID], step.MemberID)
+	if hasMB && mb.Locked {
+		return false, "成员存在未证实停止/副作用锁: " + mb.LockReason
+	}
+	// 1. 同 MemberID 同一时刻最多一个 in-flight Step：跨同会话所有 run（乃至其它 run）检查，不区分 ReadOnly。
+	for _, otherRun := range e.runs {
+		if otherRun.ID != st.ID && otherRun.SessionID != st.SessionID {
+			// 同成员但不同会话也共享成员后端 session（若相同 BackendSessionID）则互斥
+		}
+		for _, other := range otherRun.Steps {
+			if other == nil || other.ID == step.ID {
+				continue
+			}
+			if other.Status != StepRunning && other.Status != StepCancelling {
+				continue
+			}
+			sameMember := other.MemberID == step.MemberID
+			sameBackend := step.BackendSessionID != "" && other.BackendSessionID == step.BackendSessionID
+			if sameMember || sameBackend {
+				return false, fmt.Sprintf("成员 %s 在 run %s 已有在飞步骤 %s（同一后端 session 不并发）", other.MemberID, otherRun.ID, other.ID)
+			}
+		}
+	}
+	// 2. 依赖必须已批准且成功合并到 mission（published）
+	for _, dep := range step.Depends {
+		depPkg := st.Packages[dep]
+		if depPkg == nil {
+			return false, "依赖包不存在: " + dep
+		}
+		if depPkg.Status != PkgPublished {
+			return false, fmt.Sprintf("依赖包 %s 尚未审查通过并合并发布（当前 %s）", dep, depPkg.Status)
+		}
+		// 若配置了真实 Git mission 分支引用（refs/heads/...）且包携带真实 Git 合并 OID，则核验祖先关系。
+		// 外部显式 Publish 命令（或 Task 13 publication.go）给出的非 Git OID 凭据不在这里重新用 git 猜测。
+		repo := firstNonEmpty(st.Repo, e.repo)
+		mref := firstNonEmpty(st.MissionRef, e.missionRef)
+		if repo != "" && mref != "" && isHexGitOID(depPkg.MergeCommit) {
+			if !worktree.IsMergedInto(context.Background(), repo, depPkg.MergeCommit, mref) {
+				return false, "依赖包合并提交不在当前 mission 分支祖先链上: " + dep
+			}
+		}
+	}
+	// 3. 写域冲突：覆盖当前 run 以及同会话/同 repo（其它未完结 run）的在飞步骤。
+	for _, otherRun := range e.runs {
+		if otherRun.ID != st.ID {
+			sameSession := otherRun.SessionID != "" && otherRun.SessionID == st.SessionID
+			sameRepo := st.Repo != "" && otherRun.Repo == st.Repo
+			if !sameSession && !sameRepo {
+				continue
+			}
+		}
+		for _, other := range otherRun.Steps {
+			if other == nil || other.ID == step.ID || (other.Status != StepRunning && other.Status != StepCancelling) {
+				continue
+			}
+			// 同 worktree 写者互斥
+			if step.Worktree != "" && step.Worktree == other.Worktree && !step.ReadOnly && !other.ReadOnly {
+				return false, "同一 worktree 已有在飞写者: " + other.ID
+			}
+			// Unknown 写域屏障：Complete=false 绝不因 ReadOnly 豁免并行
+			if !step.ActionPlan.WriteKeys.Complete || !other.ActionPlan.WriteKeys.Complete {
+				return false, fmt.Sprintf("与在飞步骤 %s 存在 Unknown 写域屏障（不可证明不相交）", other.ID)
+			}
+			if ok, why := ScopeDomainsDisjoint(step.ActionPlan.WriteKeys, other.ActionPlan.WriteKeys); !ok {
+				return false, fmt.Sprintf("与在飞步骤 %s 写域重叠: %s", other.ID, why)
+			}
+			// ReadKeys 互斥：本步 ReadKeys 不完整或对方 ReadKeys 不完整时，存在在飞写者（含写键）则保守阻止并行；
+			// 双方 ReadKeys 都 Complete=true 时按实际交集判断。
+			if !step.ActionPlan.ReadKeys.Complete || !other.ActionPlan.ReadKeys.Complete {
+				otherHasWrites := len(other.ActionPlan.WriteKeys.Keys) > 0
+				stepHasWrites := len(step.ActionPlan.WriteKeys.Keys) > 0
+				if (stepHasWrites && !other.ActionPlan.ReadKeys.Complete) || (otherHasWrites && !step.ActionPlan.ReadKeys.Complete) ||
+					(!step.ActionPlan.ReadKeys.Complete && otherHasWrites) || (!other.ActionPlan.ReadKeys.Complete && stepHasWrites) {
+					return false, fmt.Sprintf("读域 Unknown（Complete=false）与在飞写步骤 %s 不可证明不相交", other.ID)
+				}
+				continue
+			}
+			if ok, _ := ScopeDomainsDisjoint(step.ActionPlan.ReadKeys, other.ActionPlan.WriteKeys); !ok {
+				return false, fmt.Sprintf("读域与在飞步骤 %s 写域重叠", other.ID)
+			}
+			if ok, _ := ScopeDomainsDisjoint(other.ActionPlan.ReadKeys, step.ActionPlan.WriteKeys); !ok {
+				return false, fmt.Sprintf("写域与在飞步骤 %s 读域重叠", other.ID)
+			}
+		}
+	}
+	// 4. 持久化 tombstone（含已 Abandoned 但未解除）跨 run/跨会话阻断
+	if tsList, err := e.scopes.Store().LoadTombstones(); err == nil {
+		for _, ts := range tsList {
+			if ts.Phase == ScopePhaseSettled || allTombstoneKeysReleased(ts) {
+				continue
+			}
+			if ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned {
+				// 取消未证实/放弃等待 tombstone 只阻断写域相交或 Unknown 写域的新写者，同成员锁也阻断
+				if ts.Member == string(step.MemberID) {
+					return false, "成员存在未解除的取消/放弃 tombstone: " + ts.IntentID
+				}
+				if step.ReadOnly {
+					return false, "存在未证实停止 tombstone，阻断共享调用: " + ts.IntentID
+				}
+				if !step.ActionPlan.WriteKeys.Complete {
+					return false, "新步骤写域 Unknown 且存在未证实停止 tombstone"
+				}
+				for _, okKey := range ts.WriteKeys {
+					for _, k := range step.ActionPlan.WriteKeys.Keys {
+						if domainKeysConflict(k, okKey) {
+							return false, fmt.Sprintf("写键与未解除 tombstone %s 冲突", ts.IntentID)
+						}
+					}
+				}
+				if ts.UnknownWrite {
+					return false, "未证实停止 tombstone 写域 Unknown，阻断新写入: " + ts.IntentID
+				}
+				continue
+			}
+			// 正常完成步骤的预留：同成员下一写者继承（成员互斥已保证串行），跨成员按路径冲突检查
+			if ts.Member == string(step.MemberID) && e.tombstoneFromDoneStep(ts.IntentID) {
+				continue
+			}
+			if ts.Member != "" && ts.Member == string(step.MemberID) && !step.ReadOnly {
+				return false, "成员存在未解除的写域 tombstone: " + ts.IntentID
+			}
+			if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+				return false, "存在 Unknown 写域 tombstone，阻断新写入: " + ts.IntentID
+			}
+			cand := step.ActionPlan.WriteKeys
+			if !cand.Complete {
+				return false, "新步骤写域 Unknown 且存在未解除 tombstone"
+			}
+			for _, k := range cand.Keys {
+				for _, okKey := range ts.WriteKeys {
+					if domainKeysConflict(k, okKey) {
+						return false, fmt.Sprintf("写键与未解除 tombstone %s 冲突", ts.IntentID)
+					}
+				}
+			}
+		}
+	}
+	// 5. 业务 run meta 中的 tombstone（如取消时 AddTombstone 写入的未释放占位）双源核对。
+	for _, r := range e.runs {
+		if r.ID != st.ID && r.SessionID != st.SessionID && (st.Repo == "" || r.Repo != st.Repo) {
+			continue
+		}
+		tsList, err := e.st.OpenTombstones(r.ID)
+		if err != nil {
+			continue
+		}
+		for _, ts := range tsList {
+			if ts.Released {
+				continue
+			}
+			// 只有取消未证实/Unknown 类 store tombstone 持续阻断；正常完成步骤未显式释放的审计占位不跨域阻断
+			isCancelTS := strings.Contains(ts.Reason, "取消") || strings.Contains(ts.Reason, "未证实")
+			if !isCancelTS {
+				continue
+			}
+			// 若该 tombstone 属于已确认 ProvenStopped 的非 Abandoned 步骤则放行
+			if e.storeTombstoneResolved(ts.ID) {
+				continue
+			}
+			if step.ReadOnly {
+				if ts.DomainKind == "unknown" {
+					return false, "存在未释放的 Unknown run tombstone，阻断共享调用: " + ts.ID
+				}
+				continue
+			}
+			if ts.DomainKind == "unknown" {
+				return false, "存在未释放的 Unknown run tombstone: " + ts.ID
+			}
+			if res := ts.Resource; res != "*" && res != "" {
+				for _, k := range step.ActionPlan.WriteKeys.Keys {
+					if k.Kind == "path" && (pathScopeCovers(NormalizeScopePath(res), NormalizeScopePath(k.Resource)) ||
+						pathScopeCovers(NormalizeScopePath(k.Resource), NormalizeScopePath(res))) {
+						return false, "写路径与未释放 run tombstone 冲突: " + ts.ID
+					}
+				}
+			}
+		}
+	}
+	return true, ""
+}
+
+func (e *Engine) storeTombstoneResolved(id string) bool {
+	// 检查该 store tombstone ID（格式 intentID 或 intentID:key）对应的步骤是否已证实停止且非 Abandoned
+	for _, st := range e.runs {
+		for _, s := range st.Steps {
+			scopeID := scopeIntentID(s)
+			if id != scopeID && !strings.HasPrefix(id, scopeID+":") {
+				continue
+			}
+			if s.CancelRequested {
+				if ts, ok, err := e.scopes.Tombstone(scopeID); err == nil && ok && ts.HasStopFacts {
+					return EvaluateStopProof(ts.StopFacts).Stopped && ts.Phase != ScopePhaseAbandoned
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func allTombstoneKeysReleased(ts ScopeTombstone) bool {
+	if ts.Phase == ScopePhaseAbandoned || len(ts.WriteKeys) == 0 || ts.UnknownWrite {
+		return false
+	}
+	rel := make(map[string]bool, len(ts.ReleasedScopes))
+	for _, r := range ts.ReleasedScopes {
+		rel[r] = true
+	}
+	for _, k := range ts.WriteKeys {
+		if !rel[DomainScopeRef(k)] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) tombstoneFromDoneStep(intentID string) bool {
+	for _, st := range e.runs {
+		for _, s := range st.Steps {
+			if scopeIntentID(s) == intentID {
+				return s.Status == StepDone && !s.CancelRequested
+			}
+		}
+	}
+	return false
+}
+
+func stMemberBinding(sess *SessionState, m agent.MemberID) (MemberBinding, bool) {
+	if sess == nil || sess.Bindings == nil {
+		return MemberBinding{}, false
+	}
+	b, ok := sess.Bindings[string(m)]
+	return b, ok
+}
+
+func (e *Engine) enqueueStep(st *RunState, step *Step) {
+	step.Status = StepQueued
+	e.seq++
+	e.queue = append(e.queue, &queuedJob{RunID: st.ID, StepID: step.ID, Spec: step.StepSpec, Seq: e.seq})
+}
+
+func (e *Engine) enqueueReviewForPackage(st *RunState, pkg *PackageState) {
+	// 为打回包派独立 review 步骤（若已有该包 reviewer step 在跑则不重复）
+	for _, s := range st.Steps {
+		if s.WorkPackageID == pkg.ID && s.Kind == StepKindReview &&
+			(s.Status == StepRunning || s.Status == StepQueued || s.Status == StepCancelling) {
+			return
+		}
+	}
+	revMember := pkg.ReviewMember
+	if revMember == "" {
+		for id, b := range e.sessions[st.SessionID].Roles {
+			if b.RoleID == "reviewer" || strings.Contains(string(b.Member), "reviewer") {
+				revMember = b.Member
+				_ = id
+				break
+			}
+		}
+	}
+	if revMember == "" {
+		return
+	}
+	mb := e.sessions[st.SessionID].Bindings[string(revMember)]
+	e.seq++
+	spec := StepSpec{
+		ID:               fmt.Sprintf("review-%s-%d", pkg.ID, e.seq),
+		RunID:            st.ID,
+		SessionID:        st.SessionID,
+		MemberID:         revMember,
+		RoleID:           "reviewer",
+		Cwd:              firstNonEmpty(mb.Worktree, st.Cwd),
+		Worktree:         firstNonEmpty(mb.Worktree, st.Cwd),
+		WorkPackageID:    pkg.ID,
+		Round:            pkg.ReworkRounds,
+		AgentID:          mb.AgentID,
+		Driver:           mb.Driver,
+		Entry:            mb.Entry,
+		EntryVersion:     mb.EntryVersion,
+		BackendSessionID: mb.BackendSessionID,
+		Prompt:           fmt.Sprintf("请审查工作包 %s 的最新提交（第 %d 轮打回后或复审），只输出符合 schema 的 review.json。", pkg.ID, pkg.ReworkRounds),
+		Kind:             StepKindReview,
+		Origin:           originForSession(mb.BackendSessionID),
+		ActionPlan: agent.ActionPlan{
+			ID:        fmt.Sprintf("plan-review-%d", e.seq),
+			MemberID:  string(revMember),
+			WriteKeys: agent.DomainSet{Complete: true, Keys: nil},
+		},
+		Owns:              pkg.Owns,
+		TargetReview:      true,
+		ReadOnly:          true,
+		FrozenRulesDigest: e.sessions[st.SessionID].RulesDigest,
+	}
+	fillRoleStepSpec(&spec, e.sessions[st.SessionID], revMember)
+	s := &Step{StepSpec: spec, Status: StepQueued, WriteState: WriteUnknown, CreatedAt: nowUTC()}
+	st.Steps[s.ID] = s
+	st.StepOrder = append(st.StepOrder, s.ID)
+	pkg.Status = PkgReviewing
+	pkg.ActiveStepID = s.ID
+	e.enqueueStep(st, s)
+}
+
+func isHexGitOID(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func originForSession(backendSession string) string {
+	if backendSession == "" {
+		return "new"
+	}
+	return "resume"
+}
+
+func firstNonEmpty(v ...string) string {
+	for _, s := range v {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}

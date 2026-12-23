@@ -197,3 +197,31 @@ type ReviewResult struct {
 | `Caps.ModelOverride = false` | 角色与成员的「模型覆盖」置灰禁用，只能 `ModelChoice{Mode:"follow"}` 用 CLI 默认模型；`ValidateEntryBinding` 对 `pick` 直接拒绝 |
 | `Caps.IntermediateAsk = false` | 角色不能中途交互提问时，由 analyst 在 `Final` 中给出并写入 `outbox/questions.json` 后结束该步；引擎在 UI 呈现问题，等用户回答后另起一个适配步骤（携带已知答案）继续 |
 | 协议 JSON 校验失败 | 同一 session 只重发一次合法 JSON（不修改代码、不计入工作包打回轮次 `maxRounds`）；仍失败标记 `needs-human` |
+
+## 6. 持久化、写域屏障与编排引擎契约
+
+### 6.1 `internal/store` 正式事务与不可变快照
+
+- 根目录：`meta.json`（单 run 元数据：状态、`RulesDigest`、`SnapshotFile`、`Tombstones`、`ActionIDs`、`CommandIDs`、恢复位置等）、`events.jsonl`（append-only 带 `seq` 的日志）、`feed.jsonl`（持久消息流）、`prompts/<stepID>.txt`（经 `SealPrompt` 封存并校验 sha256 的原始 prompt 字节）。
+- 所有业务副作用通过 `s.Execute(ctx, runID, store.Intent{ActionID, CommandDigest, ...}, fn)` 执行：先持久化 `intent`（状态 `intent-saved` / `started`），执行副作用 `fn`（在文件锁内串行化、外部长耗时网络/模型回调在锁外由上层 Runner 完成），再记录结果状态（`TxDone` / `effect_unknown`）。
+- 工作会话冻结：`Freeze(runID, snap)` / `FreezeWithFirstInput(...)` 把 `FrozenRulesJSON` 原字节与 `Group`/`SessionFiles` 写入按内容 SHA-256 寻址的不可变快照文件，最后原子替换 `meta.json`（`Frozen=true`、`SnapshotFile` 指向该文件）。重复冻结规则或快照文件被篡改时 `LoadSessionSnapshot` 拒绝（`ErrSnapshotImmutable` / `ErrSnapshotInvalid`）。
+- 迁移恢复：`RecoveryLocation{OriginPath, PreviousResolvedPath, NewPath, ActualRepo, OID, Tree, BackupManifest, Digest}` 持久化在 `meta.json`；调用 `ApplyRecoveryLocationRequest` 前必须已通过真实 `git rev-parse HEAD` / `HEAD^{tree}` 核对预期 OID/Tree，并保证 `FrozenRulesJSON`/`RulesDigest` 与未释放 tombstone 保持不变。
+
+### 6.2 `internal/engine` ScopeManager 写域屏障与停止事实
+
+- 准入请求 `ScopeRequest`：除纯本地 `ui-draft`/`observe`（无工具名且 `LocalOnly=true`）外，必须提供非空合法 `Frozen.Sandbox`（`read-only` / `workspace-write` / `full`）与 `Write.Complete=true`；`Kind` 仅限 `tool`、`model`、`rpc`、`publish`。
+- 任何 `Kind` 下 `Write.Complete=false` 都是 Unknown 写屏障，一律阻断；存在未闭合 `UnknownWrite`/`UnknownKinds`/`UnknownScopes` 墓碑时，新写者、发布、模型回合与路径重叠读均被阻断。
+- 预留（`Reserve`）与每次状态变更均持久化到正式 `store`（内部专用 runID `scope-barriers` 的 `intents.jsonl` 与 `meta.json` Tombstones 表），跨实例/重启恢复。
+- 取消（`RequestCancel`）后 tombstone 进入 `Cancelling`：全局禁止新的共享工具/RPC/模型/发布动作（含借同一 `IntentID` 继续写），只允许纯本地观察。`Abandon` 必须 `Confirmed=true` 且填写非空 `Reason`/`Actor`，落盘后 `Abandoned` 墓碑、警告与冲突阻断**永不自动消失**。
+- 证据规则：
+  - `effect-receipt-hash` 仅记入 `ProofRefs` 审计，**不释放写键**（文件写完不代表进程不再写）。
+  - `entry-no-more-work` / `executor-closed` 只释放 `ScopeRef`（及 `Subtree`）精确覆盖的路径写键，**不清除 Unknown 屏障**。
+  - `external-scope-settled` 且 `EvaluateStopProof(ts.StopFacts).Stopped` 为真时才可清对应 `unknown:<精确名称>` 项或 `unknown:write`（且 `StopFacts` 必须含 `ProcessTreeReaped`、`ClosedOutputs`、`DeliveryReceipt`、`ToolEvidence`、`EffectEvidence`、`ObservedAt` 且无 UnknownTools/Effects）。
+  - `ManualResolve` 仅释放明确指定的一个 `ScopeRef`；只有全部写键释放、无 Unknown 且完整停证满足时，`EvaluateAndSettle` 才把墓碑收口为 `Settled`。
+
+### 6.3 Engine 编排、合并与人工动作边界
+
+- Engine 唯一 loop goroutine 串行消费 `Command` 与 `StepEvent`；`Runner` 在独立 goroutine 运行并通过 `emit` 回报观察。`Projection()` 返回深拷贝快照，UI 只做投影与草稿，不自行推进业务状态。
+- 角色 outbox 白名单（Q）与计划仓库 `Owns`（R）严格分离；步骤产物只从本成员 `<worktree>/.coagents/outbox/<memberID>/` 收集白名单内文件并校验 hash 写入权威 handoff，`Final` 文本不会触发文件写入。
+- 合并配置冻结：`work=auto`（默认）仍需 `Gate.Complete && Gate.Pass`、候选 SHA 一致、`AuditDiff` 在 `Owns` 内、无未决写域 tombstone 与停止未证实项才自动调 `worktree.Merge`；`work=manual` 登记精确候选，人工确认必须绑定候选 SHA + 预期 digest + 一次性 `ActionID`；`main=manual`（默认）绝不自动合回主分支，`main=auto` 必须终验逐 AC pass、目标分支/HEAD 未漂移且工作目录干净。
+- 人工接管必须 `ReviewedDiff=true && Confirmed=true` 并单独记为人工证据（不计自动审阅 pass），不跳过只读沙箱/越界审计/Git 冲突检查；人工打回必须等覆盖写域的实证停止（`ScopePhaseSettled`）后才允许 resume 原 session，已合并版本打回生成新修正 commit 并保留原 mission 历史。

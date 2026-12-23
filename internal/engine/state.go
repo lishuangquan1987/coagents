@@ -1,0 +1,505 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"coagents/internal/agent"
+	"coagents/internal/store"
+)
+
+// 步骤生命周期状态。
+const (
+	StepQueued      = "queued"
+	StepRunning     = "running"
+	StepCancelling  = "cancelling"
+	StepDone        = "done"
+	StepFailed      = "failed"
+	StepCancelled   = "cancelled"
+	StepNeedsHuman  = "needs-human"
+	StepInterrupted = "interrupted"
+	StepAbandoned   = "abandoned"
+)
+
+// 工作包调度与闭环状态。published 表示审查通过且已确认合入当前 mission 分支。
+const (
+	PkgPending        = "pending"
+	PkgRunning        = "running"
+	PkgAwaitingReview = "awaiting-review"
+	PkgReviewing      = "reviewing"
+	PkgReworking      = "reworking"
+	PkgPassed         = "passed"
+	PkgPublished      = "published"
+	PkgDone           = "done"
+	PkgNeedsHuman     = "needs-human"
+)
+
+// 步骤业务类型，决定执行完成后的归约路径。
+const (
+	StepKindInitial   = "initial"
+	StepKindRework    = "rework"
+	StepKindRepair    = "repair"
+	StepKindReview    = "review"
+	StepKindColdStart = "cold-start"
+	StepKindContinue  = "continue"
+	StepKindResume    = "resume"
+)
+
+// 写入观察状态：只有显式 "none" 才证明本轮没有发生代码写入。
+const (
+	WriteNone    = "none"
+	WriteWritten = "written"
+	WriteUnknown = "unknown"
+)
+
+// Runner 在独立协程中执行 Step，并通过 emit 回报过程观察（如送达回执、写入观察）。
+// Run 返回后 Engine 收到一次终结 StepEvent；长任务绝不能直接在 Engine loop 中执行。
+type Runner interface {
+	Run(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error)
+}
+
+// RunnerFunc 允许用普通函数构造 Runner（用于测试夹具与轻量适配）。
+type RunnerFunc func(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error)
+
+// Run 实现 Runner 接口。
+func (f RunnerFunc) Run(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
+	return f(ctx, spec, emit)
+}
+
+// StepSpec 是一次 Step 固定不变的输入绑定：成员、cwd、worktree、包、规则摘要与 ActionPlan。
+// SessionID 是工作会话 ID；BackendSessionID 是对应 CLI/驱动的后端会话 ID（空表示新建）。
+type StepSpec struct {
+	ID                         string
+	RunID                      string
+	SessionID                  string
+	MemberID                   agent.MemberID
+	RoleID                     string
+	Cwd                        string
+	Worktree                   string
+	WorkPackageID              string
+	Round                      int
+	AgentID                    string
+	Driver                     string
+	Entry                      string
+	EntryVersion               string
+	BackendSessionID           string
+	Model                      string
+	Prompt                     string
+	RolePrompt                 string
+	Approval                   string
+	RoleOwns                   []string
+	Schema                     json.RawMessage
+	Sandbox                    string
+	ActionPlan                 agent.ActionPlan
+	Owns                       []string // 仓库工作包 owns（写域声明）
+	OutboxOwns                 []string // 角色冻结 Owns（outbox/<file> 白名单）
+	Depends                    []string
+	Kind                       string
+	Origin                     string // new | resume | cold-start
+	ColdStarted                bool
+	PriorSessionID             string
+	IsRepair                   bool
+	RepairOf                   string
+	ReworkAttempt              int
+	TargetReview               bool
+	HandoffInput               map[string][]byte
+	RequestedCwdCheck          string
+	RequestedEntryCheck        string
+	RequestedEntryVersionCheck string
+	FrozenRulesDigest          string
+	ReadOnly                   bool
+}
+
+// Step 是一次已登记步骤的状态记录，StepSpec 在创建后固定不变。
+type Step struct {
+	StepSpec
+	Reason          string `json:"reason,omitempty"`
+	Status          string
+	CancelRequested bool
+	Delivered       bool
+	WriteState      string
+	Final           string
+	Err             string
+	ErrKind         agent.ErrKind
+	ExitCode        int
+	Artifacts       []ArtifactRecord
+	ResultSessionID string
+	CreatedAt       time.Time
+	StartedAt       time.Time
+	FinishedAt      time.Time
+	Seq             int
+}
+
+func nowUTC() time.Time { return time.Now().UTC() }
+
+// ArtifactRecord 记录本步从白名单 outbox 收集回权威 handoff 的文件与原 hash。
+type ArtifactRecord struct {
+	Name       string    `json:"name"`
+	Path       string    `json:"path"`
+	SourcePath string    `json:"sourcePath"`
+	SHA256     string    `json:"sha256"`
+	Size       int64     `json:"size"`
+	StepID     string    `json:"stepId"`
+	Collected  time.Time `json:"collectedAt"`
+}
+
+// StepResult 是 Runner 执行一轮后的返回观察，不直接等同业务通过。
+type StepResult struct {
+	SessionID    string           `json:"sessionId,omitempty"`
+	Final        string           `json:"final,omitempty"`
+	Err          error            `json:"-"`
+	ErrKind      agent.ErrKind    `json:"errKind,omitempty"`
+	ExitCode     int              `json:"exitCode"`
+	WriteState   string           `json:"writeState,omitempty"`
+	Delivered    bool             `json:"delivered"`
+	StopFacts    *agent.StopFacts `json:"stopFacts,omitempty"`
+	ReviewRaw    json.RawMessage  `json:"reviewRaw,omitempty"`
+	Cwd          string           `json:"cwd,omitempty"`
+	Entry        string           `json:"entry,omitempty"`
+	EntryVersion string           `json:"entryVersion,omitempty"`
+	Artifacts    []string         `json:"artifacts,omitempty"`
+	ColdStarted  bool             `json:"coldStarted"`
+}
+
+// StepEvent 是回流到 Engine evCh 的观察事件（runner 过程事件或外部投递的审查观察）。
+type StepEvent struct {
+	RunID      string           `json:"runId,omitempty"`
+	StepID     string           `json:"stepId,omitempty"`
+	MemberID   agent.MemberID   `json:"memberId,omitempty"`
+	Kind       string           `json:"kind"`
+	WriteState string           `json:"writeState,omitempty"`
+	SessionID  string           `json:"sessionId,omitempty"`
+	Cwd        string           `json:"cwd,omitempty"`
+	ErrKind    agent.ErrKind    `json:"errKind,omitempty"`
+	Err        string           `json:"err,omitempty"`
+	Final      string           `json:"final,omitempty"`
+	ReviewRaw  json.RawMessage  `json:"reviewRaw,omitempty"`
+	Delivered  bool             `json:"delivered,omitempty"`
+	StopFacts  *agent.StopFacts `json:"stopFacts,omitempty"`
+	Data       json.RawMessage  `json:"data,omitempty"`
+	At         time.Time        `json:"at,omitempty"`
+}
+
+// 公开过程事件类型；终结事件由 Engine 在 Runner.Run 返回后内部生成。
+const (
+	// EvStepStarted 步骤启动观察事件。
+	EvStepStarted = "started"
+	// EvDelivered 打回 prompt 已送达后端会话的回执事件。
+	EvDelivered = "delivered"
+	// EvWriteObserved 工具/执行器观察到实际代码写入的事件。
+	EvWriteObserved = "write-observed"
+	// EvProgress 普通流式进度事件（只记录不改业务终态）。
+	EvProgress = "progress"
+	// EvStopFacts 携带 StopFacts 停止事实的事件。
+	EvStopFacts = "stop-facts"
+)
+
+// Command 是对外提交给 Engine 串行循环的命令，ID 为持久化幂等键。
+type Command struct {
+	ID              string
+	SessionID       string
+	RunID           string
+	MemberID        agent.MemberID
+	Kind            string
+	ExpectedVersion uint64
+	Payload         json.RawMessage
+}
+
+// CommandResult 是命令处理完成后的同步回复；重复同内容命令返回第一次结果。
+type CommandResult struct {
+	CommandID   string            `json:"commandId,omitempty"`
+	Accepted    bool              `json:"accepted"`
+	Duplicate   bool              `json:"duplicate"`
+	Version     uint64            `json:"version"`
+	SessionID   string            `json:"sessionId,omitempty"`
+	RunID       string            `json:"runId,omitempty"`
+	StepID      string            `json:"stepId,omitempty"`
+	StepIDs     []string          `json:"stepIds,omitempty"`
+	Status      string            `json:"status,omitempty"`
+	Reason      string            `json:"reason,omitempty"`
+	RulesDigest string            `json:"rulesDigest,omitempty"`
+	FrozenRules agent.FrozenRules `json:"frozenRules"`
+	Data        json.RawMessage   `json:"data,omitempty"`
+}
+
+// 命令 Kind 常量。
+const (
+	// CmdSessionStart 创建并冻结工作会话规则、写入快照与首个 run。
+	CmdSessionStart = "session.start"
+	// CmdContinue 按同一冻结规则在工作会话上发起新一轮 run。
+	CmdContinue = "session.continue"
+	// CmdFinishRun 结束当前 run 交付但保持工作会话可继续对话。
+	CmdFinishRun = "run.finish"
+	// CmdSubmitStep 提交一个单步执行请求。
+	CmdSubmitStep = "step.submit"
+	// CmdRetryRework 在未消耗打回额度（确认未写代码）且可重试时显式重派打回。
+	CmdRetryRework = "rework.retry"
+	// CmdSubmitPackages 提交一批工作包进入调度队列。
+	CmdSubmitPackages = "packages.submit"
+	// CmdCancelStep 请求取消指定步骤（未证实停止不释放锁）。
+	CmdCancelStep = "step.cancel"
+	// CmdResumeStep 用户显式恢复步骤（已取消步骤需显式确认）。
+	CmdResumeStep = "step.resume"
+	// CmdSubmitReview 提交一份 review.json 原文，由 Engine 做协议校验与业务归约。
+	CmdSubmitReview = "review.submit"
+	// CmdPublishPackage 确认某已通过包合并入 mission 分支并放行后续依赖。
+	CmdPublishPackage = "package.publish"
+	// CmdAbandonStop 携带 ConfirmAbandon 显式确认放弃等待（不消 tombstone）。
+	CmdAbandonStop = "stop.abandon"
+	// CmdUpdateRules 请求修改会话规则（冻结后拒绝并返回冻结值）。
+	CmdUpdateRules = "session.update-rules"
+	// CmdChangeModel 请求切换模型（冻结后拒绝并返回冻结值）。
+	CmdChangeModel = "session.change-model"
+	// CmdChangeRole 请求切换角色（冻结后拒绝并返回冻结值）。
+	CmdChangeRole = "session.change-role"
+	// CmdAddMember 请求加入成员（冻结后拒绝并返回冻结值）。
+	CmdAddMember = "session.add-member"
+)
+
+// 命令 Payload 类型。
+type (
+	// StartSessionPayload 在首次有效输入时建立冻结会话与首个 run。
+	StartSessionPayload struct {
+		RunID       string
+		Dir         string
+		Cwd         string
+		Repo        string
+		MissionRef  string
+		DefaultRole string
+		GroupName   string
+		WorkMerge   string
+		MergeConfig string
+		MaxRounds   int
+		FrozenRules agent.FrozenRules
+		Packages    []agent.WorkPackage
+		Handoff     map[string][]byte
+		Bindings    []agent.SessionBinding
+	}
+
+	// ContinuePayload 在完成当前 run 后按同一冻结规则发起新一轮对话。
+	ContinuePayload struct {
+		RunID     string
+		UserInput string
+		MemberID  agent.MemberID
+		Prompt    string
+		Handoff   map[string][]byte
+	}
+
+	// FinishRunPayload 完成当前 run 交付但不关闭工作会话。
+	FinishRunPayload struct {
+		RunID string
+	}
+
+	// SubmitPackagesPayload 把计划工作包交给调度器排队；QueueOnly=true 时只排队不立即准入。
+	SubmitPackagesPayload struct {
+		RunID     string
+		Packages  []agent.WorkPackage
+		Plans     map[string]agent.ActionPlan
+		Worktrees map[string]string
+		Prompts   map[string]string
+		Handoff   map[string][]byte
+		QueueOnly bool
+	}
+
+	// SubmitStepPayload 提交一个单步执行请求（可指定成员、包、写域 ActionPlan 等）。
+	SubmitStepPayload struct {
+		Entry            string
+		EntryVersion     string
+		RunID            string
+		StepID           string
+		MemberID         agent.MemberID
+		WorkPackageID    string
+		Cwd              string
+		Worktree         string
+		Prompt           string
+		Kind             string
+		BackendSessionID string
+		ActionPlan       agent.ActionPlan
+		ReadOnly         bool
+		Depends          []string
+		Owns             []string
+	}
+
+	// ReworkRetryPayload 在确认未发生写入且未消耗轮次后显式重试打回。
+	ReworkRetryPayload struct {
+		RunID     string
+		PackageID string
+	}
+
+	// CancelPayload 请求取消在飞步骤。
+	CancelPayload struct {
+		RunID  string
+		StepID string
+	}
+
+	// ResumePayload 用户显式恢复步骤的原会话 resume。
+	ResumePayload struct {
+		RunID             string
+		StepID            string
+		ExplicitCancelled bool
+	}
+
+	// ReviewSubmitPayload 提交一份待校验的 review.json 原文。
+	ReviewSubmitPayload struct {
+		RunID          string
+		PackageID      string
+		ReviewerMember agent.MemberID
+		ReviewRaw      json.RawMessage
+		CommitSHA      string
+	}
+
+	// PublishPayload 请求确认某包候选提交已合并入 mission 分支。
+	PublishPayload struct {
+		RunID       string
+		PackageID   string
+		MergeCommit string
+		ApprovedSHA string
+		Confirmed   bool
+	}
+
+	// MutateRulesPayload 用于冻结后改规则/角色/模型请求（将被拒绝并回传冻结值）。
+	MutateRulesPayload struct {
+		Rules    agent.FrozenRules
+		Roles    []agent.FrozenRole
+		Model    string
+		MemberID agent.MemberID
+	}
+
+	// ConfirmAbandon 是放弃等待的显式确认；缺 Confirmed/Reason/Actor 一律拒绝。
+	ConfirmAbandon struct {
+		Confirmed   bool
+		Reason      string
+		Actor       string
+		StepID      string
+		TombstoneID string
+		At          time.Time
+	}
+)
+
+// Abandonment 是持久化的放弃等待决定；不会消除 tombstone 或写域阻断。
+type Abandonment struct {
+	StepID      string         `json:"stepId,omitempty"`
+	TombstoneID string         `json:"tombstoneId,omitempty"`
+	MemberID    agent.MemberID `json:"memberId,omitempty"`
+	Reason      string         `json:"reason"`
+	Actor       string         `json:"actor"`
+	Confirmed   bool           `json:"confirmed"`
+	Time        time.Time      `json:"time"`
+}
+
+// MemberBinding 保存成员当前已核实的后端会话、cwd、worktree 与成员级未证实锁。
+type MemberBinding struct {
+	MemberID         agent.MemberID    `json:"memberId"`
+	AgentID          string            `json:"agentId"`
+	Driver           string            `json:"driver"`
+	Entry            string            `json:"entry"`
+	EntryVersion     string            `json:"entryVersion"`
+	Model            agent.ModelChoice `json:"model"`
+	BackendSessionID string            `json:"backendSessionId"`
+	Cwd              string            `json:"cwd"`
+	Worktree         string            `json:"worktree"`
+	Locked           bool              `json:"locked"`
+	LockReason       string            `json:"lockReason"`
+	PriorSessionIDs  []string          `json:"priorSessionIds,omitempty"`
+}
+
+// SessionState 是冻结工作会话的权威状态。
+type SessionState struct {
+	ID              string                      `json:"id"`
+	Dir             string                      `json:"dir"`
+	Repo            string                      `json:"repo,omitempty"`
+	DefaultRole     string                      `json:"defaultRole"`
+	GroupName       string                      `json:"groupName"`
+	Frozen          bool                        `json:"frozen"`
+	Closed          bool                        `json:"closed"`
+	RulesDigest     string                      `json:"rulesDigest"`
+	FrozenRules     agent.FrozenRules           `json:"frozenRules"`
+	FrozenRulesJSON json.RawMessage             `json:"frozenRulesJson"`
+	RunIDs          []string                    `json:"runIds"`
+	CurrentRunID    string                      `json:"currentRunId"`
+	Merge           string                      `json:"merge"`
+	MaxRounds       int                         `json:"maxRounds"`
+	Bindings        map[string]MemberBinding    `json:"bindings"`
+	Roles           map[string]agent.FrozenRole `json:"roles"`
+	Abandonments    []Abandonment               `json:"abandonments,omitempty"`
+}
+
+// RoundAttempt 是已先落盘 intent 的一次打回轮次尝试，按写入证据确认是否消耗额度。
+type RoundAttempt struct {
+	Number     int       `json:"number"`
+	StepID     string    `json:"stepId"`
+	IntentID   string    `json:"intentId"`
+	Delivered  bool      `json:"delivered"`
+	WriteState string    `json:"writeState"`
+	State      string    `json:"state"`
+	StartedAt  time.Time `json:"startedAt"`
+}
+
+// PackageState 是一个工作包的执行、审查、轮次与发布状态。
+type PackageState struct {
+	ID               string         `json:"id"`
+	Goal             string         `json:"goal"`
+	Owns             []string       `json:"owns"`
+	Depends          []string       `json:"depends"`
+	ACs              []string       `json:"ac"`
+	Assignee         agent.MemberID `json:"assignee"`
+	Status           string         `json:"status"`
+	Reason           string         `json:"reason,omitempty"`
+	ReworkRounds     int            `json:"reworkRounds"`
+	CodeVersion      int            `json:"codeVersion"`
+	ReviewPassed     bool           `json:"reviewPassed"`
+	ApprovedSHA      string         `json:"approvedSha,omitempty"`
+	MergeCommit      string         `json:"mergeCommit,omitempty"`
+	ReviewMember     agent.MemberID `json:"reviewMember,omitempty"`
+	LastIssues       []agent.Issue  `json:"lastIssues,omitempty"`
+	PendingRework    *RoundAttempt  `json:"pendingRework,omitempty"`
+	RetryableRework  bool           `json:"retryableRework,omitempty"`
+	ActiveStepID     string         `json:"activeStepId,omitempty"`
+	Worktree         string         `json:"worktree,omitempty"`
+	SchemaRepairUsed bool           `json:"schemaRepairUsed"`
+	QueueOnly        bool           `json:"queueOnly,omitempty"`
+}
+
+// RunState 是一次 run 的执行与包/步骤状态。
+type RunState struct {
+	ID           string                   `json:"id"`
+	SessionID    string                   `json:"sessionId"`
+	State        string                   `json:"state"`
+	Cwd          string                   `json:"cwd"`
+	Repo         string                   `json:"repo,omitempty"`
+	MissionRef   string                   `json:"missionRef,omitempty"`
+	Merge        string                   `json:"merge"`
+	MaxRounds    int                      `json:"maxRounds"`
+	Finished     bool                     `json:"finished"`
+	NeedsHuman   bool                     `json:"needsHuman"`
+	Reason       string                   `json:"reason,omitempty"`
+	Packages     map[string]*PackageState `json:"packages"`
+	PackageOrder []string                 `json:"packageOrder"`
+	Steps        map[string]*Step         `json:"steps"`
+	StepOrder    []string                 `json:"stepOrder"`
+	Abandonments []Abandonment            `json:"abandonments,omitempty"`
+	HandoffDir   string                   `json:"handoffDir,omitempty"`
+	CreatedAt    time.Time                `json:"createdAt"`
+	Version      uint64                   `json:"version"`
+}
+
+// Projection 是对外只读快照，包含状态、事实、view refs 以及 can-act/disabled/reason。
+type Projection struct {
+	Version      uint64                  `json:"version"`
+	SessionID    string                  `json:"sessionId,omitempty"`
+	RunID        string                  `json:"runId,omitempty"`
+	State        string                  `json:"state"`
+	Sessions     map[string]SessionState `json:"sessions"`
+	Runs         map[string]RunState     `json:"runs"`
+	Facts        map[string]string       `json:"facts"`
+	ViewRefs     []string                `json:"viewRefs"`
+	CanAct       bool                    `json:"canAct"`
+	Disabled     bool                    `json:"disabled"`
+	Reason       string                  `json:"reason"`
+	NeedsHuman   bool                    `json:"needsHuman"`
+	FrozenRules  agent.FrozenRules       `json:"frozenRules"`
+	RulesDigest  string                  `json:"rulesDigest"`
+	Tombstones   []store.Tombstone       `json:"tombstones,omitempty"`
+	Abandonments []Abandonment           `json:"abandonments,omitempty"`
+}
