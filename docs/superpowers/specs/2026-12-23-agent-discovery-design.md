@@ -22,7 +22,7 @@
 
 ```
 internal/agent/
-  agent.go        # Agent 接口（不变）+ 新增 Discoverer 接口
+  agent.go        # Agent 接口（Probe 签名按本规格修订）+ 新增 Discoverer 接口
   scan.go         # 扫描编排（薄层）：生成候选路径 → 逐家调 Probe → 写配置
   registry/
     builtin.toml  # go:embed 内置清单：每家 CLI 的声明
@@ -35,8 +35,8 @@ internal/agent/
 
 | 层 | 职责 | 不负责 |
 | --- | --- | --- |
-| `registry` | 声明：候选命令名、额外搜索目录、最低运行时（Node 版本等）、适配器类型（`dsh` / `stub-acp` / `stub-none`） | 执行探测 |
-| 适配器 `Probe` | 在候选位置定位可执行文件 → 跑 `--version` 解析版本 → 检查运行时依赖 → 模型探测 → 返回 `ProbeResult` | 写配置；dsh 适配器在此之上做 `--help` 能力位探测（Caps，现有设计不变） |
+| `registry` | 声明：候选命令名、额外搜索目录、最低运行时（Node 版本等）、适配器类型（`dsh` / `stub-acp`） | 执行探测 |
+| 适配器 `Probe` | 在候选位置定位可执行文件 → 跑 `--version` 解析版本 → 检查运行时依赖 → 模型探测 → 返回 `ProbeResult` | 写配置；dsh 适配器在 Probe 内一并做 `--help` 能力位探测（Caps 并入 ProbeResult，替代 design.md §7.1 原签名） |
 | `scan.go` | 合并候选路径、按注册表逐家调 Probe、收集结果写 `agents.json` | 任何单家特判 |
 
 ### Discoverer 接口
@@ -106,6 +106,7 @@ const (
 ### 3.2 超时与跳过
 
 - 单家 `--version` 探测 8 秒；单家模型探测 5 秒；全局扫描 60 秒软超时。超时的家标 broken（Err = 超时）。
+- **运行时依赖不满足**（RuntimeOK = false，如需要 Node ≥ 22.19 而本机版本过旧）：不另设状态，视为 broken，Err 写明缺什么（如「需要 Node ≥ 22.19，当前 v20.2」）；该 agent 被选中运行时**直接报错并停止当前任务**，不降级续跑。
 - 扫描页全程可**跳过**：跳过后扫描在后台继续，写完照样落盘，完成后 UI 通知。
 - 扫完 0 家可用：照常进主界面，工作区页顶部提示「未发现任何可用 agent CLI，请检查安装或到设置页手动添加」。
 
@@ -160,7 +161,7 @@ dsh 的模型探测优先级：
   ],
   "manual": [
     {
-      "id": "dsh",
+      "id": "dsh-2",
       "path": "D:\\tools\\dsh.exe",
       "version": "0.3.0-rc.4",
       "status": "available",
@@ -173,8 +174,9 @@ dsh 的模型探测优先级：
 ```
 
 - `manual` 数组与自动扫描结果分开存储；手动条目刷新不清除。手动添加的「验证」= 对该路径运行一次完整 Probe（含模型探测），验证通过才入列表。
+- **重扫范围**：刷新重扫只覆盖注册表自动条目；手动条目保持缓存，仅可在设置页对它单独「重新探测」。
 - **id 唯一化**：手动添加的条目若 id 与已有条目冲突，自动加数字后缀（`dsh` → `dsh-2`、`dsh-3`…），保证 agents.json 内所有条目 id 唯一；角色 TOML 用这个唯一 id 绑定。设置页可删除手动条目（删除后引用它的角色按 §6「agent 消失」处理）。
-- 刷新时若自动扫描发现与手动条目同 ID 的 CLI（路径不同），两条都保留，UI 提示疑似重复。
+- **疑似重复**：按「同一注册表条目类型、路径不同」判定，不按 id——手动 `dsh-2`（`D:\tools\dsh.exe`）与自动 `dsh`（npm 路径）并存时 UI 提示疑似重复，条目本身都保留。
 
 ### 4.2 角色配置（修订 §10.1 TOML）
 
@@ -202,6 +204,7 @@ model = ""     # 可覆盖角色的
 ### 5.2 设置页「Agent」区块
 
 - 列表每行：名称 | 版本 | 状态 | 模型数 | [重新探测]（单家，只重跑该家 Probe）。
+- **uninstalled 条目也显示**（状态列标「已卸载」，可单独重新探测）；删除仅对手动条目提供。
 - 底部动作条：[ 重新扫描全部 ]、[ 手动添加 Agent ]。
 - 手动添加：填可执行文件路径 + 从下拉选 CLI 类型（来自注册表）→ 验证 → 入列表。
 
@@ -240,7 +243,7 @@ Model: [ 默认（跟随 CLI 配置） ▾ ]   （选项随 Agent 切换联动�
 
 实施本设计时同步修订：
 
-1. **§5.1**：扫描范围从"仅 dsh"扩为"注册表 ~20 家可发现、dsh 可驱动"；补充模型发现；补充系统级 PATH 合并。
+1. **§5.1**：扫描范围从"仅 dsh"扩为"注册表 ~20 家可发现、dsh 可驱动"；补充模型发现；补充系统级 PATH 合并；**三状态体系（已发现 / 待验证 / 上次失败）替换为本规格的 available / broken / pending-driver / uninstalled**（「待验证 / 上次失败」描述的是任务运行历史，由 run 记录表达，不再作为 agent 发现状态）。
 2. **§7**：`Agent.Probe` 与新发现逻辑合并为一个带 candidates 的 `Probe(ctx, candidates) (ProbeResult, error)`（Caps 并入 ProbeResult）；新增 `Discoverer` 接口、`ModelInfo`、`AgentStatus`（available / broken / pending-driver / uninstalled）；新增 stub 适配器说明；§7.3 dsh 适配器补充"Probe 同时产出模型清单"。
 3. **§10.1**：角色 TOML 改用 `[role]` 表格式（与规格 §4.2 一致）；`model` 字段语义明确为下拉选择值，空 = 跟随 CLI 默认。
 4. **§13**：设置页增加 Agent 区块（列表/重扫/手动添加）；工作区页增加默认 agent 选择与刷新按钮；新增首启扫描页。
@@ -252,6 +255,7 @@ Model: [ 默认（跟随 CLI 配置） ▾ ]   （选项随 Agent 切换联动�
 
 - **M1**：Discoverer 接口（合并后的 Probe）+ registry + dsh 适配器 Probe（含模型探测，v1 唯一做真实模型探测的适配器）+ scan.go（4 worker 并行）+ agents.json 读写 + coagents-cli 扫描子命令。
 - **下一步（M1 后待排期）**：为 stub 家族逐家实现真实模型探测（命令面 / 配置文件解析 / 静态清单内容校准）——与 §16 待定项第 9 条联动。
+- **M4 备注（避免误判）**：发现厂商 CLI ≠ M4 就能直接驱动。`claude` / `codex` 等厂商 CLI 本身不说 ACP，M4 驱动它们依赖独立的 ACP 适配器包（如 `@agentclientprotocol/claude-agent-acp`、`@agentclientprotocol/codex-acp`）。届时 Probe 需同时检查厂商 CLI 与其适配器包是否已装，缺适配器包时状态说明要指明缺的是哪一个。
 - **M3**（v1 UI）：首启扫描页、设置页 Agent 区块、工作区默认 agent 下拉 + 刷新、角色页 agent + 模型联动选择。
 - **M4**：stub-acp 家族转正为 ACP 适配器；发现层零改动。
 
