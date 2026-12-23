@@ -491,25 +491,37 @@ func reservationCoversKey(ts ScopeTombstone, k DomainKey) bool {
 	if k.Kind == "path" {
 		res := NormalizeScopePath(k.Resource)
 		for _, p := range ts.Paths {
-			if pathScopeCovers(NormalizeScopePath(p), res) {
-				return true
+			// ts.RepoIdentity 非空时，仓库身份必须与预留一致（不同仓库同名路径不受该预留覆盖）。
+			if ts.RepoIdentity != "" && k.Identity != ts.RepoIdentity {
+				continue
+			}
+			if ts.RepoIdentity == "" && k.Identity == "" {
+				// 两侧均未提供仓库身份时才允许纯路径匹配；一方有一方空保守不匹配 ts.Paths（由下方 WriteKeys 精确键兜底）。
+				continue
+			}
+			if ts.RepoIdentity != "" || k.Identity == "" {
+				if pathScopeCovers(NormalizeScopePath(p), res) {
+					return true
+				}
 			}
 		}
 		for _, wk := range ts.WriteKeys {
-			if wk.Kind == "path" && (wk.Identity == k.Identity || wk.Identity == "") &&
+			if wk.Kind == "path" && wk.Identity == k.Identity &&
 				pathScopeCovers(NormalizeScopePath(wk.Resource), res) {
 				return true
 			}
 		}
 		return false
 	}
-	for _, d := range ts.Deps {
-		if d == k.Resource {
-			return true
+	if k.Kind == "deps" {
+		for _, d := range ts.Deps {
+			if d == k.Resource {
+				return true
+			}
 		}
 	}
 	for _, wk := range ts.WriteKeys {
-		if wk.Kind == k.Kind && wk.Resource == k.Resource {
+		if wk.Kind == k.Kind && wk.Identity == k.Identity && wk.Resource == k.Resource {
 			return true
 		}
 	}
@@ -527,6 +539,14 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 	kind := req.Kind
 	if kind == "" {
 		kind = "tool"
+	}
+	switch kind {
+	case "tool", "model", "rpc", "publish", "ui-draft", "observe":
+	default:
+		return ScopeDecision{Allowed: false, Status: ScopeDenied, Reasons: []string{"未知的 ScopeRequest.Kind=" + kind + "（不在允许动作类型内）"}}
+	}
+	if kind == "ui-draft" {
+		return ScopeDecision{Allowed: false, Status: ScopeDenied, Reasons: []string{"ui-draft 仅允许 PureUI 且 LocalOnly 的纯本地草稿"}}
 	}
 
 	// 权限未冻结（Sandbox 为空）一律拒绝。
@@ -565,8 +585,8 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"请求携带未闭合 UnknownKinds/UnknownScopes 副作用屏障"}}
 	}
 
-	// 写域 Complete=false（含模型回合、RPC、自定义工具）一律视为未知写屏障阻断；只有 Write.Complete=true 才能继续。
-	if !req.Write.Complete && kind != "observe" {
+	// 写域 Complete=false（含模型回合、RPC、带工具名的观察请求）一律视为未知写屏障阻断。
+	if !req.Write.Complete {
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"请求写域 Complete=false（Unknown），不能凭 Read 完整或工具名推断无写"}}
 	}
 
@@ -575,9 +595,18 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取持久化 tombstone 失败: " + err.Error()}}
 	}
 
+	// 自身关联的预留若已处于 Cancelling 或 Abandoned，禁止再以该 IntentID 发起任何共享动作。
+	if req.IntentID != "" {
+		for _, ts := range tombstones {
+			if ts.IntentID == req.IntentID && (ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned) {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"自身预留处于 Cancelling/Abandoned 未闭合状态，禁止借同一 IntentID 继续执行共享动作: " + req.IntentID}}
+			}
+		}
+	}
+
 	// Cancelling 阶段：禁止一切共享 tool/rpc/model/publish（含不相交只读 RPC 与模型回合）。
 	for _, ts := range tombstones {
-		if ts.Phase == ScopePhaseCancelling && ts.IntentID != req.IntentID {
+		if ts.Phase == ScopePhaseCancelling {
 			return ScopeDecision{
 				Allowed: false, Status: ScopeBlocked,
 				Reasons: []string{"存在正在取消且未证实停止的动作，Cancelling 期间禁止共享工具/RPC/模型回合: " + ts.IntentID},

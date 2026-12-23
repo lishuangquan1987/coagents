@@ -880,7 +880,8 @@ func evidenceCoversKey(ev ScopeEvidence, k agent.DomainKey) bool {
 }
 
 func evidenceCoversUnknown(ev ScopeEvidence, u string) bool {
-	return ev.ScopeRef == "unknown:"+u || ev.ScopeRef == u || (ev.EffectID != "" && ev.EffectID == u)
+	// 只接受显式 unknown:<精确名称> 格式，不匹配普通路径 ScopeRef，也不拿 EffectID 碰撞类别名。
+	return u != "" && ev.ScopeRef == "unknown:"+u
 }
 
 func unreleasedWriteKeys(ts ScopeTombstone) []agent.DomainKey {
@@ -966,10 +967,14 @@ func (m *ScopeManager) ApplyEvidence(ev ScopeEvidence) (ScopeTombstone, error) {
 		}
 		sort.Strings(ts.ReleasedScopes)
 
-		// 逐项移除被明确覆盖的 UnknownKinds / UnknownScopes，绝不清空未列项。
+		// Unknown 屏障（未知副作用类别/外部作用域/未知写）与普通路径写键独立：
+		// 外部作用域未知项只能由 external-scope-settled（且停证成立）的专属 unknown:<name> 证据逐项解除；
+		// UnknownWrite（全局未知写）只能由完整停证 + 独立 unknown:write 证据解除，绝不随局部路径写键证据顺带清除。
+		stopProven := EvaluateStopProof(ts.StopFacts).Stopped
+		canClearExternalUnknown := ev.Kind == "external-scope-settled" && stopProven
 		var remainKinds []string
 		for _, u := range ts.UnknownKinds {
-			if canReleaseWriteKeys && evidenceCoversUnknown(ev, u) {
+			if canClearExternalUnknown && evidenceCoversUnknown(ev, u) {
 				continue
 			}
 			remainKinds = append(remainKinds, u)
@@ -977,13 +982,13 @@ func (m *ScopeManager) ApplyEvidence(ev ScopeEvidence) (ScopeTombstone, error) {
 		ts.UnknownKinds = remainKinds
 		var remainScopes []string
 		for _, u := range ts.UnknownScopes {
-			if canReleaseWriteKeys && evidenceCoversUnknown(ev, u) {
+			if canClearExternalUnknown && evidenceCoversUnknown(ev, u) {
 				continue
 			}
 			remainScopes = append(remainScopes, u)
 		}
 		ts.UnknownScopes = remainScopes
-		if ts.UnknownWrite && (ev.ScopeRef == "unknown:*" || ev.ScopeRef == "unknown:write") && canReleaseWriteKeys {
+		if ts.UnknownWrite && ev.Kind == "external-scope-settled" && stopProven && ev.ScopeRef == "unknown:write" {
 			ts.UnknownWrite = false
 		}
 		if !containsString(ts.ProofRefs, ev.Ref) {
