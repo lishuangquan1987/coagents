@@ -1,0 +1,487 @@
+# Coagents 设计文档
+
+> 状态：Draft v0.1 · 2026-12-23
+> 范围：本地优先的多角色编程智能体编排台。本文汇总立项讨论的结论；标 **待定** 的部分见 §16。
+
+## 1. 一句话
+
+**Coagents 是本地优先的多角色编程智能体编排台**：不登录、不注册，打开一个 Git 工作区，自动发现本机已装好的编程 Agent CLI，用三个内置角色（需求分析师 / 代码编写者 / 代码审核者）组队并行完成任务；审查不合格就带着意见打回给编写者重做，直到通过或达到轮次上限交还给人。
+
+## 2. 背景与定位
+
+2026 年已经出现一批“多智能体编程”产品，但各占一个位置：
+
+| 产品 | 形态 | 强项 | 与 Coagents 的差别 |
+| --- | --- | --- | --- |
+| Multica | 团队 Agent 工作台（看板 + 小队 + 工作流） | 多人协作、权限、审批流程 | Coagents 不做多人、不做云端看板 |
+| Orca | 桌面 IDE（并行 worktree + 编排层 + Bot） | 显式编排原语、事件触发、移动端 | Coagents 更轻：角色是配置，不做 IDE/Bot |
+| Codeg | 多智能体编码工作台（ACP 统一会话 + 待办队列） | 聚合 20 家 CLI、验收制、多端 | Coagents 内建三角色闭环，聚焦“角色可改的编排” |
+| Troupe | tmux + 多角色 + worktree（TypeScript） | 计划先行、角色分 worktree | Coagents 是 Go 桌面单二进制，不依赖 tmux |
+
+Coagents 的四个差异点：
+
+1. **零账号**：打开即用，不登录、不注册、无云端；凭证完全沿用各 CLI 自己的配置。
+2. **单二进制桌面应用**：纯 Go UI（mygo-antdesign）+ 内置编排引擎，三端一致。
+3. **角色即配置**：内置三角色开箱可用，提示词、沙箱、输出 schema 全部可改，支持自定义角色。
+4. **闭环而非流水线**：审查失败不是“报告给你”，而是自动带意见回到写代码的同一会话续改。
+
+## 3. 产品原则
+
+1. **本地优先、无账号**：所有状态落盘本机；不转售模型、不存 API Key、不读 CLI 凭证文件。
+2. **角色是配置，轮次是状态**：角色是可编辑的声明（TOML）；run / step / 轮次是持久化状态。
+3. **用 agent 已经配好的模型**：默认不传模型参数，走 CLI 默认配置；按角色覆盖模型是可选能力（能力位允许时）。
+4. **审查不通过 = 打回同一个人**：resume 同一会话续改，它记得自己写过什么。
+5. **并行从 v1 开始，隔离靠 git worktree**，不靠提示词里写“请不要改同一个文件”。
+6. **可审计**：任务、每轮提示词、事件流、退出码、判定结果全部留档，可回放。
+7. **不自建智能体**：不自带模型、不自带 agent 循环，只做编排与呈现。
+
+v1 明确不做（Non-goals）：云托管、多人成员/权限/审批流、移动端、远程执行、远程 agent（A2A）、非 Git 工作区的并行、提示词市场。
+
+## 4. 术语
+
+| 术语 | 含义 |
+| --- | --- |
+| Workspace 工作区 | 用户打开的一个 Git 仓库目录 |
+| Agent CLI | 本机可执行的编程智能体后端（v1：DeepSeek Harness；后续 ACP 系） |
+| Role 角色 | 一份可编辑的角色声明：提示词 + 沙箱策略 + 输出 schema + 可选 agent/模型 |
+| Run | 一次任务执行，从用户提交到验收/失败/取消 |
+| Step / Turn | 某个角色的一轮执行 |
+| Session | 后端自己的会话 id（dsh `sessionId` / ACP `sessionId`），记忆载体 |
+| Worktree | 每个写角色独占的 Git 工作树 + 分支，隔离载体 |
+| Handoff | 角色之间交换文件的目录（spec / review / verdict / report） |
+| Caps | 适配器探测出的能力位 |
+
+## 5. 用户流程
+
+### 5.1 启动与发现
+
+- 启动即扫描 PATH 与已知安装位置的受支持 CLI，逐个运行 `--version` / `--help`，生成 `Caps`，结果按「路径 + 版本」缓存。
+- 状态只呈现三种：**已发现**（可执行 + 版本可读）、**待验证**（尚未跑过一次任务）、**上次失败**（附退出码与最后一条错误）。不显示、不保存任何凭证内容。
+- 发现是全局的；选择 agent 是在角色上做的。
+
+### 5.2 打开工作区
+
+- 选一个目录；v1 要求它是 Git 仓库（worktree 依赖 Git）。非 Git 目录给出 `git init` 提示，或降级为「单写者串行、无隔离」模式并明确标注。
+- 记住最近工作区列表（本地保存，无账号）。
+- 工作区级配置：默认 agent、启用的角色集合、角色提示词覆盖。
+
+### 5.3 建角色
+
+首次打开工作区时，三个内置角色自动出现在角色列表，可启用/停用、改提示词、换绑定 agent；也可以新建自定义角色。
+
+| id | 名称 | 定位 | 沙箱 | 产出 |
+| --- | --- | --- | --- | --- |
+| `analyst` | 需求分析师 | 主 Agent：澄清需求、输出 spec、拆解工作包、定验收标准、终验 | `read-only` | `spec.md`、`questions.json`、`verdict.json` |
+| `coder` | 代码编写者 | 按 spec 与工作包实现，提交到自己的分支 | `workspace-write` | 分支提交、`report.md` |
+| `reviewer` | 代码审核者 | 只读审查某个 commit 快照，对照 spec 给结论 | `read-only` | `review.json` |
+
+（“主 Agent”与“需求分析师”当前合为一个角色；是否拆成两个见 §16 待定。）
+
+### 5.4 一轮任务的主流程
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant E as Engine
+    participant A as 需求分析师
+    participant C as 代码编写者
+    participant R as 代码审核者
+
+    U->>E: 提交任务
+    E->>A: 澄清 + 输出 questions.json / spec.md
+    A-->>E: 有问题 → UI 呈现给用户，回答后继续
+    E->>A: 冻结 spec，拆解工作包（文件所有权、依赖）
+    E->>C: 并行启动各工作包（各自 worktree）
+    C-->>E: commit + report.md
+    E->>R: 审该 commit（detached worktree 快照，只读）
+    R-->>E: review.json（pass / fail + issues）
+    alt fail 且轮次 ≤ maxRounds
+        E->>C: resume 同会话 + 指明 issue 编号，续改
+    else pass
+        E->>A: 终验（逐条 AC 对照 verdict.json）
+        A-->>E: verdict
+        E->>U: 待验收：diff / 合并 / 打回
+    end
+```
+
+要点：
+
+- **需求不明确时由分析师提问**，问题结构化（`questions.json`），由 UI 询问用户，而不是分析师自问自答。
+- **拆解必须声明文件所有权**（每工作包 owns 哪些路径）；引擎检查重叠，重叠的工作包排队串行，不并行。
+- **审查对象是 commit 快照**（`base...head`），不是工作区未提交改动。
+- **打回 = resume 写者的同一个会话**：保留它“为什么这么写”的上下文。每条 issue 有 id，打回提示只需引用“处理 B-1、M-2”。
+- **超限交人**：同一任务打回超过 `maxRounds`（默认 3）仍未通过，run 进入 `needs-human`，由用户决定继续、改需求或放弃。
+
+### 5.5 运行页动作
+
+暂停/取消（终止当前子进程）、手动打回（不必等判定）、手动通过、合并到 mission 分支、查看 diff、查看某角色完整事件流。headless 模式下不能中途插话，取消后重跑或 resume 是可行路径（见 §14 风险）。
+
+## 6. 系统架构
+
+```mermaid
+flowchart TB
+    subgraph App["Coagents 单二进制（Go）"]
+        UI["UI 层<br/>mygo-antdesign 信号驱动"]
+        ENG["Engine 调度器<br/>状态机 · 轮次 · 打回"]
+        ROLES["角色库<br/>内置 go:embed + 用户覆盖"]
+        STORE["运行库<br/>runs/ JSONL + meta"]
+        WT["Worktree 管理器<br/>git worktree"]
+        RUN["Runner + 适配器<br/>探活 · spawn · 事件解析"]
+        UI <--> ENG
+        ENG --> ROLES
+        ENG --> STORE
+        ENG --> WT
+        ENG --> RUN
+    end
+
+    RUN -->|"spawn / resume（cwd 固定）"| DSH["Agent CLI 子进程<br/>dsh --profile headless --json"]
+    DSH -->|"JSONL 事件流"| RUN
+    DSH <-->|"读写"| FS["工作区 worktree<br/>.coagents/handoff · outbox"]
+    WT --> FS
+    FS --> STORE
+```
+
+### 6.1 组件职责
+
+| 组件 | 职责 | 不负责 |
+| --- | --- | --- |
+| UI | 渲染、收集输入、展示时间线与 diff | 任何状态流转判断 |
+| Engine | 状态机、轮次、打回、并发与互斥、超时/取消 | 解析模型文本、直接读写某家 CLI 的细节 |
+| 角色库 | 加载内置/覆盖角色，提示词版本哈希 | 运行 |
+| 运行库 | 追加写 run 记录与事件流，可回放 | 存储会话上下文（那是 CLI 的事） |
+| Worktree 管理器 | 创建/清理分支与工作树、合并 | 决定谁在哪个文件上工作（那是 plan 的职责） |
+| Runner | 进程生命周期、事件归一化、能力探测缓存 | 业务判定 |
+
+### 6.2 代码结构（计划）
+
+```
+cmd/coagents/            # 桌面入口
+cmd/coagents-cli/        # 无界面运行（CI / 调试 / 测试引擎）
+internal/ui/             # mygo-antdesign 视图
+internal/engine/         # 调度器、状态机、run/step 模型
+internal/roles/          # 内置角色（go:embed）、覆盖、自定义
+internal/agent/          # Agent 接口、Caps、Event、注册表、探测
+internal/agent/dsh/      # DeepSeek Harness 原生适配器（v1）
+internal/agent/acp/      # ACP 客户端适配器（v1.5）
+internal/worktree/       # git worktree 封装
+internal/store/          # runs、meta、events.jsonl、配置
+internal/verdict/        # review / verdict schema 与校验
+```
+
+### 6.3 并发模型
+
+- 每个 Step 一个 goroutine；所有状态迁移只在 Engine 单线程循环里发生（channel 收事件、定时器、UI 命令）。
+- 每角色同一时刻只允许一个 in-flight 的 Step（per-session 互斥锁）；不同角色可并行。
+- 每个 worktree 同一时刻只允许一个写者；只读审查可并发。
+- 事件总线：Engine →（channel）→ UI 主线程；MyGo 信号是否允许跨 goroutine 写入需实测，不允许就由 UI 自己维护接收循环（§16）。
+
+## 7. Agent CLI 抽象接口
+
+这是整个项目最重要的边界：**上层只认这个接口，不认任何具体 CLI**。
+
+### 7.1 Go 接口
+
+```go
+// Agent 是一个本机编程智能体后端的适配器。
+type Agent interface {
+    Name() string
+    // Probe 运行一次 --help/--version，得到能力位；结果按 路径+版本 缓存。
+    Probe(ctx context.Context) (Caps, error)
+    // Run 执行一轮：新会话（SessionID 为空）或续跑（SessionID 非空）。
+    Run(ctx context.Context, req Request, ev chan<- Event) (Result, error)
+}
+
+type Request struct {
+    SessionID string        // 空 = 新会话；非空 = resume（Cwd 必须与创建时一致）
+    Cwd       string        // 工作目录（某个 worktree）
+    Prompt    string        // 本轮用户/引擎消息
+    Role      RoleSpec      // 角色提示词与策略（适配器决定怎么注入）
+    Schema    json.RawMessage // 可选：结构化输出 JSON Schema
+    Sandbox   SandboxPolicy // read-only | workspace-write | full
+    Approval  ApprovalPolicy // never | ask（headless 下 ask 无人应答，默认 never）
+    Model     string        // 空 = 用 CLI 自己配置好的默认模型
+}
+
+type Result struct {
+    SessionID string
+    Final     string
+    ExitCode  int
+    Err       error
+}
+
+type Caps struct {
+    JSONStream     bool // 流式事件
+    Resume         bool // 按 sessionId 续跑
+    OutputSchema   bool // 结构化输出约束
+    Sandbox        bool // 只读/可写沙箱
+    ModelOverride  bool // 按轮覆盖模型
+    IntermediateAsk bool // 运行中可以提问/审批
+}
+
+type Event struct {
+    Kind   EventKind // session | status | text | thinking | tool_call | tool_result | plan | final | error
+    Seq    int
+    At     time.Time
+    Text   string
+    Tool   string
+    Data   json.RawMessage
+    Truncated bool  // 源端截断标记（例如 dsh 中间事件上限约 8 KiB）
+}
+```
+
+### 7.2 能力位与降级
+
+| Caps | 缺失时的降级 |
+| --- | --- |
+| `JSONStream` | 只能等进程结束读 stdout；时间线退化为“运行中/完成” |
+| `Resume` | 无法续会话，打回只能冷启动并靠 handoff 文件重建上下文（体验降级，需在角色上提示） |
+| `OutputSchema` | 在提示词里要求输出 JSON，引擎从 `Final` 提取并校验，失败重试一次，仍失败判 fail |
+| `Sandbox` | 提示词约束 + 只读工作树（`git worktree` 的只读副本）+ 事后 diff 审计 |
+| `ModelOverride` | 角色上的“模型覆盖”置灰，统一用 CLI 默认 |
+| `IntermediateAsk` | 运行中不能问人；提问由角色在 `Final` 里输出 `questions.json`，暂停等待用户 |
+
+### 7.3 dsh 原生适配器（v1）
+
+- **命令面有两个谱系**：官方 headless 文档是 `dsh --profile headless ...`；上游仓库另有 `deepseek exec ...` 一脉（含 `resume <session-id>`、`--output-schema`、`--sandbox`、`--ask-for-approval`、`--image`、`--add-dir`、`--ephemeral`）。适配器启动时用 `--help` 探测能力位，探测不到就报“该版本不可用”，不做猜。
+- 已验证存在的能力：`--json`（stdout 输出 JSONL：`session` 开头，中间 `status/text/thinking/tool_call/tool_result`，`final` 收尾，轮次外失败有 `error`）；`--session-id` 续跑（同 cwd、未知 id 直接失败、单会话同时仅一进程、拒绝跨 cwd 续跑）；退出码 0 完成 / 1 中止出错。
+- **版本锁定**：已知 `@deepseek-ai/dsh` 最新为 `0.3.0-rc.4`，上游明示 RC 会破兼容。CI 里对实测版本录 `--help` fixture，升级必须有人工确认。
+- **截断提醒**：中间事件字符串约 8 KiB 上限（带 `truncated`）；完整内容以 Trajectory 或我们自己的 `outbox` 文件为准。UI 长文本需要分页/折叠。
+- **判定不依赖解析散文**：审计结论走 `--output-schema`（若检测到支持），否则提示词 + JSON 提取 + 校验（见 §11）。
+
+### 7.4 ACP 适配器（v1.5）
+
+- 目标：用**一个** [Agent Client Protocol](https://agentclientprotocol.com/get-started/introduction) 客户端（JSON-RPC 2.0 over stdio）替代以后每接一家 CLI 写一个适配器。ACP 已覆盖 Codex CLI、Claude Agent、Gemini CLI、Cursor、Copilot、Goose 等，DeepSeek Harness 自己也带 `acp` profile。
+- 已规划的方法面：`initialize`（能力协商）、`session/new`、`session/prompt`、`session/cancel`、`session/update` 通知（流式文本/思考/工具调用/plan）、`session/request_permission`（映射为角色 Approval 策略）。
+- 注意：官方 `acp` profile 定位为 automation-only，历史回放等编辑器体验依赖第三方插件（如 `dsh-acp`），选用前实测；ACP 不覆盖 `--output-schema` 这类厂商能力，`Caps` 里保留降级位。
+
+### 7.5 适配器守则
+
+1. 不解析自然语言散文判断成败；信退出码 + `final` + schema；语义判断交给角色本身。
+2. 进程管理：`exec.CommandContext` + 显式 `Cancel`/`WaitDelay`，取消必须杀掉整个进程树（POSIX 进程组 / Windows Job Object 或 `taskkill /T`）。
+3. Windows 不弹黑窗（`CREATE_NO_WINDOW`）；路径用 filepath，不手拼分隔符。
+4. stdout 用足够大的 `bufio.Scanner`/`Reader`（> 1 MiB 或改用 Reader），别默认 64K。
+5. stderr 单独收集并截断入库（可能含推理与敏感路径）；不要把 stderr 和 stdout 混在一起喂日志。
+6. 适配器不持有全局状态；探活结果按 `路径+版本` 缓存，可被设置页“重新探测”清掉。
+
+## 8. 会话、记忆与文件
+
+### 8.1 三层记忆
+
+| 层 | 存在哪 | 管什么 | 丢了怎么办 |
+| --- | --- | --- | --- |
+| 会话 transcript | CLI 自己（如 `~/.dsh`） | 这个角色的“手感”：写过什么、为什么 | 由 handoff 文件重建上下文，冷启动继续 |
+| 运行记录 | `~/.coagents/runs/<run-id>/` | 可审计：提示词、事件、退出码、判定、轮次 | 我们的真相源，不依赖任何 CLI 的库格式 |
+| handoff 文件 | 见 8.3 | 角色之间的契约：spec、review、verdict、report | 丢失即任务失败，每个文件都落在 run 里 |
+
+### 8.2 sessionId 与 cwd 成对存档
+
+- run 记录里每个 Step 存 `{roleId, agent, sessionId, cwd, promptHash, round}`。
+- resume 必须原 cwd；角色工作目录一经创建不移动。若用户移动了工作区目录，可续跑能力失效，需冷启动并提示。
+- 同一 session 同时只允许一个进程（dsh 会拒绝；我们自己也加互斥锁）。
+- 未知/过期 sessionId（resume 失败）→ 记录告警，自动降级冷启动并注入 handoff 摘要。
+
+### 8.3 handoff 的落点与同步
+
+- **权威副本**在 `~/.coagents/runs/<run-id>/handoff/`。
+- 每个 Step 开始前，Engine 把当前需要的文件**复制进该 Step 的 cwd**：`<worktree>/.coagents/handoff/`（只读语义）与 `<worktree>/.coagents/outbox/`（该角色写产出）。这样不依赖沙箱是否允许读工作区之外的路径。
+- 角色只读 `handoff/`、只写 `outbox/<role>.md|json`；Step 结束后 Engine 收集 `outbox` 回权威目录，按文件名校验（如 `review.json` 必须过 schema）。
+- `.coagents/` 通过 `.git/info/exclude` 排除，不污染提交。
+
+### 8.4 文件契约
+
+| 文件 | 产出者 | 消费方 | 格式 |
+| --- | --- | --- | --- |
+| `spec.md` | analyst | 全部 | Markdown：目标 / 非目标 / AC-1..n / 风险 / 约束 |
+| `questions.json` | analyst | 用户（UI） | `{"questions":[{"id","text","options"?,"blocking":bool}]}` |
+| `plan.json` | analyst | Engine、coder | 工作包：id / 目标 / owns 路径 / 依赖 / 验收点 |
+| `report.md` | coder | reviewer、analyst | 改动摘要、验证方式、未决问题 |
+| `review.json` | reviewer | Engine、coder | 见 §11 |
+| `verdict.json` | analyst | Engine/UI | 逐条 AC 的通过/未通过核对 |
+| `notes.md` | 任意 | 后续轮次 | 硬事实（约定、坑），防止会话丢失后失忆 |
+
+## 9. 隔离：worktree 管理
+
+- 每个 run 一个 mission 分支：`coagents/<run-id>`（从工作区当前 HEAD 拉出）。
+- 每个写角色一个孤立 worktree + 分支：`coagents/<run-id>/<role>`，路径 `<repo>/.coagents/worktrees/<run-id>/<role>`。
+- 审查在**detached worktree** 上签出目标 commit（`git worktree add --detach`），从文件系统层面保证审的是快照而非半成品。
+- 合并：Engine 把通过的工作包分支合到 mission 分支（`--no-ff`）；冲突 → `needs-human`，附冲突文件列表，不搞“自动重试三次”。是否自动合并到用户主分支由用户点。
+- 清理：run 完成/删除后 `git worktree remove --force` + 分支按保留策略清理（默认保留 mission 分支，删除角色分支）。
+- 边界：Windows 长路径、CRLF 自动换行（仓库级 `.gitattributes` 建议）、符号链接。非 Git 工作区无隔离（§5.2 降级）。
+
+## 10. 角色系统
+
+### 10.1 角色定义格式
+
+`roles/<id>.toml`：
+
+```toml
+id = "reviewer"
+name = "代码审核者"
+description = "只读审查指定 commit 是否符合 spec 验收标准"
+sandbox = "read-only"          # read-only | workspace-write | full
+approval = "never"             # never | ask
+agent = ""                     # 空 = 工作区默认 agent
+model = ""                     # 空 = agent 已配置的默认模型
+schema = "review"              # 内置 schema 名：review | verdict | questions | plan | none
+owns = ["outbox/review.json"]  # 允许产出的文件白名单
+prompt = '''
+你是代码审核者。只读，不改文件。...
+'''
+```
+
+### 10.2 内置、覆盖与版本
+
+- 内置角色用 `go:embed` 打进二进制（analyst / coder / reviewer）。
+- 优先级：工作区覆盖 > 用户级覆盖（`~/.coagents/roles/<id>.toml`）> 内置。
+- UI 对每个内置角色显示「已修改」和「恢复默认」；恢复即删除覆盖文件。
+- 角色的最终 prompt（含 hash）随每个 Step 写进 run 记录，保证事后可查“当时用的是哪版”。
+
+### 10.3 三个内置角色的提示词要点
+
+**需求分析师（主 Agent）**
+
+- 输入：用户任务 + 仓库上下文。输出：`spec.md`（目标、非目标、编号验收标准 AC-n、约束、风险）、必要时 `questions.json`。
+- 有阻塞问题先提问（blocking=true），没回答前不进入拆解。
+- 拆解输出 `plan.json`：工作包尽量少、每个工作包声明 owns 路径、明确依赖顺序；**同一个文件只能有一个 owns 者**。
+- 终验：拿到全部报告后逐条 AC 给 `verdict.json`，不通过写明依据；不重新实现代码。
+
+**代码编写者**
+
+- 只按 spec 与自己的 plan 工作包改动；不越界改 owns 之外的文件（越界会在 diff 审计里被标红）。
+- 每轮结束：提交到自己的分支（提交信息带 plan 工作包 id），写 `report.md`（改了什么、怎么验证、遗留问题）。
+- 收到打回：逐条回应 issue（已修 / 不修并说明理由），再提交一轮；不重写已完成部分。
+
+**代码审核者**
+
+- 只读；对照 `spec.md` 的 AC 与 `plan` 的验收点审查 `base...head` diff。
+- 只提**可执行**的问题，标 blocker / major / minor，带文件与行号；blocker 才触发打回，major/minor 默认不阻塞。
+- 给出 `review.json`，不改代码、不给整段重写建议。
+
+## 11. 判定与验收 schema
+
+`review.json`：
+
+```json
+{
+  "verdict": "fail",
+  "summary": "1 处验收标准未满足",
+  "issues": [
+    {
+      "id": "B-1",
+      "severity": "blocker",
+      "file": "internal/foo.go",
+      "line": 42,
+      "ac": "AC-2",
+      "title": "空输入会 panic",
+      "detail": "nil slice 直接索引",
+      "suggestion": "先判断长度"
+    }
+  ]
+}
+```
+
+规则：
+
+- `verdict` 只取 `pass` / `fail`；`issues[].id` 在本次 run 内唯一（`B-`/`M-`/`m-` 前缀），打回提示只引用 id。
+- 引擎校验：JSON 语法 → 字段齐全 → id 唯一 → `fail` 至少有一个 blocker（否则按 `pass` 处理并记一条告警）。
+- 校验失败：用同一 session 请它「只重发合法 JSON」（一次）；仍失败按 `fail` 处理且 `needs-human`。
+- `verdict.json`：`{"items":[{"ac":"AC-1","pass":true,"evidence":"..."}],"overall":"pass|fail"}`。
+
+## 12. 协议选型
+
+| 协议 | 管什么 | 与本项目的关系 |
+| --- | --- | --- |
+| **ACP**（Agent Client Protocol，Zed 发起，Apache-2.0） | 客户端 ↔ 编码 Agent CLI 的会话协议，JSON-RPC 2.0 over stdio；远程传输在推进 | **v1.5 采用**：一个客户端覆盖 ACP registry 里的多家 CLI；`dsh --profile acp` 也可作为 dsh 的第二种接入方式 |
+| **MCP**（Model Context Protocol，Anthropic，2024-11） | Agent ↔ 工具/数据（纵向） | 不替代编排层；角色用到 MCP 时由 CLI 自己挂，我们不中转 |
+| **A2A**（Agent2Agent，Google 2025-04 发布，捐 Linux Foundation，2026-03 v1.0，2026-08 并入 AAIF） | 远程 Agent ↔ 远程 Agent 的发现与委派（Agent Card、任务生命周期、流式、artifact） | v1 不用；将来支持“远程 agent 当角色”时加 A2A 客户端 |
+| IBM 的 ACP（Agent Communication Protocol） | 早期 agent 间协议 | 已并入 A2A；注意与 Zed 的 ACP 重名 |
+| AG-UI（CopilotKit 主导，2026-09 发 1.0） | Agent ↔ 前端 UI 事件流 | 本项目是原生 Go 桌面 UI，不用 |
+| AP2 / A2UI | 支付 / Agent 生成界面 | 不涉及 |
+
+结论：**ACP 是“驱动本机多种 CLI”的答案；A2A 是“未来接远程 agent”的答案；MCP 是 Agent 自己的事，我们透传。**
+
+## 13. UI（mygo-antdesign）
+
+- 技术约束：mygo-antdesign v2 是 MyGo 桌面控件库（保留模式 + 信号），**不是 Web**；要求 Go 1.27.5+、MyGo v1（当前 beta）；v2 仍是 rc，API 可能在正式版前变；Linux 需要 X11/Wayland 库与 CJK 字体；沙箱无显示器，窗口只能在用户本机验证。
+- 页面：
+  1. **工作区**：最近工作区 + 选择目录；不登录。
+  2. **角色**：内置三个 + 自定义；启用/停用、agent 绑定、提示词编辑（已修改/恢复默认）、schema 选择。
+  3. **运行**：每角色一列的时间线卡片（状态、轮次、当前工具、思考/文本摘要）；顶部 run 状态与轮次；底部动作（暂停/取消/打回/通过/合并）；右侧抽屉看 review 问题单与 diff。
+  4. **设置**：agent 探测结果、版本、重新探测；数据目录；语言。
+- 线程：Engine 的事件经 channel 交 UI；**MyGo 信号能否跨 goroutine 写入待实测**，不确定就由一个 UI 收件循环统一写。
+- 长列表用虚拟滚动；diff 先做 unify 文本着色，后续再做双栏。
+
+## 14. 持久化、恢复与三端
+
+**数据目录**
+
+| 平台 | 路径 |
+| --- | --- |
+| Windows | `%APPDATA%\Coagents\` |
+| macOS | `~/Library/Application Support/Coagents/` |
+| Linux | `~/.config/coagents/`（数据 `~/.coagents/`） |
+
+**run 目录布局**
+
+```
+runs/<run-id>/
+  meta.json          # 任务、状态、plan、轮次、角色快照
+  events.jsonl       # 追加写：所有 step 事件（带 stepId/roleId）
+  prompts/           # 每个 step 的实际提示词全文
+  handoff/           # 权威副本：spec.md, plan.json, review.json, verdict.json, report.md…
+```
+
+**崩溃恢复**：启动时扫描未完结 run；`running` 的 step 标记 `interrupted`，允许用户选择续跑（resume 同会话）或重跑该步。不做后台自动续跑。
+
+**三端**：纯 Go、无 cgo（UI 库承诺可交叉编译）；CI 覆盖 Windows / macOS / Linux 构建与核心包测试；`git` 是运行时依赖；dsh 由用户自行安装（Node ≥ 22.19）。
+
+## 15. 里程碑
+
+| 版本 | 内容 |
+| --- | --- |
+| **M0** | 设计文档、仓库骨架、许可证（本次） |
+| **M1** | `Agent` 接口 + Caps + dsh 原生适配器 + 探测；`coagents-cli` 串行跑通一轮；run 记录与事件流 |
+| **M2** | worktree 隔离；三角色 + 判定 schema + 打回 resume；`maxRounds`；needs-human |
+| **M3** | **v1 发布**：并行工作包 + 只读快照审查 + 桌面 UI（工作区/角色/运行）+ 角色编辑与覆盖 |
+| **M4** | ACP 客户端适配器；接入至少一家 ACP CLI；dsh 双通道对比实测 |
+| **M5** | 三端打包、i18n、token/耗时显示、清理策略、崩溃恢复细化 |
+
+## 16. 待定与风险
+
+**待定（需要继续讨论）**
+
+1. **名称**：当前仓库用 `coagents`；备选 `Dramatis`。若更名只需改 README 与远程仓库名。
+2. **角色 1 的语义**：现在“主 Agent / 需求分析师”合为一个角色。要不要拆成“主 Agent（编排与终验）”+“需求分析师（澄清与 spec）”两个角色？
+3. `maxRounds` 默认 3 是否合适；blocker 之外的 major 是否也该触发打回。
+4. 合并策略：v1 是默认“用户点合并”，还是允许“通过即自动合 mission 分支”。
+5. 内置角色提示词用中文写还是英文写（或双语模板）。
+6. mygo-antdesign v2 / MyGo v1 beta 的信号跨 goroutine 行为；若不可用，UI 的收件循环方案。
+7. dsh 本机实际命令面（`dsh --profile headless` 还是 `deepseek exec`）与版本——需要用户本机 `--help` 输出校准适配器。
+
+**风险**
+
+| 风险 | 影响 | 应对 |
+| --- | --- | --- |
+| dsh 0.3.0-rc.4 是 RC，flags 可能变 | 适配器失效 | pin 版本 + 启动探测 + CI fixture + 失败时明确报错 |
+| mygo-antdesign v2 是预发布，API 可能变 | UI 返工 | UI 层只做渲染与收集输入，逻辑全在 internal/（可先用 `coagents-cli` 驱动） |
+| headless 单进程单任务、不能中途插话 | 交互受限 | 提问走 `questions.json` 暂停；取消=杀进程；不打“实时插话”的包票 |
+| 模型判定不稳定 / 输出非法 JSON | 误判通过或死循环 | schema 约束 + 校验 + 重试一次 + `maxRounds` + 人工兜底 |
+| 并行 coder 在 plan 阶段文件所有权失真 | 合并冲突 | 引擎二次校验 plan；冲突直接 needs-human，不自动重试 |
+| 事件文本被截断（约 8 KiB） | 时间线信息不全 | UI 标注截断；完整内容以 outbox 文件与 Trajectory 为准 |
+| 沙箱与审批在 headless 下的语义差异 | 只读角色仍可能改文件 | 只读角色用 detached worktree + 事后 diff 审计双保险 |
+
+## 17. 参考资料
+
+- DeepSeek Harness headless 与 `--json`/`--session-id`：<https://harness-ds.com/zh-cn/blog/dsh-headless-json-session>
+- DeepSeek Harness headless 包 README（`deepseek exec` 一脉）：<https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/bundle/headless>
+- Agent Client Protocol：<https://agentclientprotocol.com/get-started/introduction> · <https://zed.dev/acp>
+- A2A 协议 FAQ 与 v1.0 说明：<https://agent2agent.info/zh-cn/docs/faq>
+- Multica：<https://www.multica.ai/docs/zh>
+- Orca：<https://orca.org.cn/docs>
+- Codeg：<https://docs.codeg.app/zh>
+- Troupe：<https://github.com/hitianqi/troupe>
+- mygo-antdesign：<https://github.com/lishuangquan1987/mygo-antdesign>
+
+---
+
+*本文档随实现更新；改动请同步 §16 的待定项状态。*
