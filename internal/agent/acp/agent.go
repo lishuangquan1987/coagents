@@ -1,0 +1,858 @@
+package acp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"coagents/internal/agent"
+)
+
+// ErrSandboxUnsupported 表示角色要求的沙箱策略无法映射到已协商的 ACP 入口沙箱能力。
+var ErrSandboxUnsupported = errors.New("acp: sandbox policy cannot be enforced by entry")
+
+// Config 配置共享 ACP Driver。
+type Config struct {
+	Command          []string
+	Env              []string
+	HostPolicy       agent.HostPolicy
+	ApprovalPolicy   agent.ApprovalPolicy
+	RequestApproval  RequestApprovalFunc
+	MCPServers       []map[string]any
+	HandshakeTimeout time.Duration
+}
+
+// runSession 是一次独立运行的全部可变状态；每次 Run/Handshake 各自持有实例，互不共享进程字段。
+type runSession struct {
+	cmd        *exec.Cmd
+	client     *Client
+	host       *Host
+	cancel     context.CancelFunc
+	procDone   chan struct{}
+	stderrTail *boundedBuffer
+	reaped     atomic.Bool
+	started    bool
+}
+
+// Driver 是共享 ACP 驱动（实现 agent.Agent）。
+// Caps 仅来自 initialize 协商与实际会话配置项；不用一个大布尔值替代各项能力。
+type Driver struct {
+	cfg Config
+
+	runMu sync.Mutex // 同实例 Run 串行执行，避免入口侧会话互踩
+
+	mu         sync.Mutex
+	caps       agent.Caps
+	active     *runSession
+	sessions   map[string]string // sessionID -> canonical cwd
+	lastCancel agent.StopFacts
+}
+
+// NewDriver 创建 ACP 驱动。
+func NewDriver(cfg Config) *Driver {
+	return &Driver{
+		cfg:        cfg,
+		sessions:   make(map[string]string),
+		lastCancel: agent.NewStopFacts(),
+	}
+}
+
+// Name 返回驱动名。
+func (d *Driver) Name() string { return "acp" }
+
+// CommandLine 返回入口实际 argv 的副本。
+func (d *Driver) CommandLine() []string { return append([]string(nil), d.cfg.Command...) }
+
+// Caps 返回最近一次协商得到的能力。
+func (d *Driver) Caps() agent.Caps {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.caps
+}
+
+// LastStopFacts 返回最近一次取消或运行记录的停止事实。
+func (d *Driver) LastStopFacts() agent.StopFacts {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastCancel
+}
+
+func (d *Driver) setLastStopFacts(f agent.StopFacts) {
+	d.mu.Lock()
+	d.lastCancel = f
+	d.mu.Unlock()
+}
+
+func (d *Driver) setActive(s *runSession) {
+	d.mu.Lock()
+	d.active = s
+	d.mu.Unlock()
+}
+
+// BindSession 记录 session 与原 cwd 的绑定（供续跑前核验 cwd 一致）。
+func (d *Driver) BindSession(sessionID, cwd string) {
+	if sessionID == "" || cwd == "" {
+		return
+	}
+	abs, err := canonicalPath(cwd)
+	if err != nil {
+		return
+	}
+	d.mu.Lock()
+	d.sessions[sessionID] = abs
+	d.mu.Unlock()
+}
+
+func (d *Driver) lookupSessionCwd(sessionID string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	c, ok := d.sessions[sessionID]
+	return c, ok
+}
+
+func sameCwd(a, b string) bool {
+	return strings.TrimRight(a, string(filepath.Separator)) == strings.TrimRight(b, string(filepath.Separator))
+}
+
+// Close 回收当前仍在运行的活动会话。
+func (d *Driver) Close() error {
+	d.mu.Lock()
+	s := d.active
+	d.mu.Unlock()
+	if s != nil {
+		s.teardown()
+	}
+	return nil
+}
+
+func waitTimeout(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// startSession 启动一个 ACP 入口子进程与独立 JSON-RPC Client，并挂接本轮专属 Host。
+// 所有 procDone 与回收逻辑只闭包捕获本次局部变量，绝不跨会话操作其它 Run 的进程。
+func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.HostPolicy, apprPol agent.ApprovalPolicy) (*runSession, error) {
+	if len(d.cfg.Command) == 0 || strings.TrimSpace(d.cfg.Command[0]) == "" {
+		return nil, errors.New("acp command is empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	procCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(procCtx, d.cfg.Command[0], d.cfg.Command[1:]...)
+	cmd.Dir = cwd
+	if len(d.cfg.Env) > 0 {
+		cmd.Env = d.cfg.Env
+	}
+	configureACPCommand(cmd)
+	cmd.Cancel = func() error { return killOwnedTree(cmd) }
+	cmd.WaitDelay = 5 * time.Second
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("stderr pipe: %w", err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+
+	sess := &runSession{
+		cmd:        cmd,
+		cancel:     cancel,
+		procDone:   make(chan struct{}),
+		stderrTail: &boundedBuffer{limit: 64 * 1024},
+	}
+	sess.host = NewHost(HostConfig{
+		Policy:            policy,
+		ApprovalPolicy:    apprPol,
+		RequestApproval:   d.cfg.RequestApproval,
+		MaxTerminalOutput: 1 << 20,
+		Cwd:               cwd,
+	})
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		sess.host.Close()
+		return nil, fmt.Errorf("start acp entry: %w", err)
+	}
+	sess.started = true
+
+	go func(out io.Reader, tail *boundedBuffer) {
+		_, _ = io.Copy(tail, out)
+	}(stderr, sess.stderrTail)
+
+	localDone := sess.procDone
+	go func(localCmd *exec.Cmd, s *runSession, done chan struct{}) {
+		_ = localCmd.Wait()
+		s.reaped.Store(true)
+		close(done)
+	}(cmd, sess, localDone)
+
+	cli := NewClient(stdout, stdin)
+	cli.SetCloser(stdin)
+	cli.SetRequestHandler(sess.host.Handle)
+	cli.SetOnExit(func(err error) {
+		// 对端断流时清理本会话宿主打开的终端子进程。
+		sess.host.Close()
+	})
+	sess.client = cli
+	return sess, nil
+}
+
+// teardown 回收本会话子进程与连接；只有真实观察到已启动进程退出时才返回 true。
+func (s *runSession) teardown() bool {
+	if s == nil {
+		return false
+	}
+	if s.client != nil {
+		_ = s.client.Close()
+	}
+	if s.host != nil {
+		s.host.Close()
+	}
+	if !s.started || s.cmd == nil || s.procDone == nil {
+		return false
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if waitTimeout(s.procDone, 300*time.Millisecond) {
+		return s.reaped.Load()
+	}
+	_ = killOwnedTree(s.cmd)
+	_ = waitTimeout(s.procDone, 5*time.Second)
+	return s.reaped.Load()
+}
+
+type initializeResult struct {
+	ProtocolVersion   int `json:"protocolVersion"`
+	AgentCapabilities struct {
+		LoadSession         bool `json:"loadSession"`
+		SessionCapabilities struct {
+			Resume json.RawMessage `json:"resume"`
+		} `json:"sessionCapabilities"`
+	} `json:"agentCapabilities"`
+}
+
+// initializeWithPolicy 在本会话的 Client 上执行 initialize 协商，按本轮实际生效的宿主策略声明 clientCapabilities。
+func (d *Driver) initializeWithPolicy(ctx context.Context, cli *Client, policy agent.HostPolicy) (agent.Caps, bool, bool, error) {
+	params := map[string]any{
+		"protocolVersion": 1,
+		"clientInfo": map[string]any{
+			"name":    "coagents",
+			"version": "0.1.0",
+		},
+		"clientCapabilities": map[string]any{
+			"fs": map[string]any{
+				"readTextFile":  policy.ReadFiles,
+				"writeTextFile": policy.WriteFiles,
+			},
+			"terminal": policy.Terminal,
+		},
+	}
+	raw, err := cli.Call(ctx, "initialize", params)
+	if err != nil {
+		return agent.Caps{}, false, false, fmt.Errorf("acp initialize failed: %w", err)
+	}
+	var ir initializeResult
+	if err := json.Unmarshal(raw, &ir); err != nil {
+		return agent.Caps{}, false, false, fmt.Errorf("parse initialize result: %w", err)
+	}
+	if ir.ProtocolVersion != 1 {
+		return agent.Caps{}, false, false, fmt.Errorf("unsupported acp protocolVersion %d (expected 1)", ir.ProtocolVersion)
+	}
+	resumeRaw := bytes.TrimSpace(ir.AgentCapabilities.SessionCapabilities.Resume)
+	resumeCap := len(resumeRaw) > 0 && !bytes.Equal(resumeRaw, []byte("null")) && !bytes.Equal(resumeRaw, []byte("false"))
+	caps := agent.Caps{
+		JSONStream:      true,
+		Resume:          ir.AgentCapabilities.LoadSession || resumeCap,
+		OutputSchema:    false, // ACP 标准未声明 output-schema，永不猜测
+		Sandbox:         false, // 未核验到入口强制沙箱前永不声称 Sandbox 能力
+		ModelOverride:   false, // 仅在会话响应给出 category=="model" 的 configOption 时为 true
+		IntermediateAsk: policy.RequestPermission,
+	}
+	d.mu.Lock()
+	d.caps = caps
+	d.mu.Unlock()
+	return caps, ir.AgentCapabilities.LoadSession, resumeCap, nil
+}
+
+// Handshake 启动入口执行一次 initialize 协商后回收该探测进程；不与 Run 共享子进程或 Client。
+func (d *Driver) Handshake(ctx context.Context) (agent.Caps, error) {
+	sess, err := d.startSession(ctx, "", d.cfg.HostPolicy, d.effectiveApprovalPolicy("", ""))
+	if err != nil {
+		return agent.Caps{}, err
+	}
+	defer sess.teardown()
+	initTimeout := d.cfg.HandshakeTimeout
+	if initTimeout <= 0 {
+		initTimeout = 20 * time.Second
+	}
+	hsCtx, hsCancel := context.WithTimeout(ctx, initTimeout)
+	defer hsCancel()
+	caps, _, _, err := d.initializeWithPolicy(hsCtx, sess.client, d.cfg.HostPolicy)
+	return caps, err
+}
+
+// Cancel 向当前活动会话发送 session/cancel 通知并回收子进程。
+// 从未启动进程时不伪报 ProcessTreeReaped/ClosedOutputs；Requested 按契约只由引擎写入，保持 false。
+func (d *Driver) Cancel(ctx context.Context, sessionID string) (agent.StopFacts, error) {
+	facts := agent.NewStopFacts()
+	facts.ObservedAt = time.Now()
+
+	d.mu.Lock()
+	sess := d.active
+	d.mu.Unlock()
+	if sess == nil || !sess.started || sess.client == nil {
+		d.setLastStopFacts(facts)
+		return facts, nil
+	}
+
+	sid := sessionID
+	notifyErrCh := make(chan error, 1)
+	go func() {
+		notifyErrCh <- sess.client.Notify("session/cancel", map[string]any{"sessionId": sid})
+	}()
+	select {
+	case nerr := <-notifyErrCh:
+		facts.DeliveryReceipt = nerr == nil
+	case <-ctx.Done():
+		return facts, ctx.Err()
+	}
+
+	// 取消必须同时回收子进程，但回收进程不等于远端工具/副作用已停止。
+	reaped := sess.teardown()
+	facts.ProcessTreeReaped = reaped
+	facts.ClosedOutputs = reaped
+	d.mu.Lock()
+	if d.active == sess {
+		d.active = nil
+	}
+	d.mu.Unlock()
+	d.setLastStopFacts(facts)
+	return facts, nil
+}
+
+type configOption struct {
+	ID           string `json:"id"`
+	Category     string `json:"category"`
+	CurrentValue string `json:"currentValue"`
+	Options      []struct {
+		Value string `json:"value"`
+	} `json:"options"`
+}
+
+type sessionConfigResult struct {
+	SessionID     string         `json:"sessionId"`
+	ConfigOptions []configOption `json:"configOptions"`
+}
+
+func findModelConfigOption(opts []configOption) (string, []string, bool) {
+	for _, o := range opts {
+		if o.Category != "model" || o.ID == "" || len(o.Options) == 0 {
+			continue
+		}
+		vals := make([]string, 0, len(o.Options))
+		for _, v := range o.Options {
+			if v.Value != "" {
+				vals = append(vals, v.Value)
+			}
+		}
+		if len(vals) > 0 {
+			return o.ID, vals, true
+		}
+	}
+	return "", nil, false
+}
+
+type sessionUpdateParams struct {
+	SessionID string          `json:"sessionId"`
+	Update    json.RawMessage `json:"update"`
+}
+
+type sessionUpdateBody struct {
+	SessionUpdate string          `json:"sessionUpdate"`
+	Content       json.RawMessage `json:"content"`
+	ToolCallID    string          `json:"toolCallId"`
+	Title         string          `json:"title"`
+}
+
+func textFromContent(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var c struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &c); err == nil {
+		return c.Text
+	}
+	return ""
+}
+
+func (d *Driver) effectiveApprovalPolicy(reqApproval agent.ApprovalPolicy, roleApproval agent.ApprovalPolicy) agent.ApprovalPolicy {
+	if reqApproval != "" {
+		return reqApproval
+	}
+	if roleApproval != "" {
+		return roleApproval
+	}
+	if d.cfg.ApprovalPolicy != "" {
+		return d.cfg.ApprovalPolicy
+	}
+	return "ask"
+}
+
+func effectiveSandboxPolicy(reqSandbox, roleSandbox agent.SandboxPolicy) agent.SandboxPolicy {
+	if reqSandbox != "" {
+		return reqSandbox
+	}
+	return roleSandbox
+}
+
+// narrowRootsToCwd 将宿主写根限制在本轮 cwd 内，绝不扩大原有 HostPolicy.WritableRoots。
+func narrowRootsToCwd(roots []string, cwdAbs string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	var out []string
+	cwdInRoot := false
+	for _, r := range roots {
+		cr, err := canonicalPath(r)
+		if err != nil {
+			continue
+		}
+		if pathWithin(cr, cwdAbs) {
+			out = append(out, cr)
+		}
+		if pathWithin(cwdAbs, cr) {
+			cwdInRoot = true
+		}
+	}
+	if len(out) == 0 && cwdInRoot {
+		// cwd 本身位于允许根内部：本轮写权限收窄到 cwd。
+		out = append(out, cwdAbs)
+	}
+	return out
+}
+
+// Run 执行一轮 ACP 会话：
+//   - 沙箱：req.Sandbox（空则 req.Role.Sandbox）非空且入口未声明强制沙箱能力时，按 §7.2 在启动前拒绝（ErrSandboxUnsupported）。
+//   - 审批：req.Approval > req.Role.Approval > Config.ApprovalPolicy；每轮构造专属 Host 实例，互不污染。
+//   - 新会话：initialize -> session/new -> session/prompt；续跑：校验绑定 cwd 一致且 Caps.Resume 后 session/load 或 session/resume。
+func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Event) (res agent.Result, err error) {
+	// 同实例串行 Run，同时保证 Cancel 只作用于当前 active runSession。
+	d.runMu.Lock()
+	defer d.runMu.Unlock()
+
+	// 每次 Run 开始即重置停止事实，避免上一次取消的 DeliveryReceipt/ProcessTreeReaped 残留到本次。
+	initialFacts := agent.NewStopFacts()
+	initialFacts.ObservedAt = time.Now()
+	d.setLastStopFacts(initialFacts)
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return agent.Result{Err: err}, err
+	}
+
+	cwd := req.Cwd
+	if cwd == "" {
+		cwd, err = filepath.Abs(".")
+		if err != nil {
+			return agent.Result{Err: err}, err
+		}
+	}
+	cwdAbs, err := canonicalPath(cwd)
+	if err != nil {
+		return agent.Result{Err: err}, err
+	}
+
+	// 生效审批与沙箱策略
+	effApproval := d.effectiveApprovalPolicy(req.Approval, req.Role.Approval)
+	effSandbox := effectiveSandboxPolicy(req.Sandbox, req.Role.Sandbox)
+	runPolicy := d.cfg.HostPolicy
+	runPolicy.WritableRoots = narrowRootsToCwd(runPolicy.WritableRoots, cwdAbs)
+	runPolicy.ApprovalID = ""
+
+	// §7.2：不能映射角色沙箱约束则停止，绝不以 Host WriteFiles 开关冒充入口强制沙箱。
+	if effSandbox != "" && !d.Caps().Sandbox {
+		err := fmt.Errorf("%w: requested sandbox %q but negotiated Caps.Sandbox=false", ErrSandboxUnsupported, effSandbox)
+		res.Err = err
+		return res, err
+	}
+	if effSandbox == "read-only" {
+		// 纵深防御：即便未来协商到沙箱能力，也只读角色在宿主侧同样关闭写文件与终端。
+		runPolicy.WriteFiles = false
+		runPolicy.Terminal = false
+	}
+
+	// 续跑前置校验：在启动子进程/发送任何 wire 请求之前拒绝跨 cwd 或未知绑定。
+	resuming := req.SessionID != ""
+	if resuming {
+		boundCwd, ok := d.lookupSessionCwd(req.SessionID)
+		if !ok {
+			err := fmt.Errorf("cannot resume session %q: cwd binding is unknown", req.SessionID)
+			return agent.Result{Err: err}, err
+		}
+		if !sameCwd(boundCwd, cwdAbs) {
+			err := fmt.Errorf("refuse cross-cwd resume: session %q bound to cwd %q, got %q", req.SessionID, boundCwd, cwdAbs)
+			return agent.Result{Err: err}, err
+		}
+	}
+
+	sess, err := d.startSession(ctx, cwdAbs, runPolicy, effApproval)
+	if err != nil {
+		return agent.Result{Err: err}, err
+	}
+	d.setActive(sess)
+	defer func() {
+		sess.teardown()
+		d.mu.Lock()
+		if d.active == sess {
+			d.active = nil
+		}
+		d.mu.Unlock()
+	}()
+
+	cli := sess.client
+
+	// I6：notifyHandler 运行在 readLoop 上，只做非阻塞队列投递；
+	// 有界队列满时累计 dropped 计数，由独立转发 goroutine 负责向调用方 ev 通道投递，绝不卡住 readLoop。
+	var finalMu sync.Mutex
+	var finalBuf bytes.Buffer
+	evQueue := make(chan agent.Event, 256)
+	var dropped atomic.Int64
+	var seqCounter atomic.Int64
+
+	pushEvent := func(e agent.Event) {
+		e.Seq = int(seqCounter.Add(1))
+		e.At = time.Now()
+		select {
+		case evQueue <- e:
+		default:
+			dropped.Add(1)
+		}
+	}
+
+	forwardDone := make(chan struct{})
+	forwardCtx, forwardCancel := context.WithCancel(context.Background())
+	go func() {
+		defer close(forwardDone)
+		// evQueue 在进程生命周期内不关闭：readLoop 可能在取出旧 handler 后才恢复执行并迟到发送，
+		// 不 close channel 可彻底消除 send-on-closed-channel 崩溃窗口；退出统一由 forwardCtx 驱动。
+		for {
+			select {
+			case e := <-evQueue:
+				if ev == nil {
+					continue
+				}
+				select {
+				case ev <- e:
+				case <-forwardCtx.Done():
+					return
+				}
+			case <-forwardCtx.Done():
+				return
+			}
+		}
+	}()
+
+	finishEvents := func() {
+		cli.SetNotifyHandler(nil)
+		forwardCancel()
+		<-forwardDone
+	}
+	defer forwardCancel()
+
+	cli.SetNotifyHandler(func(method string, params json.RawMessage) {
+		if method != "session/update" {
+			return
+		}
+		var sp sessionUpdateParams
+		if json.Unmarshal(params, &sp) != nil {
+			return
+		}
+		var ub sessionUpdateBody
+		if json.Unmarshal(sp.Update, &ub) != nil {
+			return
+		}
+		switch ub.SessionUpdate {
+		case "agent_message_chunk":
+			t := textFromContent(ub.Content)
+			if t != "" {
+				finalMu.Lock()
+				finalBuf.WriteString(t)
+				finalMu.Unlock()
+				pushEvent(agent.Event{Kind: agent.EventText, Text: t, Data: sp.Update})
+			}
+		case "agent_thought_chunk":
+			pushEvent(agent.Event{Kind: agent.EventThinking, Text: textFromContent(ub.Content), Data: sp.Update})
+		case "tool_call":
+			pushEvent(agent.Event{Kind: agent.EventToolCall, Text: ub.Title, Tool: ub.ToolCallID, Data: sp.Update})
+		case "tool_call_update":
+			pushEvent(agent.Event{Kind: agent.EventToolResult, Tool: ub.ToolCallID, Data: sp.Update})
+		case "plan":
+			pushEvent(agent.Event{Kind: agent.EventPlan, Data: sp.Update})
+		}
+	})
+
+	emitStatus := func(text string) {
+		if ev != nil {
+			select {
+			case ev <- agent.Event{Kind: agent.EventStatus, Seq: int(seqCounter.Add(1)), At: time.Now(), Text: text}:
+			default:
+			}
+		}
+	}
+
+	// ctx 取消时：先发 session/cancel 通知（通过缓冲 channel 回传 Notify 的真实返回 error）再回收进程。
+	runDone := make(chan struct{})
+	cancelReceiptCh := make(chan error, 1)
+	go func() {
+		select {
+		case <-ctx.Done():
+			cancelReceiptCh <- cli.Notify("session/cancel", map[string]any{"sessionId": req.SessionID})
+			sess.teardown()
+		case <-runDone:
+		}
+	}()
+
+	defer func() {
+		close(runDone)
+		// 若发生过取消，按真实 Notify 回执与实际进程回收结果记录 StopFacts。
+		facts := agent.NewStopFacts()
+		facts.ObservedAt = time.Now()
+		if ctx.Err() != nil {
+			select {
+			case nerr := <-cancelReceiptCh:
+				facts.DeliveryReceipt = nerr == nil
+			case <-time.After(2 * time.Second):
+				facts.DeliveryReceipt = false
+			}
+		}
+		if reaped := sess.teardown(); reaped {
+			facts.ProcessTreeReaped = true
+			facts.ClosedOutputs = true
+		}
+		d.setLastStopFacts(facts)
+	}()
+
+	initTimeout := d.cfg.HandshakeTimeout
+	if initTimeout <= 0 {
+		initTimeout = 20 * time.Second
+	}
+	hsCtx, hsCancel := context.WithTimeout(ctx, initTimeout)
+	caps, canLoad, canResumeMethod, err := d.initializeWithPolicy(hsCtx, cli, runPolicy)
+	hsCancel()
+	if err != nil {
+		finishEvents()
+		res.Err = err
+		return res, err
+	}
+
+	if resuming && !caps.Resume {
+		err := fmt.Errorf("ACP agent did not negotiate resume (loadSession=false); cannot resume session %q", req.SessionID)
+		pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+		finishEvents()
+		res.Err = err
+		return res, err
+	}
+
+	mcpServers := d.cfg.MCPServers
+	if mcpServers == nil {
+		mcpServers = []map[string]any{}
+	}
+
+	sessionID := ""
+	modelOptID := ""
+	var modelValues []string
+	if resuming {
+		resumeMethod := "session/load"
+		if !canLoad && canResumeMethod {
+			resumeMethod = "session/resume"
+		}
+		raw, loadErr := cli.Call(ctx, resumeMethod, map[string]any{
+			"sessionId":  req.SessionID,
+			"cwd":        cwdAbs,
+			"mcpServers": mcpServers,
+		})
+		if loadErr != nil {
+			err := fmt.Errorf("%s failed: %w", resumeMethod, loadErr)
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+		sessionID = req.SessionID
+		var sr sessionConfigResult
+		_ = json.Unmarshal(raw, &sr)
+		modelOptID, modelValues, _ = findModelConfigOption(sr.ConfigOptions)
+	} else {
+		newRaw, newErr := cli.Call(ctx, "session/new", map[string]any{
+			"cwd":        cwdAbs,
+			"mcpServers": mcpServers,
+		})
+		if newErr != nil {
+			err := fmt.Errorf("session/new failed: %w", newErr)
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+		var nr sessionConfigResult
+		if err := json.Unmarshal(newRaw, &nr); err != nil || nr.SessionID == "" {
+			if err == nil {
+				err = errors.New("session/new response missing sessionId")
+			}
+			err := fmt.Errorf("session/new invalid response: %w", err)
+			res.Err = err
+			finishEvents()
+			return res, err
+		}
+		sessionID = nr.SessionID
+		modelOptID, modelValues, _ = findModelConfigOption(nr.ConfigOptions)
+	}
+	if modelOptID != "" {
+		caps.ModelOverride = true
+		d.mu.Lock()
+		d.caps.ModelOverride = true
+		d.mu.Unlock()
+	}
+
+	d.BindSession(sessionID, cwdAbs)
+	pushEvent(agent.Event{Kind: agent.EventSession, Data: json.RawMessage(fmt.Sprintf(`{"sessionId":%q}`, sessionID))})
+
+	if req.Model != "" {
+		if !caps.ModelOverride || modelOptID == "" {
+			err := fmt.Errorf("model override %q unsupported: ACP agent did not negotiate model configOptions", req.Model)
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+		inList := false
+		for _, v := range modelValues {
+			if v == req.Model {
+				inList = true
+				break
+			}
+		}
+		if len(modelValues) > 0 && !inList {
+			err := fmt.Errorf("model %q is not in negotiated model options %v", req.Model, modelValues)
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+		if _, mErr := cli.Call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  modelOptID,
+			"value":     req.Model,
+		}); mErr != nil {
+			err := fmt.Errorf("session/set_config_option failed: %w", mErr)
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+	}
+
+	// 角色提示词与本轮 prompt 合并，随后才是 JSON Schema 降级说明。
+	promptText := req.Prompt
+	if req.Role.Prompt != "" {
+		promptText = req.Role.Prompt + "\n\n" + req.Prompt
+	}
+	if len(req.Schema) > 0 && !caps.OutputSchema {
+		// §7.2 降级：在提示词里要求输出 JSON（不虚构 outputSchema 参数），由引擎从 Final 提取校验。
+		promptText = promptText + "\n\nRespond with a single JSON object matching this JSON Schema:\n" + string(req.Schema)
+	}
+
+	promptRaw, pErr := cli.Call(ctx, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt": []map[string]any{
+			{"type": "text", "text": promptText},
+		},
+	})
+
+	// 收到 prompt 回复说明此前通知均已入队：先停转发并统计剩余未投递事件为 dropped，再关闭队列。
+	finishEvents()
+	// 队列中因调用方不消费而未能投递的事件也算 dropped，如实报告事件流不完整。
+	remaining := len(evQueue)
+	if n := dropped.Load() + int64(remaining); n > 0 {
+		emitStatus(fmt.Sprintf("events dropped: %d", n))
+	}
+
+	finalMu.Lock()
+	res.Final = finalBuf.String()
+	finalMu.Unlock()
+	res.SessionID = sessionID
+
+	if pErr != nil {
+		if ctx.Err() != nil {
+			res.Err = ctx.Err()
+			return res, res.Err
+		}
+		res.Err = pErr
+		return res, pErr
+	}
+
+	var pr struct {
+		StopReason string `json:"stopReason"`
+	}
+	_ = json.Unmarshal(promptRaw, &pr)
+
+	pushFinal := func(kind agent.EventKind, text string) {
+		if ev == nil {
+			return
+		}
+		select {
+		case ev <- agent.Event{Kind: kind, Seq: int(seqCounter.Add(1)), At: time.Now(), Text: text, Data: promptRaw}:
+		default:
+		}
+	}
+
+	switch pr.StopReason {
+	case "end_turn":
+		res.ExitCode = 0
+		res.Err = nil
+		pushFinal(agent.EventFinal, res.Final)
+	case "cancelled":
+		err := errors.New("session/prompt stopped with reason=cancelled")
+		res.Err = err
+		res.ExitCode = 1
+		pushFinal(agent.EventError, err.Error())
+	default:
+		err := fmt.Errorf("session/prompt stopReason=%q", pr.StopReason)
+		res.Err = err
+		res.ExitCode = 1
+		pushFinal(agent.EventError, err.Error())
+	}
+	return res, nil
+}

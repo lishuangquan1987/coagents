@@ -22,9 +22,10 @@ type FrameReader struct {
 }
 
 type bufioReader struct {
-	buf []byte
-	r   io.Reader
-	err error
+	buf    []byte
+	r      io.Reader
+	err    error
+	maxLen int
 }
 
 func newBufReader(r io.Reader, maxLen int) *bufioReader {
@@ -35,19 +36,33 @@ func newBufReader(r io.Reader, maxLen int) *bufioReader {
 	if initial < 4096 {
 		initial = 4096
 	}
-	return &bufioReader{r: r, buf: make([]byte, 0, initial)}
+	return &bufioReader{r: r, buf: make([]byte, 0, initial), maxLen: maxLen}
 }
 
 func (b *bufioReader) fill() bool {
 	if b.err != nil {
 		return false
 	}
-	if cap(b.buf)-len(b.buf) < 4096 {
-		nb := make([]byte, len(b.buf), cap(b.buf)*2+4096)
+	readSize := 4096
+	if b.maxLen > 0 && b.maxLen+1-len(b.buf) < readSize {
+		readSize = b.maxLen + 1 - len(b.buf)
+		if readSize <= 0 {
+			return false
+		}
+	}
+	if cap(b.buf)-len(b.buf) < readSize {
+		newCap := cap(b.buf)*2 + 4096
+		if b.maxLen > 0 && newCap > b.maxLen+1 {
+			newCap = b.maxLen + 1
+		}
+		if newCap < len(b.buf)+readSize {
+			newCap = len(b.buf) + readSize
+		}
+		nb := make([]byte, len(b.buf), newCap)
 		copy(nb, b.buf)
 		b.buf = nb
 	}
-	tmp := make([]byte, 4096)
+	tmp := make([]byte, readSize)
 	n, err := b.r.Read(tmp)
 	if n > 0 {
 		b.buf = append(b.buf, tmp[:n]...)
@@ -61,10 +76,17 @@ func (b *bufioReader) fill() bool {
 func (b *bufioReader) readLine() ([]byte, error) {
 	for {
 		if i := bytes.IndexByte(b.buf, '\n'); i >= 0 {
+			if b.maxLen > 0 && i > b.maxLen {
+				return nil, fmt.Errorf("line exceeds limit %d", b.maxLen)
+			}
 			line := make([]byte, i)
 			copy(line, b.buf[:i])
 			b.buf = append([]byte(nil), b.buf[i+1:]...)
 			return line, nil
+		}
+		// 无换行且累计字节已超过上限时立即停止扩容读取，防止超大单行耗尽内存。
+		if b.maxLen > 0 && len(b.buf) > b.maxLen {
+			return nil, fmt.Errorf("line exceeds limit %d", b.maxLen)
 		}
 		if b.err != nil {
 			if len(b.buf) > 0 {
