@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -196,10 +197,10 @@ func TestFirstEffectFreezesAndSubsequentInputsKeepRules(t *testing.T) {
 	// 冻结后改选择器请求被拒绝并回传冻结原值
 	mutateReq, _ := json.Marshal(map[string]string{"defaultRole": "coder", "model": "m-alt"})
 	mutState, mutErr := svc.MutateFrozenSession(sess.ID, mutateReq)
-	if mutErr == nil && mutState.DefaultRole == "coder" {
-		t.Fatal("frozen session accepted default role change")
+	if !errors.Is(mutErr, ErrFrozenLocked) {
+		t.Fatalf("frozen session mutation must return ErrFrozenLocked, got %v", mutErr)
 	}
-	if mutState.DefaultRole != "analyst" && mutState.DefaultRole != "" {
+	if mutState.DefaultRole != "analyst" {
 		t.Fatalf("refusal must report original frozen defaultRole: %+v", mutState)
 	}
 	reloaded, err := svc.LoadSession(sess.ID)

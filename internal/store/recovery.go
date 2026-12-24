@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,7 @@ type GitVerifier func(dir string, expectedOID, expectedTree string) error
 type RecoveryLocationRequest struct {
 	OriginPath     string
 	RecoverySource string
+	BackupDir      string // 已独立的有效恢复备份目录；origin 不可读且快照缺失时作为字节来源
 	NewPath        string
 	ExpectedOID    string
 	ExpectedTree   string
@@ -73,7 +75,7 @@ type RecoveryLocation struct {
 }
 
 // ScanUnfinished 启动扫描所有 runs/*/meta.json：
-//   - state == "running" 的 run 标记 interrupted；其中 state == "running" 的 step 标为 interrupted；
+//   - state == "running" 的 run 标记 interrupted；其中 state == "running"/"cancelling" 的 step 标为 interrupted；
 //   - 检查 events.jsonl 是否存在损坏尾部（不截断不改写文件），若有则标 JournalCorrupt / AuditIncomplete / NeedsHuman；
 //   - 持久化上述标记，绝不自动重跑模型或调用任何外部副作用函数。
 func (s *Store) ScanUnfinished() ([]RecoveryRun, error) {
@@ -152,6 +154,28 @@ func (s *Store) ScanUnfinished() ([]RecoveryRun, error) {
 		}
 
 		// 第二步：计算 interrupted 与 NeedsHuman（全部留在内存 m，最后再统一 saveMeta）。
+		// running/cancelling 步骤一律转为 interrupted（含 needs-human 等 run 状态的残留 cancelling）。
+		{
+			interruptedEarly := append([]string(nil), m.InterruptedSteps...)
+			seenEarly := make(map[string]bool, len(interruptedEarly))
+			for _, id := range interruptedEarly {
+				seenEarly[id] = true
+			}
+			for stepID, st := range m.StepStates {
+				if st == "running" || st == "cancelling" {
+					m.StepStates[stepID] = "interrupted"
+					if !seenEarly[stepID] {
+						interruptedEarly = append(interruptedEarly, stepID)
+						seenEarly[stepID] = true
+					}
+					dirty = true
+				}
+			}
+			if len(interruptedEarly) != len(m.InterruptedSteps) {
+				m.InterruptedSteps = interruptedEarly
+				m.NeedsHuman = true
+			}
+		}
 		if m.State == "running" || m.State == "interrupted" {
 			// 把仍处于 running 的 step 标记为 interrupted，不碰已 done/failed 的 step。
 			interrupted := append([]string(nil), m.InterruptedSteps...)
@@ -166,7 +190,7 @@ func (s *Store) ScanUnfinished() ([]RecoveryRun, error) {
 				}
 			}
 			for stepID, st := range m.StepStates {
-				if st == "running" {
+				if st == "running" || st == "cancelling" {
 					m.StepStates[stepID] = "interrupted"
 					addInterrupted(stepID)
 					dirty = true
@@ -358,8 +382,9 @@ func (s *Store) SaveRecoveryBackup(runID string, sourceDir string, files []strin
 	return RecoveryBackup{Dir: backupDir, ManifestPath: manifestPath, Manifest: man}, nil
 }
 
-// ReadRecoveryBackup 读取备份目录的 manifest，并返回规则文件与所有备份文件的原始字节映射。
-// 返回 map 的 key 对普通文件为相对源路径（正斜杠）和 manifest 内存储路径；对规则文件为 Manifest.RulesFile。
+// ReadRecoveryBackup 读取备份目录的 manifest，并返回按 manifest 确切存储键索引的原始字节映射。
+// 规则文件键是 Manifest.RulesFile，普通文件键是各 Manifest.Files[].Path（files/...），
+// 不再额外生成去前缀别名，避免源文件名为 files/... 或 frozen-rules.json 时发生键碰撞。
 // 读取时逐个核验 SHA-256 和 manifest digest，损坏即报错。
 func ReadRecoveryBackup(dir string) (RecoveryBackup, map[string][]byte, error) {
 	mp := filepath.Join(dir, "manifest.json")
@@ -386,8 +411,6 @@ func ReadRecoveryBackup(dir string) (RecoveryBackup, map[string][]byte, error) {
 			return RecoveryBackup{}, nil, fmt.Errorf("backup file %s missing or sha256 mismatch", fe.Path)
 		}
 		out[fe.Path] = b
-		// 提供去掉 files/ 前缀的相对键方便调用方按原始相对路径取用。
-		out[strings.TrimPrefix(fe.Path, "files/")] = b
 	}
 	return RecoveryBackup{Dir: dir, ManifestPath: mp, Manifest: man}, out, nil
 }
@@ -431,6 +454,31 @@ func (s *Store) ApplyRecoveryLocationRequest(runID string, req RecoveryLocationR
 			snapSHAs[rel] = sf.SHA256
 		}
 	}
+	backupBodies := make(map[string][]byte)
+	if req.BackupDir != "" {
+		bk, bodies, berr := ReadRecoveryBackup(req.BackupDir)
+		if berr != nil {
+			return RecoveryLocation{}, fmt.Errorf("read verified recovery backup: %w", berr)
+		}
+		m, merr := s.LoadMeta(runID)
+		if merr != nil {
+			return RecoveryLocation{}, merr
+		}
+		if !bytes.Equal(bodies[bk.Manifest.RulesFile], m.FrozenRulesJSON) {
+			return RecoveryLocation{}, errors.New("recovery backup frozen rules do not match run meta")
+		}
+		for _, fe := range bk.Manifest.Files {
+			rel := strings.TrimPrefix(fe.Path, "files/")
+			if !isLocalRel(rel) {
+				return RecoveryLocation{}, fmt.Errorf("recovery backup path %q is not a safe relative path", fe.Path)
+			}
+			body, ok := bodies[filepath.ToSlash(fe.Path)]
+			if !ok {
+				return RecoveryLocation{}, fmt.Errorf("recovery backup entry %s has no verified bytes", fe.Path)
+			}
+			backupBodies[rel] = copyBytes(body)
+		}
+	}
 
 	// 汇总必须备份的相对路径集合：显式 req.Files ∪ 快照 SessionFiles。
 	pathSet := make(map[string]bool)
@@ -451,7 +499,12 @@ func (s *Store) ApplyRecoveryLocationRequest(runID string, req RecoveryLocationR
 			return RecoveryLocation{}, fmt.Errorf("file path %q is not a safe relative path", rel)
 		}
 		preserved := false
-		if originReadable {
+		if b, ok := backupBodies[rel]; ok {
+			// 显式独立备份已通过 manifest/SHA 核验时优先于会漂移的 origin 当前字节。
+			bodies[rel] = copyBytes(b)
+			preserved = true
+		}
+		if !preserved && originReadable {
 			if b, rerr := os.ReadFile(filepath.Join(originPath, filepath.FromSlash(rel))); rerr == nil {
 				bodies[rel] = b
 				preserved = true

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"coagents/internal/agent"
@@ -149,15 +150,20 @@ func TestRecoveryBackupRoundTripsUncommittedContent(t *testing.T) {
 	if !ok || !bytes.Equal(gotRules, rules) {
 		t.Fatalf("backup did not round-trip frozen rules raw bytes: ok=%v len=%d", ok, len(gotRules))
 	}
+	wantByRel := map[string][]byte{}
 	for i, rel := range relFiles {
-		key := filepath.ToSlash(rel)
-		b, ok := files[key]
+		wantByRel[filepath.ToSlash(rel)] = bodies[i]
+	}
+	for _, fe := range back.Manifest.Files {
+		rel := strings.TrimPrefix(fe.Path, "files/")
+		body, ok := wantByRel[rel]
 		if !ok {
-			// 也兼容原样相对键查找
-			b, ok = files[rel]
+			t.Fatalf("unexpected backup manifest file %s", fe.Path)
 		}
-		if !ok || !bytes.Equal(b, bodies[i]) {
-			t.Fatalf("backup file %s did not round-trip exact bytes: got=%q ok=%v wantLen=%d", rel, b, ok, len(bodies[i]))
+		key := filepath.ToSlash(fe.Path)
+		b, ok := files[key]
+		if !ok || !bytes.Equal(b, body) {
+			t.Fatalf("backup file %s did not round-trip exact bytes under canonical manifest key: got=%q ok=%v wantLen=%d", fe.Path, b, ok, len(body))
 		}
 	}
 

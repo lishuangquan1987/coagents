@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -24,6 +25,7 @@ type Intent struct {
 	State         string          `json:"state"`
 	Result        []byte          `json:"result,omitempty"`
 	Error         string          `json:"error,omitempty"`
+	Recovered     bool            `json:"recovered,omitempty"`
 	Seq           uint64          `json:"seq"`
 }
 
@@ -187,7 +189,17 @@ func (s *Store) recordIntentState(runID string, in *Intent, state string) error 
 		}
 		if state == TxEffectUnknown {
 			m.NeedsHuman = true
-			m.RecoveryNotes = append(m.RecoveryNotes, fmt.Sprintf("action %s outcome unknown; manual recovery required", in.ActionID))
+			note := fmt.Sprintf("action %s outcome unknown; manual recovery required", in.ActionID)
+			found := false
+			for _, existing := range m.RecoveryNotes {
+				if existing == note {
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.RecoveryNotes = append(m.RecoveryNotes, note)
+			}
 		}
 		return s.saveMeta(m)
 	}
@@ -380,4 +392,353 @@ func (s *Store) LoadIntent(runID, actionID string) (Intent, error) {
 	in.Result = copyBytes(in.Result)
 	in.Payload = copyBytes(in.Payload)
 	return in, nil
+}
+
+// LoadIntents 返回 run 内全部 intent 的最新状态（只读）。
+func (s *Store) LoadIntents(runID string) (map[string]Intent, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	latest, _, err := s.latestIntents(runID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Intent, len(latest))
+	for id, in := range latest {
+		in.Result = copyBytes(in.Result)
+		in.Payload = copyBytes(in.Payload)
+		out[id] = in
+	}
+	return out, nil
+}
+
+// CompleteRecoveredIntent 把经具名外部事实核验的未决 intent 落为 done（只写审计，绝不调用副作用回调）。
+// seq 由 intents.jsonl 最新值递增并同步 tx.json/meta。仅当本次调用真的发生非终态→done 迁移且
+// intent 属于外部副作用类（SettlesStepIntentKind）时，才在同一次收敛里把对应中断步骤落为 done
+// 并幂等同步 engine-state；重复调用是纯幂等读取。记账类 intent（如 round.rework.intent、
+// session.freeze）绝不据其收敛步骤——已 done 的记账 intent 不代表步骤完成。
+func (s *Store) CompleteRecoveredIntent(runID, actionID string, result []byte) (Intent, error) {
+	in, transitioned, err := s.recordRecoveredIntent(runID, actionID, TxDone, result, "")
+	if err != nil {
+		return in, err
+	}
+	if transitioned && SettlesStepIntentKind(in.Kind) {
+		if serr := s.SettleRecoveredStep(runID, in.StepID); serr != nil {
+			return in, serr
+		}
+	}
+	return in, nil
+}
+
+// MarkRecoveredIntentUnknown 把证据不足/重复发送的 intent 落为 effect_unknown 并保留人工恢复提示。
+func (s *Store) MarkRecoveredIntentUnknown(runID, actionID, reason string) (Intent, error) {
+	in, _, err := s.recordRecoveredIntent(runID, actionID, TxEffectUnknown, nil, reason)
+	return in, err
+}
+
+func (s *Store) recordRecoveredIntent(runID, actionID, state string, result []byte, reason string) (Intent, bool, error) {
+	if err := s.checkOpen(); err != nil {
+		return Intent{}, false, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	latest, _, err := s.latestIntents(runID)
+	if err != nil {
+		return Intent{}, false, err
+	}
+	in, ok := latest[actionID]
+	if !ok {
+		return Intent{}, false, fmt.Errorf("intent %s in run %s: %w", actionID, runID, os.ErrNotExist)
+	}
+	if state == TxDone && (in.State == TxDone || in.State == TxEffectObserved) {
+		return in, false, nil
+	}
+	if state == TxDone && in.State == TxFailed {
+		return Intent{}, false, fmt.Errorf("%w: cannot complete failed intent %s", ErrActionConflict, actionID)
+	}
+	transitioned := true
+	in.Result = copyBytes(result)
+	in.Error = reason
+	if state == TxDone {
+		// provenance：该 done 由恢复对账写入，区别于正常 Execute 完成；
+		// 已落 done 但收敛步骤前崩溃时，只有带此标记的副作用 intent 允许重试收敛。
+		in.Recovered = true
+	}
+	if err := s.recordIntentState(runID, &in, state); err != nil {
+		return Intent{}, false, err
+	}
+	if state == TxDone {
+		m, err := s.loadMetaUnlocked(runID)
+		if err != nil {
+			return Intent{}, false, err
+		}
+		note := fmt.Sprintf("action %s outcome unknown; manual recovery required", actionID)
+		filtered := m.RecoveryNotes[:0]
+		for _, existing := range m.RecoveryNotes {
+			if existing != note {
+				filtered = append(filtered, existing)
+			}
+		}
+		if len(filtered) != len(m.RecoveryNotes) {
+			m.RecoveryNotes = filtered
+			if err := s.saveMeta(m); err != nil {
+				return Intent{}, false, err
+			}
+		}
+	}
+	return in, transitioned, nil
+}
+
+// SettlesStepIntentKind 只有真实外部副作用类 intent 才允许收敛步骤；
+// 副作用 intent 的 Kind 契约是 "git.merge" 或 "tool.<操作>" 前缀。
+// 记账类（意图登记/冻结）已 done 不代表步骤完成，绝不据其把中断步骤伪造成 done。
+func SettlesStepIntentKind(kind string) bool {
+	return kind == "git.merge" || strings.HasPrefix(kind, "tool.")
+}
+
+// RepairRecoveredMetaLedger 按权威 intents/tx 账本补修 meta：同步 ActionIDs/CommandIDs/LastTxSeq，
+// 并移除已终态 action 的 unknown 恢复提示。仅供恢复自愈路径（Reconcile 重试/Scan）在崩溃窗口后调用；
+// 不触碰步骤/run 级收敛（那是 SettleRecoveredStep 的职责），也不改 NeedsHuman 判定。
+func (s *Store) RepairRecoveredMetaLedger(runID string) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	latest, _, err := s.latestIntents(runID)
+	if err != nil {
+		return err
+	}
+	m, err := s.loadMetaUnlocked(runID)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for id, in := range latest {
+		if cur, ok := m.ActionIDs[id]; !ok || cur.State != in.State || cur.Seq != in.Seq ||
+			cur.Recovered != in.Recovered || !bytes.Equal(cur.Result, in.Result) || cur.Error != in.Error {
+			cp := in
+			cp.Result = copyBytes(in.Result)
+			cp.Payload = copyBytes(in.Payload)
+			m.ActionIDs[id] = cp
+			changed = true
+		}
+		wantCmd := CommandRecord{
+			ActionID: in.ActionID, CommandDigest: in.CommandDigest, State: in.State,
+			Result: in.Result, Error: in.Error, UpdatedAt: in.UpdatedAt,
+		}
+		if cur, ok := m.CommandIDs[id]; !ok || cur.State != wantCmd.State ||
+			!bytes.Equal(cur.Result, wantCmd.Result) || cur.Error != wantCmd.Error {
+			m.CommandIDs[id] = wantCmd
+			changed = true
+		}
+		if in.Seq > m.LastTxSeq {
+			m.LastTxSeq = in.Seq
+			changed = true
+		}
+		if in.State == TxDone || in.State == TxEffectObserved {
+			note := fmt.Sprintf("action %s outcome unknown; manual recovery required", id)
+			filtered := m.RecoveryNotes[:0]
+			for _, existing := range m.RecoveryNotes {
+				if existing != note {
+					filtered = append(filtered, existing)
+				}
+			}
+			if len(filtered) != len(m.RecoveryNotes) {
+				m.RecoveryNotes = filtered
+				changed = true
+			}
+		}
+	}
+	// I8：intents.jsonl 已落盘、tx.json 快照写入前崩溃的窗口——按最大 Seq 的最新 intent 幂等重建 tx.json。
+	txChanged, err := s.repairTxSnapshotLocked(runID, latest)
+	if err != nil {
+		return err
+	}
+	changed = changed || txChanged
+	if !changed {
+		return nil
+	}
+	return s.saveMeta(m)
+}
+
+func (s *Store) repairTxSnapshotLocked(runID string, latest map[string]Intent) (bool, error) {
+	var newest Intent
+	found := false
+	for _, in := range latest {
+		if !found || in.Seq > newest.Seq {
+			newest = in
+			found = true
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	p := filepath.Join(s.RunDir(runID), "tx.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// 从未写过 tx.json 的历史 run 不凭空创建快照。
+			return false, nil
+		}
+		return false, err
+	}
+	var snap Intent
+	if json.Unmarshal(raw, &snap) == nil && snap.ActionID == newest.ActionID &&
+		snap.State == newest.State && snap.Seq == newest.Seq && snap.Recovered == newest.Recovered &&
+		bytes.Equal(snap.Result, newest.Result) {
+		return false, nil
+	}
+	if err := s.saveTxSnapshot(runID, newest); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SettleRecoveredStep 把对应 interrupted/running 步骤收敛为 done：仅当该步骤关联的全部 intent
+// 均已终态（绝不让 cancelling 步骤被一个完成 intent 覆盖取消语义），并从 meta 的 InterruptedSteps
+// 移除。run 级 NeedsHuman/idle 收敛与 changed 无关、可重入；随后按权威 meta 幂等对齐 engine-state。
+// 人工设置的 needs-human、journal 损坏或其它未决原因绝不代清。
+func (s *Store) SettleRecoveredStep(runID, stepID string) error {
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	latest, _, err := s.latestIntents(runID)
+	if err != nil {
+		return err
+	}
+	m, err := s.loadMetaUnlocked(runID)
+	if err != nil {
+		return err
+	}
+	stepIntentsSettled := true
+	if stepID != "" {
+		for _, rec := range latest {
+			if rec.StepID != stepID {
+				continue
+			}
+			switch rec.State {
+			case TxDone, TxFailed, TxEffectObserved:
+			default:
+				stepIntentsSettled = false
+			}
+		}
+	}
+	changed := false
+	if stepID != "" && stepIntentsSettled {
+		if state, ok := m.StepStates[stepID]; ok &&
+			(state == "running" || state == "interrupted") {
+			m.StepStates[stepID] = "done"
+			changed = true
+		}
+		filtered := m.InterruptedSteps[:0]
+		for _, id := range m.InterruptedSteps {
+			if id == stepID {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, id)
+		}
+		m.InterruptedSteps = filtered
+	}
+	allIntentsSettled := true
+	for _, rec := range latest {
+		switch rec.State {
+		case TxDone, TxFailed, TxEffectObserved:
+		default:
+			allIntentsSettled = false
+		}
+	}
+	noActiveSteps := true
+	for _, state := range m.StepStates {
+		if state == "running" || state == "cancelling" || state == "interrupted" {
+			noActiveSteps = false
+		}
+	}
+	clearRun := (m.State == "running" || m.State == "interrupted") &&
+		allIntentsSettled && noActiveSteps && len(m.InterruptedSteps) == 0 &&
+		!m.JournalCorrupt && !m.AuditIncomplete
+	if clearRun {
+		m.NeedsHuman = false
+		m.State = "idle"
+	}
+	if changed || clearRun {
+		if err := s.saveMeta(m); err != nil {
+			return err
+		}
+	}
+	return s.syncRecoveredEngineState(runID, m)
+}
+
+// syncRecoveredEngineState 把 engine-state.json 幂等对齐到权威 meta：目标步骤按 meta 状态映射、
+// run 级 state/needsHuman/reason 直接取 meta。meta 已收敛而 engine-state 同步前崩溃时，
+// 后续 Settle/对账重试也会经此自愈，不会永久分叉。
+func (s *Store) syncRecoveredEngineState(runID string, m Meta) error {
+	p := filepath.Join(s.RunDir(runID), "engine-state.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return fmt.Errorf("decode engine-state for recovery settle: %w", err)
+	}
+	runMap, _ := doc["run"].(map[string]any)
+	if runMap == nil {
+		return errors.New("engine-state has no run object")
+	}
+	if steps, ok := runMap["steps"].(map[string]any); ok {
+		for stepID, metaState := range m.StepStates {
+			stepMap, exists := steps[stepID].(map[string]any)
+			if !exists {
+				continue
+			}
+			switch metaState {
+			case "done":
+				stepMap["Status"] = "done"
+				delete(stepMap, "reason")
+				delete(stepMap, "err")
+				delete(stepMap, "errKind")
+			case "queued":
+				stepMap["Status"] = "queued"
+			case "interrupted":
+				stepMap["Status"] = "interrupted"
+			case "running":
+				stepMap["Status"] = "running"
+			case "cancelling":
+				stepMap["Status"] = "cancelling"
+			case "cancelled":
+				stepMap["Status"] = "cancelled"
+			case "failed":
+				stepMap["Status"] = "failed"
+			case "needs-human":
+				stepMap["Status"] = "needs-human"
+			case "abandoned":
+				stepMap["Status"] = "abandoned"
+			}
+		}
+	}
+	runMap["needsHuman"] = m.NeedsHuman
+	switch m.State {
+	case "idle", "running", "interrupted", "created", "completed", "finished", "needs-human":
+		runMap["state"] = m.State
+	}
+	if !m.NeedsHuman {
+		runMap["reason"] = ""
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	h := s.getHooks()
+	return s.atomicWriteFile(p, append(out, '\n'), 0o600, h.BeforeRename, h.AfterRename)
 }

@@ -295,7 +295,8 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 	for _, mb := range sess.Bindings {
 		snap.Bindings = append(snap.Bindings, agent.SessionBinding{
 			Member: mb.MemberID, AgentID: mb.AgentID, Driver: mb.Driver,
-			ModelChoice: mb.Model, SessionID: agent.SessionID(mb.BackendSessionID), Cwd: mb.Cwd,
+			ModelChoice: mb.Model, ModelObserved: agent.ModelObserved{EntryVersion: mb.EntryVersion},
+			SessionID: agent.SessionID(mb.BackendSessionID), Cwd: mb.Cwd,
 		})
 	}
 	if err := e.st.Freeze(runID, snap); err != nil {
