@@ -116,6 +116,11 @@ type Engine struct {
 
 	// 命令幂等账本（同时持久化到各 run 的 engine-state.json 与 meta CommandIDs）
 	ledger map[string]ledgerEntry
+	// publications 缓存每个 run 的 PublicationManager（仅 loop goroutine 访问），保留同进程动作幂等记录。
+	publications map[string]*PublicationManager
+	// reviewGates 缓存每个工作包当前候选/基线/冻结审阅配置对应的收齐闸门（仅 loop goroutine 访问）。
+	// 分片配置持久化在 PackageState.ReviewShards；内存中的已收分片结果不持久化，重启后需重放全部分片重新收齐。
+	reviewGates map[string]*reviewGateState
 
 	// 只读投影缓存，供外部线程无阻塞读取
 	projMu sync.RWMutex
@@ -174,21 +179,23 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 		return nil, fmt.Errorf("open scope manager: %w", err)
 	}
 	e := &Engine{
-		st:         cfg.Store,
-		runner:     runner,
-		maxRounds:  maxRounds,
-		repo:       cfg.Repo,
-		missionRef: cfg.MissionRef,
-		scopes:     scopes,
-		cmdCh:      make(chan cmdEnvelope, 256),
-		evCh:       make(chan StepEvent, 512),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
-		sessions:   make(map[string]*SessionState),
-		runs:       make(map[string]*RunState),
-		attempts:   make(map[string]*attempt),
-		ledger:     make(map[string]ledgerEntry),
-		handlers:   make(map[string]CommandHandlerFunc),
+		st:           cfg.Store,
+		runner:       runner,
+		maxRounds:    maxRounds,
+		repo:         cfg.Repo,
+		missionRef:   cfg.MissionRef,
+		scopes:       scopes,
+		cmdCh:        make(chan cmdEnvelope, 256),
+		evCh:         make(chan StepEvent, 512),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		sessions:     make(map[string]*SessionState),
+		runs:         make(map[string]*RunState),
+		attempts:     make(map[string]*attempt),
+		ledger:       make(map[string]ledgerEntry),
+		publications: make(map[string]*PublicationManager),
+		reviewGates:  make(map[string]*reviewGateState),
+		handlers:     make(map[string]CommandHandlerFunc),
 	}
 	for _, o := range opts {
 		o(&e.opts)

@@ -276,8 +276,10 @@ type (
 		MaxRounds   int
 		FrozenRules agent.FrozenRules
 		Packages    []agent.WorkPackage
-		Handoff     map[string][]byte
-		Bindings    []agent.SessionBinding
+		// ReviewShards 按工作包声明必需审阅分片；缺省为空时保持旧单审路径（work=auto 不自动合并）。
+		ReviewShards map[string][]ReviewShardSpec
+		Handoff      map[string][]byte
+		Bindings     []agent.SessionBinding
 	}
 
 	// ContinuePayload 在完成当前 run 后按同一冻结规则发起新一轮对话。
@@ -304,6 +306,8 @@ type (
 		Prompts   map[string]string
 		Handoff   map[string][]byte
 		QueueOnly bool
+		// ReviewShards 按工作包声明必须收齐的审阅分片槽位；仅配置了分片的包可经 ReviewGate 通过并进入自动合并。
+		ReviewShards map[string][]ReviewShardSpec
 	}
 
 	// SubmitStepPayload 提交一个单步执行请求（可指定成员、包、写域 ActionPlan 等）。
@@ -351,6 +355,9 @@ type (
 		ReviewerMember agent.MemberID
 		ReviewRaw      json.RawMessage
 		CommitSHA      string
+		// ShardID/ShardMeta 用于配置了 ReviewShards 的包：经真实 ReviewGate 收齐分片后才允许 pass。
+		ShardID   string
+		ShardMeta ShardMeta
 	}
 
 	// PublishPayload 请求确认某包候选提交已合并入 mission 分支。
@@ -464,16 +471,24 @@ type PackageState struct {
 	Worktree         string         `json:"worktree,omitempty"`
 	SchemaRepairUsed bool           `json:"schemaRepairUsed"`
 	QueueOnly        bool           `json:"queueOnly,omitempty"`
+	// ReviewShards 是冻结的工作包必需审阅分片配置；为空时走旧单审路径（work=auto 不会自动合并）。
+	ReviewShards []ReviewShardSpec `json:"reviewShards,omitempty"`
+	// AutoBlockedReason 记录最近一次自动合并阻断原因；后续自动合并成功且 run 级原因仍等于它时才清理对应 NeedsHuman。
+	AutoBlockedReason string `json:"autoBlockedReason,omitempty"`
 }
 
 // RunState 是一次 run 的执行与包/步骤状态。
 type RunState struct {
-	ID           string                   `json:"id"`
-	SessionID    string                   `json:"sessionId"`
-	State        string                   `json:"state"`
-	Cwd          string                   `json:"cwd"`
-	Repo         string                   `json:"repo,omitempty"`
-	MissionRef   string                   `json:"missionRef,omitempty"`
+	ID         string `json:"id"`
+	SessionID  string `json:"sessionId"`
+	State      string `json:"state"`
+	Cwd        string `json:"cwd"`
+	Repo       string `json:"repo,omitempty"`
+	MissionRef string `json:"missionRef,omitempty"`
+	// MissionDir 是检出该 run 的 mission 分支的工作树目录；BaseOID 是 run 启动时记录的 mission 基点提交。
+	// 两者由 Engine 在首次持久化时从冻结上下文/真实 Git 推导并随 run 状态落盘，供 work=auto 合并门禁使用。
+	MissionDir   string                   `json:"missionDir,omitempty"`
+	BaseOID      string                   `json:"baseOid,omitempty"`
 	Merge        string                   `json:"merge"`
 	MaxRounds    int                      `json:"maxRounds"`
 	Finished     bool                     `json:"finished"`

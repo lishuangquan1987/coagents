@@ -312,7 +312,7 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 	st.HandoffDir = filepath.Join(e.st.RunDir(runID), "handoff")
 	if len(p.Packages) > 0 {
 		// 包默认 worktree 使用该成员绑定 worktree（如测试传入）或 cwd
-		if err := e.registerPackages(st, p.Packages, nil, nil, nil, false); err != nil {
+		if err := e.registerPackages(st, p.Packages, p.ReviewShards, nil, nil, nil, false); err != nil {
 			return CommandResult{Accepted: false}, err
 		}
 	}
@@ -354,6 +354,8 @@ func (e *Engine) prepareRun(sess *SessionState, runID, repo, missionRef, merge s
 	sess.RunIDs = append(sess.RunIDs, runID)
 	sess.CurrentRunID = runID
 	e.runs[runID] = st
+	// run 初始化时实际创建/核验本 run 的规范 mission 分支与工作树，并记录创建时基点；非 Git 会话保持缺失上下文。
+	e.initRunMission(st)
 	return st, nil
 }
 
@@ -510,7 +512,7 @@ func (e *Engine) cmdSubmitPackages(cmd Command) (CommandResult, error) {
 			return CommandResult{Accepted: false}, err
 		}
 	}
-	if err := e.registerPackages(st, p.Packages, p.Plans, p.Worktrees, p.Prompts, p.QueueOnly); err != nil {
+	if err := e.registerPackages(st, p.Packages, p.ReviewShards, p.Plans, p.Worktrees, p.Prompts, p.QueueOnly); err != nil {
 		return CommandResult{Accepted: false}, err
 	}
 	ids := make([]string, 0, len(p.Packages))
@@ -527,7 +529,7 @@ func (e *Engine) cmdSubmitPackages(cmd Command) (CommandResult, error) {
 }
 
 func (e *Engine) registerPackages(
-	st *RunState, pkgs []agent.WorkPackage, plans map[string]agent.ActionPlan,
+	st *RunState, pkgs []agent.WorkPackage, reviewShards map[string][]ReviewShardSpec, plans map[string]agent.ActionPlan,
 	worktrees map[string]string, prompts map[string]string, queueOnly bool,
 ) error {
 	sess := e.sessions[st.SessionID]
@@ -546,7 +548,8 @@ func (e *Engine) registerPackages(
 			ID: wp.ID, Goal: wp.Goal, Owns: append([]string(nil), wp.Owns...),
 			Depends: append([]string(nil), wp.Depends...), ACs: append([]string(nil), wp.ACs...),
 			Assignee: assignee, Status: PkgPending, QueueOnly: queueOnly,
-			Worktree: firstNonEmpty(worktrees[wp.ID], sess.Bindings[string(assignee)].Worktree, st.Cwd),
+			Worktree:     firstNonEmpty(worktrees[wp.ID], sess.Bindings[string(assignee)].Worktree, st.Cwd),
+			ReviewShards: cloneReviewShardSpecs(reviewShards[wp.ID]),
 		}
 		st.Packages[wp.ID] = ps
 		st.PackageOrder = append(st.PackageOrder, wp.ID)
@@ -956,6 +959,13 @@ func (e *Engine) cmdSubmitReview(cmd Command) (CommandResult, error) {
 	if pkg == nil {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: package %s", ErrNotFound, p.PackageID)
 	}
+	// 已发布包对任何新 review 提交严格幂等：不校验/不改写 ApprovedSHA、ReviewMember、MergeCommit、Status、Reason。
+	if pkg.Status == PkgPublished {
+		return CommandResult{
+			Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID,
+			Status: pkg.Status, Reason: pkg.Reason,
+		}, nil
+	}
 	revMember := p.ReviewerMember
 	if revMember == "" {
 		revMember = pkg.ReviewMember
@@ -965,6 +975,16 @@ func (e *Engine) cmdSubmitReview(cmd Command) (CommandResult, error) {
 	}
 	if _, _, err := frozenMember(e.sessions[st.SessionID], revMember); err != nil {
 		return CommandResult{Accepted: false}, fmt.Errorf("审查成员无效: %w", err)
+	}
+	if len(pkg.ReviewShards) > 0 {
+		res, gerr := e.cmdSubmitReviewGated(st, pkg, revMember, p)
+		if perr := e.persistRun(st.ID); perr != nil {
+			return CommandResult{Accepted: false}, errors.Join(perr, gerr)
+		}
+		if gerr != nil {
+			return res, gerr
+		}
+		return res, nil
 	}
 	pkg.ReviewMember = revMember
 	if p.CommitSHA != "" {

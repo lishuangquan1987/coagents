@@ -1171,6 +1171,18 @@ func (e *Engine) markPendingReworkNeedsHuman(st *RunState, step *Step) {
 }
 
 func (e *Engine) applyReview(st *RunState, pkg *PackageState, reviewer agent.MemberID, raw []byte) error {
+	if pkg.Status == PkgPublished {
+		// 已发布包的迟到普通 review 不得把发布记录改成 needs-human 或重置审阅状态。
+		return nil
+	}
+	if len(pkg.ReviewShards) > 0 {
+		pkg.Status = PkgNeedsHuman
+		pkg.Reason = "该包配置了审阅分片闸门，必须通过 review.submit 携带 ShardID/ShardMeta 经 ReviewGate 收齐，普通 review 不能直接通过"
+		pkg.AutoBlockedReason = pkg.Reason
+		st.NeedsHuman = true
+		st.Reason = pkg.Reason
+		return errors.New(pkg.Reason)
+	}
 	res, err := verdict.ValidateReview(raw)
 	if err == nil {
 		pkg.ReviewMember = reviewer
@@ -1257,14 +1269,17 @@ func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer 
 	}
 	if res.NormalizedVerdict == "pass" {
 		// 新审 pass 即可正常闭环（即使此前已用满打回额度）；清除任何旧 PendingRework 意图，不用预生成打回。
+		if pkg.Status == PkgPublished {
+			// 已发布的包重复收到 pass 审阅时严格幂等：不改写任何发布字段，也绝不重复合并。
+			return nil
+		}
 		pkg.ReviewPassed = true
 		pkg.PendingRework = nil
 		pkg.RetryableRework = false
-		// 统一通过 ParseFrozenMerge 判断 work 策略："manual" 与 "work=manual,main=manual" 都是 manual。
-		// work=auto 未接真实合并器（PublicationManager）前保守停在 passed，绝不假称已自动合入 mission。
 		pkg.Status = PkgPassed
 		pkg.Reason = "审查通过（NormalizedVerdict=pass）"
-		return nil
+		// 旧单审路径没有真实 ReviewGate 收齐裁定：manual 保持 passed；auto 保守停在 passed 并写明未接入/未收齐分片。
+		return e.publishPassedPackage(st, pkg, reviewer, nil, nil)
 	}
 	// 只有实际自动 blocker fail（NormalizedVerdict == "fail"）才触发打回
 	if pkg.PendingRework != nil {

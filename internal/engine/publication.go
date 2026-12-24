@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -157,23 +158,30 @@ type GateSummary struct {
 
 // PublicationRequest 是一次工作包候选合并请求的完整上下文。
 type PublicationRequest struct {
-	RunID               string
-	PackageID           string
-	CandidateSHA        string
-	ApprovedSHA         string
-	BaseOID             string
-	Owns                []string
-	RuleDigest          string
-	ActionID            string
-	Branch              string // 可选成员分支名，非空时核对成员 worktree 与分支 HEAD 未漂移
-	MemberWorktree      string
-	MissionDir          string // 检出 mission 分支的工作树
-	MissionRef          string // 完整 refs/heads/...；空则用 Manager 的 MissionRef
-	Gate                GateSummary
-	ReviewArtifact      string // 非空时也必须等于 ApprovedSHA（防旧版本审核结果冒充）
-	IntentConfirmed     bool   // 发布意图与候选 SHA 已复核一致
-	UnresolvedScopes    []string
-	StopFacts           []agent.StopFacts
+	RunID            string
+	PackageID        string
+	CandidateSHA     string
+	ApprovedSHA      string
+	BaseOID          string
+	Owns             []string
+	RuleDigest       string
+	ActionID         string
+	Branch           string // 可选成员分支名，非空时核对成员 worktree 与分支 HEAD 未漂移
+	MemberWorktree   string
+	MissionDir       string // 检出 mission 分支的工作树
+	MissionRef       string // 完整 refs/heads/...；空则用 Manager 的 MissionRef
+	Gate             GateSummary
+	ReviewArtifact   string // 非空时也必须等于 ApprovedSHA（防旧版本审核结果冒充）
+	IntentConfirmed  bool   // 发布意图与候选 SHA 已复核一致
+	UnresolvedScopes []string
+	StopFacts        []agent.StopFacts
+	// ClosedWriteIntents 列出本次发布可视为已闭合的本 run 已完成写者预留（Engine 核验 StepDone/未取消/写入已证实）。
+	// 仅允许这些预留的未释放写键落在本次 owns 内通过发布校验；其它未闭合/Unknown/Cancelling 预留仍一律阻断。
+	// 已知边界：直接调用 PublicationManager 时这两个字段由调用方自证（manager 只核对 tombstone/run/键范围），
+	// 不构成独立安全边界；只有 Engine 的 packageClosableWriterSteps 会按 StepDone/写入证实/outbox 白名单核验。
+	ClosedWriteIntents []string
+	// ClosedWriteKeys 是 ClosedWriteIntents 对应的已核验允许写键（DomainScopeRef），覆盖 owns 与成员 outbox 白名单。
+	ClosedWriteKeys     []string
 	ManualEvidence      *ManualReviewEvidence
 	ExpectedMissionHead string // 可选：期望的合并前 mission HEAD（用于钉住基点）
 }
@@ -318,11 +326,7 @@ func (m *PublicationManager) EvaluateAutoWork(ctx context.Context, req Publicati
 		return PublicationDecision{Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: cand, Reason: unres}
 	}
 	if m.scope != nil {
-		dec := m.scope.Admit(ScopeRequest{
-			Kind: "publish", RunID: m.runID, Member: "publication",
-			Write:  DomainSet{Complete: true, Keys: ownDomainKeys(m.repo, req.Owns)},
-			Frozen: ScopePermission{Sandbox: "workspace-write"},
-		})
+		dec := m.admitPublishScope(req)
 		if !dec.Allowed {
 			return PublicationDecision{
 				Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: cand,
@@ -345,6 +349,98 @@ func ownDomainKeys(repo string, owns []string) []DomainKey {
 		out = append(out, DomainKey{Kind: "path", Identity: repo, Resource: NormalizeScopePath(o)})
 	}
 	return out
+}
+
+// admitPublishScope 执行发布写域屏障检查。
+// 未声明 ClosedWriteIntents 时完全走 ScopeManager.Admit；声明时仅等价放宽“本 run 已完成写者预留”的未释放写键：
+// 仍要求这些预留存在、属于本 run、非 Cancelling/Abandoned、无 Unknown 屏障、全部未释放写键落在本包 owns 内，
+// 且其它任何未闭合写域/Unknown/Cancelling/Abandoned 预留照常阻断发布。
+func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDecision {
+	if len(req.ClosedWriteIntents) == 0 {
+		return m.scope.Admit(ScopeRequest{
+			Kind: "publish", RunID: m.runID, Member: "publication",
+			Write:  DomainSet{Complete: true, Keys: ownDomainKeys(m.repo, req.Owns)},
+			Frozen: ScopePermission{Sandbox: "workspace-write"},
+		})
+	}
+	ownKeys := ownDomainKeys(m.repo, req.Owns)
+	if len(ownKeys) == 0 {
+		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"未声明 owns 写键，拒绝发布"}}
+	}
+	closed := make(map[string]bool, len(req.ClosedWriteIntents))
+	closedKeys := make(map[string]bool, len(req.ClosedWriteKeys))
+	for _, ref := range req.ClosedWriteKeys {
+		closedKeys[ref] = true
+	}
+	for _, id := range req.ClosedWriteIntents {
+		ts, ok, err := m.scope.Tombstone(id)
+		if err != nil {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取已闭合写者预留失败: " + err.Error()}}
+		}
+		if !ok {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"已声明闭合的写者预留不存在: " + id}}
+		}
+		if ts.RunID != "" && ts.RunID != req.RunID {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"已声明闭合的写者预留不属于当前 run: " + id}}
+		}
+		if ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"写者预留处于取消/放弃未闭合状态: " + id}}
+		}
+		if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"写者预留仍带 Unknown 屏障: " + id}}
+		}
+		for _, k := range unreleasedWriteKeys(ts) {
+			if !ownCoversClosedKey(ownKeys, k) && !closedKeys[DomainScopeRef(k)] {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"已闭合写者写键超出本包 owns: " + DomainScopeRef(k)}}
+			}
+		}
+		closed[id] = true
+	}
+	tombstones, err := m.scope.Store().LoadTombstones()
+	if err != nil {
+		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取持久化 tombstone 失败: " + err.Error()}}
+	}
+	for _, ts := range tombstones {
+		if ts.Phase == ScopePhaseSettled {
+			continue
+		}
+		if ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"存在未闭合取消/放弃预留: " + ts.IntentID}}
+		}
+		if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"存在未闭合 Unknown 写域预留: " + ts.IntentID}}
+		}
+		if len(unreleasedWriteKeys(ts)) == 0 {
+			continue
+		}
+		if closed[ts.IntentID] {
+			continue
+		}
+		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"存在其它未闭合写域预留: " + ts.IntentID}}
+	}
+	return ScopeDecision{
+		Allowed: true, Status: ScopeAdmitted,
+		Evidence: fmt.Sprintf("本包已完成写者预留 %d 个均在 owns 内闭合，且无其它未闭合写域/Unknown 屏障", len(closed)),
+	}
+}
+
+// ownCoversClosedKey 判断本包 owns 路径是否覆盖已闭合写者的未释放写键；仅用于同 run 已完成写者预留，
+// 路径语义与 canAdmit 的域覆盖一致（父目录覆盖子路径）。
+func ownCoversClosedKey(ownKeys []DomainKey, k DomainKey) bool {
+	if k.Kind != "path" {
+		for _, ok := range ownKeys {
+			if ok.Kind == k.Kind && ok.Resource == k.Resource {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ok := range ownKeys {
+		if ok.Kind == "path" && pathScopeCovers(NormalizeScopePath(ok.Resource), NormalizeScopePath(k.Resource)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *PublicationManager) unresolvedScopeReason(unresolved []string, facts []agent.StopFacts) string {
@@ -418,7 +514,12 @@ func (m *PublicationManager) executeMergeLocked(ctx context.Context, req Publica
 	// 快照身份核验：候选必须是存在的提交且与精确 OID 一致。
 	resolved, err := gitRevParse(ctx, m.repo, req.CandidateSHA+"^{commit}")
 	if err != nil || resolved != req.CandidateSHA {
-		return m.needsHumanDecision(req, "候选 SHA 不是可解析的精确提交 OID"), fmt.Errorf("%w: 候选 %s 无法解析为精确提交", ErrCandidateMismatch, req.CandidateSHA)
+		cause := err
+		if cause == nil {
+			cause = fmt.Errorf("解析结果 %q 与候选 SHA 不一致", resolved)
+		}
+		return m.needsHumanDecision(req, "候选 SHA 不是可解析的精确提交 OID: "+cause.Error()),
+			fmt.Errorf("%w: 候选 %s 无法解析为精确提交: %w", ErrCandidateMismatch, req.CandidateSHA, cause)
 	}
 	if req.Branch != "" && req.MemberWorktree != "" {
 		brHead, berr := gitRevParse(ctx, req.MemberWorktree, "HEAD")
@@ -449,15 +550,16 @@ func (m *PublicationManager) executeMergeLocked(ctx context.Context, req Publica
 	m.usedActions[actionID] = req.CandidateSHA
 
 	eventData, _ := json.Marshal(map[string]any{
-		"packageId": req.PackageID, "sourceBranch": req.Branch, "targetRef": missionRef,
+		"actionId": actionID, "packageId": req.PackageID, "sourceBranch": req.Branch, "targetRef": missionRef,
 		"source": req.CandidateSHA, "originH": originH, "mergeCommit": res.MergeSHA,
 		"mode": mode, "status": res.Status, "conflicts": res.Conflicts,
 	})
+	var evErr error
 	if m.st != nil {
-		if _, evErr := m.st.AppendEvent(m.runID, store.EventRecord{
+		if _, aerr := m.st.AppendEvent(m.runID, store.EventRecord{
 			Kind: "merge", Body: "worktree merge " + res.Status, Data: eventData,
-		}); evErr != nil {
-			return PublicationDecision{}, errors.Join(mErr, fmt.Errorf("追加 merge 审计事件失败: %w", evErr))
+		}); aerr != nil {
+			evErr = fmt.Errorf("追加 merge 审计事件失败: %w", aerr)
 		}
 	}
 
@@ -466,11 +568,29 @@ func (m *PublicationManager) executeMergeLocked(ctx context.Context, req Publica
 		if reason == "" && mErr != nil {
 			reason = mErr.Error()
 		}
-		return PublicationDecision{
+		dec := PublicationDecision{
 			Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: req.CandidateSHA,
 			Reason:    "合并未完成，保留原修改与冲突现场：" + reason,
 			Conflicts: res.Conflicts, Raw: &res,
-		}, mErr
+		}
+		if res.MergeSHA != "" {
+			dec.MergeSHA = res.MergeSHA
+			if res.Status == "done" {
+				// git 已产生真实 merge commit，仅收尾/审计失败：保留已产生结果供调用方按事实对账，不丢成空 decision。
+				dec.Status = PublishMerged
+				dec.Merged = true
+				dec.Reason = "合并已产生真实结果，但收尾报错需对账：" + reason
+			}
+		}
+		return dec, errors.Join(mErr, evErr)
+	}
+	if evErr != nil {
+		dec := PublicationDecision{
+			Status: PublishMerged, Merged: true, MergeSHA: res.MergeSHA,
+			CandidateSHA: req.CandidateSHA, Reason: "已合入 mission，但追加审计事件失败需对账：" + evErr.Error(),
+			Raw: &res,
+		}
+		return dec, evErr
 	}
 	return PublicationDecision{
 		Status: PublishMerged, Merged: true, MergeSHA: res.MergeSHA,
@@ -480,7 +600,7 @@ func (m *PublicationManager) executeMergeLocked(ctx context.Context, req Publica
 }
 
 func mergeHeadExists(ctx context.Context, dir string) bool {
-	gd, err := gitOutput(ctx, dir, "rev-parse", "--absolute-git-dir")
+	gd, err := gitOutputRead(ctx, dir, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return false
 	}
@@ -773,7 +893,7 @@ func (m *PublicationManager) MergeMain(ctx context.Context, req MainMergeRequest
 		res = MainMergeDecision{Status: PublishNeedsHuman, NeedsHuman: true, Reason: "终验未逐 AC 通过：" + reason}
 		statusLabel = "refused"
 	} else {
-		symRef, sErr := gitOutput(ctx, req.MainDir, "symbolic-ref", "-q", "HEAD")
+		symRef, sErr := gitOutputRead(ctx, req.MainDir, "symbolic-ref", "-q", "HEAD")
 		curHead, _ = gitRevParse(ctx, req.MainDir, "HEAD")
 		if sErr != nil || strings.TrimSpace(symRef) != targetFull {
 			res = MainMergeDecision{Status: PublishRefused, NeedsHuman: true, Reason: fmt.Sprintf("主工作目录当前分支 %s 不是已验证目标分支 %s", strings.TrimSpace(symRef), targetFull)}
@@ -784,7 +904,7 @@ func (m *PublicationManager) MergeMain(ctx context.Context, req MainMergeRequest
 		} else if dirty, dErr := worktree.WorktreeDirty(ctx, req.MainDir); dErr != nil {
 			return MainMergeDecision{}, dErr
 		} else if dirty {
-			porcelain, _ := gitOutput(ctx, req.MainDir, "status", "--porcelain", "--untracked-files=all")
+			porcelain, _ := gitOutputRead(ctx, req.MainDir, "status", "--porcelain", "--untracked-files=all")
 			res = MainMergeDecision{Status: PublishRefused, NeedsHuman: true, Reason: "主工作目录存在未提交改动（git status 不干净），拒绝合回: " + porcelain}
 			statusLabel = "refused"
 		} else if mergeHeadExists(ctx, req.MainDir) {
@@ -992,14 +1112,1079 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 	return strings.TrimSpace(string(out)), nil
 }
 
+// gitOutputRead 只用于只读 Git 查询：本机 Windows 高负载下 git.exe 偶发把 R6016(runtime) 噪声混入输出，
+// 对只读命令做有限重试，避免被污染的 OID/ref 进入路径/审计；绝不用于 git merge 等副作用命令。
+func gitOutputRead(ctx context.Context, dir string, args ...string) (string, error) {
+	for attempt := 0; attempt < 4; attempt++ {
+		out, err := gitOutput(ctx, dir, args...)
+		noisy := strings.Contains(out, "R6016") || strings.Contains(out, "not enough space for thread data")
+		if err != nil {
+			noisy = noisy || strings.Contains(err.Error(), "R6016") || strings.Contains(err.Error(), "not enough space for thread data")
+		}
+		if !noisy {
+			return out, err
+		}
+		if attempt == 3 {
+			if err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("git %s 输出含环境噪声 R6016（重试后仍失败）", strings.Join(args, " "))
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return "", errors.New("unreachable")
+}
+
 func gitRevParse(ctx context.Context, dir, rev string) (string, error) {
-	return gitOutput(ctx, dir, "rev-parse", "--verify", rev)
+	return gitOutputRead(ctx, dir, "rev-parse", "--verify", rev)
 }
 
 func gitLines(ctx context.Context, dir string, args ...string) ([]string, error) {
-	out, err := gitOutput(ctx, dir, args...)
+	out, err := gitOutputRead(ctx, dir, args...)
 	if err != nil || out == "" {
 		return nil, err
 	}
 	return strings.Split(out, "\n"), nil
+}
+
+// ---------------------------------------------------------------------------
+// Engine 审核通过后的发布接线：work=manual 保持 passed，work=auto 走真实 PublicationManager 门禁与合并
+// ---------------------------------------------------------------------------
+
+// canonicalRunMissionRef 返回本 run 唯一允许的 mission 分支完整引用（refs/heads/coagents/<run-id>/mission）。
+func canonicalRunMissionRef(st *RunState) (string, error) {
+	br, err := worktree.MissionBranch(st.ID)
+	if err != nil {
+		return "", err
+	}
+	return "refs/heads/" + br, nil
+}
+
+// initRunMission 在 run 建立时实际创建/核验规范 mission 分支与工作树，并记录创建时实际基点 BaseOID。
+// 仅当 Repo 指向含提交的真实 Git 仓库时执行；非 Git/无提交时不伪造上下文，work=auto 后续保守停住或拒绝。
+// 显式传入非规范 MissionRef（如 refs/heads/main）时绝不创建/移动任何分支，留待自动合并门禁明确拒绝。
+func (e *Engine) initRunMission(st *RunState) {
+	if st == nil {
+		return
+	}
+	repo := firstNonEmpty(st.Repo, e.repo)
+	if repo == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repoHead, err := gitRevParse(ctx, repo, "HEAD")
+	if err != nil || !isHexGitOID(repoHead) {
+		return // 不是含提交的 Git 仓库：不创建 mission
+	}
+	expectedRef, err := canonicalRunMissionRef(st)
+	if err != nil {
+		return
+	}
+	rawRef := strings.TrimSpace(st.MissionRef)
+	normRef := normalizeAutoMissionRef(rawRef)
+	switch {
+	case rawRef == "":
+		st.MissionRef = expectedRef
+	case normRef == expectedRef:
+		st.MissionRef = expectedRef
+	case isCanonicalCoagentsMissionRef(normRef):
+		// Continue 新 run 继承上一 run/e.missionRef 的规范 mission 引用：按空处理并派生本 run 规范分支。
+		st.MissionRef = expectedRef
+	default:
+		return // 非规范 missionRef（如 refs/heads/main）：保留原值但不创建/不改写任何分支，自动合并门禁将拒绝
+	}
+	missionHead, herr := gitRevParse(ctx, repo, expectedRef)
+	baseOID := repoHead
+	if herr == nil && isHexGitOID(missionHead) {
+		baseOID = missionHead
+	}
+	wm, err := worktree.NewManager(ctx, repo, st.ID, baseOID)
+	if err != nil {
+		return
+	}
+	missionDir := filepath.Join(repo, ".coagents", "worktrees", st.ID, "mission-wt")
+	if fi, serr := os.Stat(missionDir); serr == nil && fi.IsDir() {
+		// 已存在 mission 工作树必须真实检出规范 mission 分支且与 ref/HEAD 一致，否则不认。
+		symRef, sErr := gitOutputRead(ctx, missionDir, "symbolic-ref", "-q", "HEAD")
+		wtHead, wErr := gitRevParse(ctx, missionDir, "HEAD")
+		refHead, rErr := gitRevParse(ctx, repo, expectedRef)
+		if sErr != nil || wErr != nil || rErr != nil || strings.TrimSpace(symRef) != expectedRef || wtHead != refHead {
+			return
+		}
+	} else if os.IsNotExist(serr) {
+		if err := wm.CreateMissionWorktree(ctx, missionDir); err != nil {
+			return
+		}
+	} else {
+		return
+	}
+	actualBase, err := gitRevParse(ctx, repo, expectedRef)
+	if err != nil || !isHexGitOID(actualBase) {
+		return
+	}
+	st.BaseOID = actualBase
+	st.MissionDir = missionDir
+}
+
+// autoAuditBase 按“当前 mission HEAD 与候选提交的 merge-base”计算本次发布的精确审计基点与审批基点。
+// 多包连续合入时，后续候选可能基于前一候选提交：不能复用 run 创建时的初始 BaseOID，否则会把前包改动误判越界。
+func autoAuditBase(ctx context.Context, repo, missionRef, candidate string) (string, error) {
+	if repo == "" {
+		return "", errors.New("缺少 repo，无法计算候选审计基点")
+	}
+	if !isHexGitOID(candidate) {
+		return "", fmt.Errorf("候选提交 %q 非完整 40 位 OID", candidate)
+	}
+	missionHead, err := gitRevParse(ctx, repo, missionRef)
+	if err != nil {
+		return "", fmt.Errorf("解析 mission HEAD 失败: %w", err)
+	}
+	base, err := gitOutputRead(ctx, repo, "merge-base", missionHead, candidate)
+	if err != nil {
+		return "", fmt.Errorf("计算 mission HEAD 与候选的 merge-base 失败: %w", err)
+	}
+	base = strings.TrimSpace(base)
+	if !isHexGitOID(base) {
+		return "", fmt.Errorf("merge-base 结果 %q 非完整 40 位 OID", base)
+	}
+	return base, nil
+}
+
+// normalizeAutoMissionRef 把分支短名补全为 refs/heads/...：worktree.Merge 要求明确的目标分支引用。
+func normalizeAutoMissionRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.HasPrefix(ref, "refs/") {
+		return ref
+	}
+	return "refs/heads/" + ref
+}
+
+// isCanonicalCoagentsMissionRef 识别任一 coagents run 的规范 mission 分支（coagents/<run-id>/mission）。
+// Continue 创建新 run 时 e.missionRef/上一 run 的规范 mission 引用会被带入，新 run 应据此派生自己的规范分支；
+// 而 refs/heads/main 等其它分支仍按非规范显式引用拒绝。
+func isCanonicalCoagentsMissionRef(ref string) bool {
+	ref = strings.TrimSpace(ref)
+	if !strings.HasPrefix(ref, "refs/heads/coagents/") || !strings.HasSuffix(ref, "/mission") {
+		return false
+	}
+	mid := strings.TrimSuffix(strings.TrimPrefix(ref, "refs/heads/coagents/"), "/mission")
+	return mid != "" && !strings.Contains(mid, "/")
+}
+
+// frozenRunMerge 只从冻结配置解析合并模式：优先会话冻结规则快照中的 Merge（与 NewPublicationManager 一致），
+// 否则回退到 run 建立时冻结的 Merge 文本；绝不读取 UI 当前临时值。
+func frozenRunMerge(st *RunState, sess *SessionState) (FrozenMerge, error) {
+	if sess != nil && strings.TrimSpace(sess.FrozenRules.Merge) != "" {
+		return FrozenMergeFromRules(sess.FrozenRules)
+	}
+	return ParseFrozenMerge(st.Merge)
+}
+
+// autoMergeTimeout 为 loop 内同步自动合并设置上界，避免 Git 操作无限阻塞串行循环。
+const autoMergeTimeout = 60 * time.Second
+
+// publishPassedPackage 在真实收齐闸门 Approved 后按冻结 work 策略处理发布：
+//   - work=manual：保持既有 PkgPassed，等用户显式确认，不触碰 Git；
+//   - work=auto 且无真实收齐分片裁定（gate 为空）：保守停在 PkgPassed 并写明未接入/未收齐审阅分片；
+//   - work=auto 且裁定真实：先核对规范 MissionRef/已创建 mission 上下文，按候选 merge-base 计算审计基点，
+//     校验全部冻结只读审阅分片/精确候选/干净写者 worktree，随后调用 PublicationManager.AutoMergeWork；
+//     仅真实 merge 且落盘成功才转 PkgPublished、记录 MergeCommit 并释放本包已完成写者写域；
+//     已合入候选先按动作审计与真实 Git parents/tree 对账（本动作完成则补记，否则 needs-human）。
+func (e *Engine) publishPassedPackage(st *RunState, pkg *PackageState, reviewer agent.MemberID, gate *GateSummary, fragments []ReviewFragment) error {
+	sess := e.sessions[st.SessionID]
+	fm, err := frozenRunMerge(st, sess)
+	if err != nil {
+		pkg.Reason = "审查通过（NormalizedVerdict=pass）；冻结 merge 配置无法解析，保守停在 passed 不自动合并: " + err.Error()
+		return nil
+	}
+	if fm.Work != MergeModeAuto {
+		return nil
+	}
+	repo := firstNonEmpty(st.Repo, e.repo)
+	rawRef := strings.TrimSpace(firstNonEmpty(st.MissionRef, e.missionRef))
+	expectedRef, refErr := canonicalRunMissionRef(st)
+	if rawRef != "" && (refErr != nil || normalizeAutoMissionRef(rawRef) != expectedRef) {
+		return e.markAutoMergeNeedsHuman(st, pkg, fmt.Sprintf("MissionRef=%q 非本 run 规范 mission 分支 %s，拒绝自动合并（不得绕过 main=manual）", rawRef, expectedRef))
+	}
+	if gate == nil || !gate.Complete || !gate.Pass || gate.Artifact == "" {
+		pkg.Status = PkgPassed
+		pkg.Reason = "审查通过（NormalizedVerdict=pass）；work=auto 未自动合并：未接入/未收齐审阅分片，不能自动合并"
+		return nil
+	}
+	var missing []string
+	if repo == "" {
+		missing = append(missing, "Repo")
+	}
+	if rawRef == "" {
+		missing = append(missing, "MissionRef")
+	}
+	if st.MissionDir == "" {
+		missing = append(missing, "MissionDir")
+	}
+	if !isHexGitOID(st.BaseOID) {
+		missing = append(missing, "BaseOID")
+	}
+	if len(missing) > 0 {
+		pkg.Status = PkgPassed
+		pkg.Reason = "审查通过（NormalizedVerdict=pass）；auto 合并未执行：缺少 mission 上下文（" +
+			strings.Join(missing, ", ") + "），保守停在 passed 且不假称已合入 mission"
+		return nil
+	}
+	missionRef := normalizeAutoMissionRef(rawRef)
+	ctx, cancel := context.WithTimeout(context.Background(), autoMergeTimeout)
+	defer cancel()
+	req, gateReason := e.prepareAutoMergeRequest(ctx, st, pkg, reviewer, gate, fragments)
+	if gateReason != "" {
+		return e.markAutoMergeNeedsHuman(st, pkg, "自动合并闸门未完整："+gateReason)
+	}
+	closedSteps, _, _ := e.packageClosableWriterSteps(st, pkg)
+	if worktree.IsMergedInto(ctx, repo, req.CandidateSHA, missionRef) {
+		if mergeSHA, ok := e.reconcileAutoMerge(ctx, st, pkg, req, ""); ok {
+			return e.completeAutoMerge(st, pkg, req, mergeSHA, closedSteps)
+		}
+		return e.markAutoMergeNeedsHuman(st, pkg, "候选提交 "+shortSHA(req.CandidateSHA)+
+			" 已是 mission 祖先但无法证明由本动作合入，拒绝重复合并，需人工对账")
+	}
+	pm, perr := e.publicationManagerForRun(st, sess, fm, repo, missionRef)
+	if perr != nil {
+		return e.markAutoMergeNeedsHuman(st, pkg, "自动合并器初始化失败："+perr.Error())
+	}
+	dec, mergeErr := pm.AutoMergeWork(ctx, req)
+	if mergeErr == nil && dec.Merged && dec.MergeSHA != "" {
+		return e.completeAutoMerge(st, pkg, req, dec.MergeSHA, closedSteps)
+	}
+	// PM 已在收尾出错时保留真实 MergeSHA（或 git 实际已产生 merge）：按动作审计 + parents/tree 对账后补记，
+	// 无法证明属于本动作的结果一律 needs-human，绝不重复 merge 或假称成功。
+	if dec.MergeSHA != "" || mergeErr != nil {
+		if mergeSHA, ok := e.reconcileAutoMerge(ctx, st, pkg, req, dec.MergeSHA); ok {
+			return e.completeAutoMerge(st, pkg, req, mergeSHA, closedSteps)
+		}
+	}
+	reason := dec.Reason
+	if reason == "" && mergeErr != nil {
+		reason = mergeErr.Error()
+	}
+	if reason == "" {
+		reason = "自动合并未完成（status=" + dec.Status + "）"
+	}
+	if mergeErr != nil && !strings.Contains(reason, mergeErr.Error()) {
+		reason += "（" + mergeErr.Error() + "）"
+	}
+	if dec.MergeSHA != "" && !strings.Contains(reason, dec.MergeSHA) {
+		reason += "（已产生/疑似 merge commit: " + dec.MergeSHA + "，需人工对账）"
+	}
+	return e.markAutoMergeNeedsHuman(st, pkg, reason)
+}
+
+// prepareAutoMergeRequest 从真实收齐且 Approved 的 ReviewGate 裁定与 run 上下文构造自动合并请求。
+// 返回非空 reason 表示证据不足/候选绑定失效/审阅基线漂移，调用方必须停止并交人。
+func (e *Engine) prepareAutoMergeRequest(ctx context.Context, st *RunState, pkg *PackageState, reviewer agent.MemberID, gate *GateSummary, fragments []ReviewFragment) (PublicationRequest, string) {
+	sess := e.sessions[st.SessionID]
+	if sess == nil {
+		return PublicationRequest{}, "冻结会话缺失，无法核对审阅者与规则摘要"
+	}
+	if !sess.Frozen {
+		return PublicationRequest{}, "工作会话尚未冻结，不能凭未冻结规则自动合并"
+	}
+	if strings.TrimSpace(sess.RulesDigest) == "" {
+		return PublicationRequest{}, "会话缺少冻结规则摘要，无法绑定审阅规则快照"
+	}
+	if gate == nil || !gate.Complete || !gate.Pass || gate.Artifact == "" {
+		return PublicationRequest{}, "缺少经真实 ReviewGate 收齐且 Approved 的裁定（GateSummary 不完整）"
+	}
+	repo := firstNonEmpty(st.Repo, e.repo)
+	missionRef := normalizeAutoMissionRef(firstNonEmpty(st.MissionRef, e.missionRef))
+	if repo == "" || missionRef == "" {
+		return PublicationRequest{}, "缺少 repo 或 missionRef，无法核对候选与范围"
+	}
+	approved := strings.TrimSpace(pkg.ApprovedSHA)
+	if !isHexGitOID(approved) {
+		return PublicationRequest{}, "未记录可核验的精确候选提交 SHA（ApprovedSHA 为空或非 40 位 OID），无法证明审阅绑定当前候选"
+	}
+	if len(pkg.ReviewShards) == 0 {
+		return PublicationRequest{}, "未配置审阅分片槽位，无法以真实收齐闸门自动合并"
+	}
+	if len(fragments) != len(pkg.ReviewShards) {
+		return PublicationRequest{}, fmt.Sprintf("收齐分片数 %d 与必需槽位 %d 不一致", len(fragments), len(pkg.ReviewShards))
+	}
+	wt, writer := packageCandidateWriter(st, pkg)
+	if wt == "" {
+		return PublicationRequest{}, "缺少候选写者 worktree，无法绑定候选提交"
+	}
+	head, err := gitRevParse(ctx, wt, "HEAD")
+	if err != nil {
+		return PublicationRequest{}, "无法核验候选写者 worktree HEAD: " + err.Error()
+	}
+	if head != approved {
+		return PublicationRequest{}, fmt.Sprintf("候选提交不一致：写者 worktree HEAD=%s 与审核批准 SHA=%s 不符", head, approved)
+	}
+	if string(gate.Artifact) != head {
+		return PublicationRequest{}, fmt.Sprintf("GateSummary.Artifact=%s 未绑定当前候选 HEAD=%s", gate.Artifact, head)
+	}
+	if reviewer != "" && reviewer == writer {
+		return PublicationRequest{}, "审阅者与写者为同一成员，自动合并要求独立只读审阅"
+	}
+	dirty, derr := worktree.WorktreeDirty(ctx, wt)
+	if derr != nil {
+		return PublicationRequest{}, "无法检查候选写者 worktree 是否干净: " + derr.Error()
+	}
+	if dirty {
+		return PublicationRequest{}, "候选写者 worktree 存在未提交改动，不能把未提交内容当作已审候选自动合并"
+	}
+	if len(pkg.Owns) == 0 {
+		return PublicationRequest{}, "工作包未声明 owns 写域，无法完成范围/所有权审计"
+	}
+	auditBase, err := autoAuditBase(ctx, repo, missionRef, head)
+	if err != nil {
+		return PublicationRequest{}, "计算候选审计基点失败: " + err.Error()
+	}
+	for _, f := range fragments {
+		if f.Source != "review" {
+			return PublicationRequest{}, "分片证据非真实审阅来源"
+		}
+		if f.RunID != st.ID {
+			return PublicationRequest{}, "分片 RunID 不属于当前 run"
+		}
+		if string(f.Artifact) != head {
+			return PublicationRequest{}, "分片 Artifact 未绑定当前候选提交"
+		}
+		if f.RuleDigest != sess.RulesDigest {
+			return PublicationRequest{}, "分片规则摘要与冻结规则不一致"
+		}
+		if string(f.Base) != auditBase {
+			return PublicationRequest{}, fmt.Sprintf("分片基线 %s 与当前候选审计基点 %s 不一致（mission 或候选已漂移）", f.Base, auditBase)
+		}
+		if f.Member == "" || f.Member == writer {
+			return PublicationRequest{}, "分片审阅者缺失或为写者本人，自动合并要求独立只读审阅"
+		}
+		if _, role, ferr := frozenMember(sess, f.Member); ferr != nil {
+			return PublicationRequest{}, "分片审阅者不在冻结会话成员/角色中: " + ferr.Error()
+		} else if role.Sandbox != agent.SandboxPolicy("read-only") {
+			return PublicationRequest{}, fmt.Sprintf("审阅者 %s 的冻结沙箱为 %q 而非 read-only，自动合并要求只读审阅", f.Member, role.Sandbox)
+		}
+	}
+	branch := ""
+	if b, berr := worktree.MemberBranch(st.ID, string(writer)); berr == nil {
+		branch = b
+	}
+	_, closedIntents, closedKeys := e.packageClosableWriterSteps(st, pkg)
+	req := PublicationRequest{
+		RunID: st.ID, PackageID: pkg.ID,
+		CandidateSHA: head, ApprovedSHA: approved,
+		BaseOID: auditBase, Owns: append([]string(nil), pkg.Owns...),
+		RuleDigest: sess.RulesDigest,
+		ActionID:   fmt.Sprintf("auto-%s-%s", pkg.ID, shortSHA(head)),
+		Branch:     branch, MemberWorktree: wt,
+		MissionDir: st.MissionDir, MissionRef: missionRef,
+		Gate:               *gate,
+		ReviewArtifact:     head,
+		IntentConfirmed:    true,
+		ClosedWriteIntents: closedIntents,
+		ClosedWriteKeys:    closedKeys,
+	}
+	req.UnresolvedScopes, req.StopFacts = e.collectUnresolvedAutoScopes(st, sess, closedIntents)
+	return req, ""
+}
+
+// packageCandidateWriter 返回该包最后执行写者步骤的 worktree 与成员（回退包登记值/run cwd）。
+func packageCandidateWriter(st *RunState, pkg *PackageState) (string, agent.MemberID) {
+	wt := pkg.Worktree
+	member := pkg.Assignee
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.WorkPackageID != pkg.ID || s.ReadOnly {
+			continue
+		}
+		if s.Worktree != "" {
+			wt = s.Worktree
+		}
+		if s.MemberID != "" {
+			member = s.MemberID
+		}
+	}
+	if wt == "" {
+		wt = st.Cwd
+	}
+	return wt, member
+}
+
+// packageClosableWriterSteps 返回本包已完成、未取消、写入已证实的写者步骤、对应预留 IntentID 与允许写键。
+// 仅当预留无 Unknown/Cancelling/Abandoned 且全部写键落在包 owns 或该成员 outbox 白名单内时才可视为闭合；
+// 这些预留只在合并成功并落盘后才真正释放。
+func (e *Engine) packageClosableWriterSteps(st *RunState, pkg *PackageState) ([]*Step, []string, []string) {
+	if e.scopes == nil {
+		return nil, nil, nil
+	}
+	var steps []*Step
+	var intents []string
+	var allowed []string
+	seenAllowed := map[string]bool{}
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.WorkPackageID != pkg.ID || s.Status != StepDone || s.CancelRequested || s.ReadOnly {
+			continue
+		}
+		if s.WriteState != WriteWritten && s.WriteState != WriteNone {
+			continue
+		}
+		ts, ok, err := e.scopes.Tombstone(scopeIntentID(s))
+		if err != nil || !ok {
+			continue
+		}
+		if ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned ||
+			ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+			continue
+		}
+		outboxRefs := make(map[string]bool)
+		for _, k := range outboxDomainKeys(st, s) {
+			outboxRefs[DomainScopeRef(k)] = true
+		}
+		stepAllowed := make([]string, 0, len(ts.WriteKeys))
+		bad := false
+		for _, k := range ts.WriteKeys {
+			ref := DomainScopeRef(k)
+			if stepKeyInsideOwns(pkg.Owns, k) || outboxRefs[ref] {
+				stepAllowed = append(stepAllowed, ref)
+				continue
+			}
+			bad = true
+			break
+		}
+		if bad {
+			continue
+		}
+		steps = append(steps, s)
+		intents = append(intents, scopeIntentID(s))
+		for _, ref := range stepAllowed {
+			if !seenAllowed[ref] {
+				seenAllowed[ref] = true
+				allowed = append(allowed, ref)
+			}
+		}
+	}
+	sort.Strings(allowed)
+	return steps, intents, allowed
+}
+
+func stepKeyInsideOwns(owns []string, k agent.DomainKey) bool {
+	if k.Kind != "path" {
+		return false
+	}
+	res := NormalizeScopePath(k.Resource)
+	for _, o := range owns {
+		if pathScopeCovers(NormalizeScopePath(o), res) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectUnresolvedAutoScopes 汇总当前仍未满足实证停止证明的写域/停止事实，供 PublicationManager 门禁复核。
+// closedIntents 是本包已完成写者预留（仍待合并成功后释放），仅非 Unknown/Cancelling/Abandoned 时不计入未决；
+// 同时核对 ScopeManager 墓碑与正式 store OpenTombstones(runID) 双源，与 canAdmit 语义保持一致。
+func (e *Engine) collectUnresolvedAutoScopes(st *RunState, sess *SessionState, closedIntents []string) ([]string, []agent.StopFacts) {
+	seen := map[string]bool{}
+	var unresolved []string
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		unresolved = append(unresolved, s)
+	}
+	closed := make(map[string]bool, len(closedIntents))
+	for _, id := range closedIntents {
+		closed[id] = true
+	}
+	var facts []agent.StopFacts
+	if sess != nil {
+		ids := make([]string, 0, len(sess.Bindings))
+		for id := range sess.Bindings {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if mb := sess.Bindings[id]; mb.Locked {
+				add("member-lock:" + id)
+			}
+		}
+	}
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.StartedAt.IsZero() {
+			continue
+		}
+		if !s.CancelRequested && s.Status != StepCancelled && s.Status != StepCancelling &&
+			s.Status != StepAbandoned && s.Status != StepInterrupted {
+			continue
+		}
+		if s.StopFacts != nil {
+			facts = append(facts, *s.StopFacts)
+		}
+		if s.StopFacts == nil || !EvaluateStopProof(*s.StopFacts).Stopped {
+			add("stop-unproven:" + s.ID)
+		}
+	}
+	if e.scopes != nil {
+		tsList, err := e.scopes.Store().LoadTombstones()
+		if err != nil {
+			add("scope-store-unreadable:" + err.Error())
+		} else {
+			for _, ts := range tsList {
+				if ts.Phase == ScopePhaseSettled {
+					continue
+				}
+				if closed[ts.IntentID] && ts.Phase != ScopePhaseCancelling && ts.Phase != ScopePhaseAbandoned &&
+					!ts.UnknownWrite && len(ts.UnknownKinds) == 0 && len(ts.UnknownScopes) == 0 {
+					continue
+				}
+				if ts.Phase == ScopePhaseAbandoned || ts.Phase == ScopePhaseCancelling ||
+					ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 ||
+					len(unreleasedWriteKeys(ts)) > 0 {
+					add(ts.IntentID)
+				}
+			}
+		}
+	}
+	// 正式 store run 级 tombstone 第二来源：取消未证实且未解析的墓碑持续阻断自动合并。
+	if e.st != nil {
+		runTS, err := e.st.OpenTombstones(st.ID)
+		if err != nil {
+			add("run-tombstone-unreadable:" + err.Error())
+		} else {
+			for _, ts := range runTS {
+				if ts.Released {
+					continue
+				}
+				isCancelTS := strings.Contains(ts.Reason, "取消") || strings.Contains(ts.Reason, "未证实")
+				if !isCancelTS {
+					continue
+				}
+				if e.storeTombstoneResolved(ts.ID) {
+					continue
+				}
+				add("run-tombstone:" + ts.ID)
+			}
+		}
+	}
+	sort.Strings(unresolved)
+	return unresolved, facts
+}
+
+// publicationManagerForRun 按 run 的冻结配置构造并缓存 PublicationManager，保留同进程动作幂等记录。
+// 复用调用方真实创建的 mission 分支/worktree；这里只构造指向既有 missionRef 的只读管理器快照，
+// 不重建分支、不覆盖 worktree。
+func (e *Engine) publicationManagerForRun(st *RunState, sess *SessionState, fm FrozenMerge, repo, missionRef string) (*PublicationManager, error) {
+	if e.publications == nil {
+		e.publications = make(map[string]*PublicationManager)
+	}
+	if pm := e.publications[st.ID]; pm != nil {
+		return pm, nil
+	}
+	missionBr, err := worktree.MissionBranch(st.ID)
+	if err != nil {
+		return nil, err
+	}
+	wm := &worktree.Manager{
+		Repo: repo, RunID: st.ID, MissionRef: missionRef, MissionBr: missionBr,
+		BaseOID: st.BaseOID, WorktreesDir: filepath.Join(repo, ".coagents", "worktrees", st.ID),
+	}
+	cfg := PublicationConfig{
+		Repo: repo, RunID: st.ID, Manager: wm, Merge: fm,
+		Store: e.st, Scope: e.scopes,
+		AuditDir: filepath.Join(repo, ".coagents", "audit", st.ID),
+	}
+	if sess != nil {
+		cfg.FrozenRules = &sess.FrozenRules
+	}
+	pm, err := NewPublicationManager(cfg)
+	if err != nil {
+		return nil, err
+	}
+	e.publications[st.ID] = pm
+	return pm, nil
+}
+
+// markAutoMergeNeedsHuman 把自动合并失败如实归约为包/run needs-human，保留原因并写审计事件与状态。
+func (e *Engine) markAutoMergeNeedsHuman(st *RunState, pkg *PackageState, reason string) error {
+	pkg.Status = PkgNeedsHuman
+	pkg.Reason = reason
+	pkg.AutoBlockedReason = reason
+	st.NeedsHuman = true
+	st.Reason = reason
+	var evErr error
+	if _, err := e.st.AppendEvent(st.ID, store.EventRecord{
+		Kind: "merge", MemberID: string(pkg.Assignee), Body: reason,
+		Data: mustJSON(map[string]any{
+			"packageId": pkg.ID, "candidateSha": pkg.ApprovedSHA, "status": "needs-human",
+		}),
+	}); err != nil {
+		evErr = fmt.Errorf("追加自动合并阻断审计事件失败: %w", err)
+	}
+	if perr := e.persistRun(st.ID); perr != nil {
+		return errors.Join(perr, evErr)
+	}
+	return evErr
+}
+
+// appendPublishedMergeEventOnce 追加唯一的“自动发布成功”审计事件；重放/对账时按 packageId+mergeCommit+status
+// 去重，避免崩溃恢复补记产生重复发布事件。
+func (e *Engine) appendPublishedMergeEventOnce(st *RunState, pkg *PackageState, actionID, candidate, mergeSHA string) error {
+	js, err := e.st.ReadEvents(st.ID)
+	if err != nil {
+		return fmt.Errorf("读取 run 审计事件失败: %w", err)
+	}
+	for _, rec := range js.Records {
+		if rec.Kind != "merge" {
+			continue
+		}
+		var data map[string]any
+		if json.Unmarshal(rec.Data, &data) != nil {
+			continue
+		}
+		if data["status"] == "published" && data["packageId"] == pkg.ID && data["mergeCommit"] == mergeSHA {
+			return nil
+		}
+	}
+	if _, err := e.st.AppendEvent(st.ID, store.EventRecord{
+		Kind: "merge", MemberID: string(pkg.Assignee), Body: "auto merge package published to mission",
+		Data: mustJSON(map[string]any{
+			"actionId": actionID, "packageId": pkg.ID, "candidateSha": candidate,
+			"mergeCommit": mergeSHA, "status": "published", "mode": "auto",
+		}),
+	}); err != nil {
+		return fmt.Errorf("追加自动合并审计事件失败: %w", err)
+	}
+	return nil
+}
+
+// completeAutoMerge 在真实 merge 已核实后落盘发布状态，再释放本包已完成写者预留。
+// 仅当 run 级 needs-human 的原因正是本包上一次自动合并阻断时才清理，避免误清其它失败原因。
+func (e *Engine) completeAutoMerge(st *RunState, pkg *PackageState, req PublicationRequest, mergeSHA string, closedSteps []*Step) error {
+	oldAutoReason := pkg.AutoBlockedReason
+	pkg.ReviewPassed = true
+	pkg.ApprovedSHA = req.CandidateSHA
+	pkg.MergeCommit = mergeSHA
+	pkg.Status = PkgPublished
+	pkg.AutoBlockedReason = ""
+	pkg.Reason = "审查通过（NormalizedVerdict=pass）；已自动合入 mission: " + mergeSHA
+	if oldAutoReason != "" && st.NeedsHuman && st.Reason == oldAutoReason {
+		st.NeedsHuman = false
+		st.Reason = ""
+	}
+	evErr := e.appendPublishedMergeEventOnce(st, pkg, req.ActionID, req.CandidateSHA, mergeSHA)
+	perr := e.persistRun(st.ID)
+	if perr != nil {
+		return errors.Join(perr, evErr)
+	}
+	for _, s := range closedSteps {
+		e.tryReleaseScope(st, s)
+	}
+	return evErr
+}
+
+// autoAuditFileName 与 worktree.intentFilePath 使用同一安全字符映射，定位本动作的 publication 审计文件。
+func autoAuditFileName(actionID string) string {
+	safe := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, actionID)
+	return "publication-" + safe + ".json"
+}
+
+// reconcileAutoMerge 在候选已是 mission 祖先时，用确定性 actionID 对应的 worktree 审计记录 + 真实 Git
+// parents/tree 对账：只有能证明该 merge 正是本动作（同 actionID/SourceS/MissionRef/规则摘要且 parents/tree 合法）
+// 才返回其 MergeSHA；外部合入或不明祖先一律返回 false 由调用方 needs-human。
+func (e *Engine) reconcileAutoMerge(ctx context.Context, st *RunState, pkg *PackageState, req PublicationRequest, expectedMerge string) (string, bool) {
+	repo := firstNonEmpty(st.Repo, e.repo)
+	if repo == "" || req.MissionRef == "" || !isHexGitOID(req.CandidateSHA) {
+		return "", false
+	}
+	auditDir := filepath.Join(repo, ".coagents", "audit", st.ID, "worktree-merge")
+	recPath := filepath.Join(auditDir, autoAuditFileName(req.ActionID))
+	b, err := os.ReadFile(recPath)
+	if err != nil {
+		return "", false
+	}
+	var rec worktree.PublicationRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return "", false
+	}
+	in := rec.Intent
+	if in.IntentID != req.ActionID || in.ActionID != req.ActionID ||
+		in.RunID != st.ID || in.PackageID != pkg.ID ||
+		in.SourceS != req.CandidateSHA || in.MissionRef != req.MissionRef ||
+		(in.RuleDigest != "" && req.RuleDigest != "" && in.RuleDigest != req.RuleDigest) ||
+		!isHexGitOID(in.OriginH) {
+		return "", false
+	}
+	res, rerr := worktree.ReconcilePublication(ctx, repo, auditDir, in)
+	if rerr != nil || res.Status != "done" || res.MergeSHA == "" || res.SourceS != req.CandidateSHA {
+		return "", false
+	}
+	if expectedMerge != "" && res.MergeSHA != expectedMerge {
+		return "", false
+	}
+	if err := worktree.VerifyMergeCommit(ctx, repo, res.MergeSHA, in.OriginH, req.CandidateSHA); err != nil {
+		return "", false
+	}
+	if !worktree.IsMergedInto(ctx, repo, res.MergeSHA, req.MissionRef) {
+		return "", false
+	}
+	return res.MergeSHA, true
+}
+
+// cloneReviewShardSpecs 深拷贝分片配置（RequiredAC 切片独立），避免调用方事后修改影响 run 状态。
+func cloneReviewShardSpecs(in []ReviewShardSpec) []ReviewShardSpec {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ReviewShardSpec, len(in))
+	for i, s := range in {
+		s.RequiredAC = append([]string(nil), s.RequiredAC...)
+		out[i] = s
+	}
+	return out
+}
+
+func gateDecisionDiagnostics(dec GateDecision) string {
+	if len(dec.Diagnostics) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(dec.Diagnostics))
+	for id := range dec.Diagnostics {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, id+"="+dec.Diagnostics[id])
+	}
+	return "；分片诊断: " + strings.Join(parts, "; ")
+}
+
+// validateRunMissionBinding 校验 run 的 mission 绑定必须是本 run 派生的规范 mission 分支。
+func (e *Engine) validateRunMissionBinding(st *RunState) (string, string, error) {
+	repo := firstNonEmpty(st.Repo, e.repo)
+	if repo == "" {
+		return "", "", errors.New("缺少 Repo，无法核验 mission 分支")
+	}
+	expectedRef, err := canonicalRunMissionRef(st)
+	if err != nil {
+		return "", "", err
+	}
+	raw := strings.TrimSpace(firstNonEmpty(st.MissionRef, e.missionRef))
+	if raw == "" {
+		return "", "", fmt.Errorf("缺少 MissionRef（应为本 run 规范 mission 分支 %s）", expectedRef)
+	}
+	if normalizeAutoMissionRef(raw) != expectedRef {
+		return "", "", fmt.Errorf("MissionRef=%q 非本 run 规范 mission 分支 %s，拒绝自动合并", raw, expectedRef)
+	}
+	return repo, expectedRef, nil
+}
+
+type reviewGateState struct {
+	gate        *ReviewGate
+	fingerprint string
+	auditBase   string
+	ruleDigest  string
+	specs       []ReviewShardSpec
+}
+
+// validateShardACCoverage 把分片配置的 RequiredAC 与工作包 ACs 真正对账，禁止用审阅者自报 AC 替代配置：
+// 每个槽位 RequiredAC 必须非空且为 pkg.ACs 子集；所有槽位并集必须覆盖 pkg.ACs 全部。
+func validateShardACCoverage(pkg *PackageState) error {
+	if len(pkg.ACs) == 0 {
+		return errors.New("工作包未声明 ACs，无法核对审阅分片 RequiredAC 覆盖，禁止自动通过")
+	}
+	pkgACs := make(map[string]bool, len(pkg.ACs))
+	for _, ac := range pkg.ACs {
+		if strings.TrimSpace(ac) == "" {
+			return errors.New("工作包 ACs 含空值，无法核对审阅分片 RequiredAC 覆盖")
+		}
+		pkgACs[ac] = true
+	}
+	union := make(map[string]bool, len(pkgACs))
+	for _, s := range pkg.ReviewShards {
+		if len(s.RequiredAC) == 0 {
+			return fmt.Errorf("审阅分片 %s 未声明 RequiredAC，禁止用审阅者自报 AC 替代槽位配置", s.ShardID)
+		}
+		for _, ac := range s.RequiredAC {
+			if !pkgACs[ac] {
+				return fmt.Errorf("审阅分片 %s 的 RequiredAC %q 不在工作包 ACs 内（拒绝自报超集/未知 AC）", s.ShardID, ac)
+			}
+			union[ac] = true
+		}
+	}
+	var missing []string
+	for _, ac := range pkg.ACs {
+		if !union[ac] {
+			missing = append(missing, ac)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("审阅分片 RequiredAC 并集未覆盖工作包全部 ACs，缺少: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// reviewGateForPackage 按当前候选 HEAD/审计基点/规则摘要/解析后的分片配置取得或重建该包真实 ReviewGate。
+// 分片配置中缺省的 RunID/Artifact/Base/RuleDigest/Sandbox 由当前 run/候选/merge-base/冻结规则补齐；
+// Member 缺省时不固化首次提交者，而是设为 AllowReassign 由任意冻结只读审阅成员填写（GateApproved 时按实际角色复核）。
+// 缓存命中仅在候选、审计基点、规则摘要与解析后槽位配置全部一致时复用，并返回已绑定的 auditBase/specs。
+// 已知限制：ReviewGate 的已收分片结果仅保存在内存；重启后必须重放全部分片重新收齐（配置随 PackageState.ReviewShards 持久化）。
+func (e *Engine) reviewGateForPackage(st *RunState, pkg *PackageState, candidate string) (*reviewGateState, error) {
+	if len(pkg.ReviewShards) == 0 {
+		return nil, errors.New("未配置审阅分片槽位")
+	}
+	if err := validateShardACCoverage(pkg); err != nil {
+		return nil, err
+	}
+	repo, missionRef, err := e.validateRunMissionBinding(st)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), autoMergeTimeout)
+	defer cancel()
+	auditBase, err := autoAuditBase(ctx, repo, missionRef, candidate)
+	if err != nil {
+		return nil, err
+	}
+	sess := e.sessions[st.SessionID]
+	ruleDigest := ""
+	if sess != nil {
+		ruleDigest = sess.RulesDigest
+	}
+	specs := make([]ReviewShardSpec, len(pkg.ReviewShards))
+	for i, s := range pkg.ReviewShards {
+		if strings.TrimSpace(s.ShardID) == "" {
+			return nil, fmt.Errorf("审阅分片配置缺少 ShardID（第 %d 项）", i+1)
+		}
+		if s.RunID == "" {
+			s.RunID = st.ID
+		} else if s.RunID != st.ID {
+			return nil, fmt.Errorf("分片 %s 的 RunID=%q 不属于当前 run %s", s.ShardID, s.RunID, st.ID)
+		}
+		if s.Artifact == "" {
+			s.Artifact = OID(candidate)
+		} else if string(s.Artifact) != candidate {
+			return nil, fmt.Errorf("分片 %s 配置的 Artifact=%s 与当前候选 %s 不一致", s.ShardID, s.Artifact, candidate)
+		}
+		if s.Base == "" {
+			s.Base = OID(auditBase)
+		} else if string(s.Base) != auditBase {
+			return nil, fmt.Errorf("分片 %s 配置的 Base=%s 与当前候选审计基点 %s 不一致", s.ShardID, s.Base, auditBase)
+		}
+		if s.RuleDigest == "" {
+			s.RuleDigest = ruleDigest
+		} else if s.RuleDigest != ruleDigest {
+			return nil, fmt.Errorf("分片 %s 配置的 RuleDigest 与冻结规则摘要不一致", s.ShardID)
+		}
+		if strings.TrimSpace(string(s.Member)) == "" {
+			s.Member = ""
+			s.AllowReassign = true
+		}
+		if s.Sandbox == "" {
+			s.Sandbox = agent.SandboxPolicy("read-only")
+		}
+		specs[i] = s
+	}
+	fingerprint := candidate + "\x00" + auditBase + "\x00" + ruleDigest + "\x00" + fmt.Sprintf("%#v", specs)
+	if e.reviewGates == nil {
+		e.reviewGates = make(map[string]*reviewGateState)
+	}
+	key := st.ID + "\x00" + pkg.ID
+	if cur := e.reviewGates[key]; cur != nil && cur.fingerprint == fingerprint {
+		return cur, nil
+	}
+	state := &reviewGateState{
+		gate: NewReviewGate(specs), fingerprint: fingerprint,
+		auditBase: auditBase, ruleDigest: ruleDigest, specs: specs,
+	}
+	e.reviewGates[key] = state
+	return state, nil
+}
+
+// cmdSubmitReviewGated 处理配置了 ReviewShards 的工作包审阅提交：必须经 ReviewGate.Submit 收齐分片，
+// 仅 GateApproved 且候选=Artifact 时才允许进入 pass；blocker/fail 走入现有打回路径；缺片/无效/旧 Artifact 不合并。
+func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember agent.MemberID, p ReviewSubmitPayload) (CommandResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), autoMergeTimeout)
+	defer cancel()
+	fail := func(reason string) (CommandResult, error) {
+		pkg.Status = PkgNeedsHuman
+		pkg.Reason = reason
+		pkg.AutoBlockedReason = reason
+		st.NeedsHuman = true
+		st.Reason = reason
+		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil
+	}
+	if strings.TrimSpace(p.ShardID) == "" {
+		return fail("审阅分片提交缺少 ShardID，不能作为真实收齐闸门结论")
+	}
+	wt, writer := packageCandidateWriter(st, pkg)
+	cand, err := gitRevParse(ctx, wt, "HEAD")
+	if err != nil || !isHexGitOID(cand) {
+		return fail("无法核验候选写者 worktree HEAD，拒绝受理审阅分片: " + errString(err))
+	}
+	if !isHexGitOID(strings.TrimSpace(p.CommitSHA)) || p.CommitSHA != cand {
+		return fail(fmt.Sprintf("候选提交不一致：审核提交 CommitSHA=%q 与写者候选 HEAD=%s 不符", p.CommitSHA, cand))
+	}
+	if pkg.ApprovedSHA != "" && pkg.ApprovedSHA != cand {
+		// 旧 ApprovedSHA 仅用于对账已合入事实：若旧候选已是 mission 祖先，拒绝用新候选覆盖，交人按旧动作审计对账；
+		// 否则说明上次自动合并未产生真实 merge（越界/脏 worktree/冲突/未决写域等），候选变化时必须解除旧绑定，
+		// 新候选仍须重新走完整收齐闸门与发布校验。
+		oldApproved := pkg.ApprovedSHA
+		repo := firstNonEmpty(st.Repo, e.repo)
+		missionRef := normalizeAutoMissionRef(firstNonEmpty(st.MissionRef, e.missionRef))
+		if repo != "" && missionRef != "" && worktree.IsMergedInto(ctx, repo, oldApproved, missionRef) {
+			return fail(fmt.Sprintf("旧批准候选 %s 已合入 mission 但包状态未发布，拒绝以新候选 %s 覆盖，需人工按旧动作审计对账", shortSHA(oldApproved), shortSHA(cand)))
+		}
+		pkg.ApprovedSHA = ""
+		pkg.ReviewPassed = false
+		pkg.ReviewMember = ""
+	}
+	binding, gerr := e.reviewGateForPackage(st, pkg, cand)
+	if gerr != nil {
+		return fail("审阅分片闸门初始化失败：" + gerr.Error())
+	}
+	meta := p.ShardMeta
+	var spec *ReviewShardSpec
+	for i := range binding.specs {
+		if binding.specs[i].ShardID == p.ShardID {
+			spec = &binding.specs[i]
+			break
+		}
+	}
+	if meta.RunID == "" {
+		if spec != nil {
+			meta.RunID = spec.RunID
+		} else {
+			meta.RunID = st.ID
+		}
+	}
+	if meta.Member == "" {
+		meta.Member = revMember
+	}
+	if meta.Artifact == "" {
+		if spec != nil {
+			meta.Artifact = spec.Artifact
+		} else {
+			meta.Artifact = OID(cand)
+		}
+	}
+	if meta.Base == "" {
+		if spec != nil {
+			meta.Base = spec.Base
+		} else {
+			meta.Base = OID(binding.auditBase)
+		}
+	}
+	if meta.RuleDigest == "" {
+		if spec != nil {
+			meta.RuleDigest = spec.RuleDigest
+		} else {
+			meta.RuleDigest = binding.ruleDigest
+		}
+	}
+	outcome, subErr := binding.gate.Submit(p.ShardID, p.ReviewRaw, meta)
+	if outcome == nil {
+		return fail("审阅分片提交被拒绝: " + errString(subErr))
+	}
+	dec := binding.gate.Decision()
+	switch dec.Status {
+	case GateApproved:
+		if !dec.Approved || !dec.CanPublish {
+			return fail("审阅分片闸门未给出 Approved/CanPublish 裁定: " + dec.Reason)
+		}
+		curHead, herr := gitRevParse(ctx, wt, "HEAD")
+		if herr != nil || curHead != cand {
+			return fail("审阅收齐期间写者候选 HEAD 已漂移，拒绝自动通过")
+		}
+		fragments := append([]ReviewFragment(nil), dec.Fragments...)
+		if len(fragments) != len(pkg.ReviewShards) || len(fragments) == 0 {
+			return fail(fmt.Sprintf("审阅分片闸门宣称 Approved 但收齐分片数 %d != 必需槽位数 %d", len(fragments), len(pkg.ReviewShards)))
+		}
+		for _, f := range fragments {
+			if f.Source != "review" || string(f.Artifact) != cand || f.RunID != st.ID {
+				return fail("审阅分片证据未绑定当前候选/run/真实审阅来源")
+			}
+			if f.Member == "" || f.Member == writer {
+				return fail("审阅分片成员缺失或为写者本人，自动通过要求独立只读审阅")
+			}
+			if _, role, ferr := frozenMember(e.sessions[st.SessionID], f.Member); ferr != nil {
+				return fail("审阅分片成员不在冻结会话角色中: " + ferr.Error())
+			} else if role.Sandbox != agent.SandboxPolicy("read-only") {
+				return fail(fmt.Sprintf("审阅者 %s 的冻结沙箱为 %q 而非 read-only，自动通过要求只读审阅", f.Member, role.Sandbox))
+			}
+		}
+		prevAutoReason := pkg.AutoBlockedReason
+		if prevAutoReason != "" && st.NeedsHuman && st.Reason == prevAutoReason {
+			st.NeedsHuman = false
+			st.Reason = ""
+		}
+		pkg.AutoBlockedReason = ""
+		reviewer := revMember
+		if reviewer == "" {
+			reviewer = fragments[0].Member
+		}
+		pkg.ReviewPassed = true
+		pkg.PendingRework = nil
+		pkg.RetryableRework = false
+		pkg.ReviewMember = reviewer
+		pkg.ApprovedSHA = cand
+		pkg.Status = PkgPassed
+		pkg.Reason = "审查通过（NormalizedVerdict=pass）"
+		summary := GateSummary{Complete: true, Pass: true, Artifact: cand}
+		if err := e.publishPassedPackage(st, pkg, reviewer, &summary, fragments); err != nil {
+			return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: pkg.Status, Reason: pkg.Reason}, err
+		}
+		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil
+	case GateBlocked:
+		prevAutoReason := pkg.AutoBlockedReason
+		if prevAutoReason != "" && st.NeedsHuman && st.Reason == prevAutoReason {
+			st.NeedsHuman = false
+			st.Reason = ""
+		}
+		pkg.AutoBlockedReason = ""
+		pkg.ReviewPassed = false
+		issues := make([]agent.Issue, 0, len(dec.ScopedIssues))
+		for _, sc := range dec.ScopedIssues {
+			issues = append(issues, sc.Issue)
+		}
+		reviewer := revMember
+		if len(dec.ScopedIssues) > 0 && dec.ScopedIssues[0].Member != "" {
+			reviewer = dec.ScopedIssues[0].Member
+		}
+		if reviewer == "" {
+			reviewer = agent.MemberID("reviewer")
+		}
+		pkg.ReviewMember = reviewer
+		pkg.Reason = dec.Reason
+		res := &verdict.ReviewResult{
+			NormalizedVerdict: "fail",
+			Review:            agent.Review{Verdict: "fail", Summary: dec.Reason, Issues: issues},
+		}
+		if err := e.applyValidatedReview(st, pkg, reviewer, res); err != nil {
+			return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: pkg.Status, Reason: pkg.Reason}, err
+		}
+		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil
+	case GateNeedHuman:
+		return fail("审阅分片需人工处理：" + dec.Reason + gateDecisionDiagnostics(dec))
+	default:
+		if outcome.State == ShardSlotInvalidHuman || len(dec.HumanShards) > 0 {
+			return fail("审阅分片声明/证据无效需人工处理：" + dec.Reason + gateDecisionDiagnostics(dec))
+		}
+		if pkg.Status != PkgNeedsHuman {
+			pkg.Status = PkgReviewing
+		}
+		pkg.Reason = "审阅分片未收齐或无效，暂不通过：" + dec.Reason + gateDecisionDiagnostics(dec)
+		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil
+	}
 }
