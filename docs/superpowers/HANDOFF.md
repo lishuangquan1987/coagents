@@ -70,8 +70,12 @@
 | `09d6ded` | 修 `testkit` `tree-member` 夹具：`select {}` 会让测试二进制全部 goroutine 阻塞触发 Go 死锁检测器崩溃进程，与「孙进程存活」断言竞速 | 全量 `go test ./...` 由失败转为整仓全绿 |
 | `9367259` | Task 17 M3 详情动作真实接线：`M3Controller.DetailAction/RunAction/SetClipboard/CopiedPrompt`；`defaultM3Actions` 接线详情/运行动作；`LocalEngine` 在 `startRun` 前把 prompt 原文原子归档到 `<GlobalDir>/runs/<runID>/prompt.txt`（0600）并实现 `M3PromptSource`；取消仅对 running 且带期望 `runId` 原子校验（`Fields["runId"]`）；LocalEngine 如实 `AllowRetry/AllowRework=false`+原因；`OpenMemberDetail/OpenMessageDetail` 统一能力归一化；引擎气泡/第二次 run 路由、`NewSession/OpenWorkspace` 重置、底栏取消走 `RunAction`；mygo 剪贴板未就绪快速失败 | 独立审核 2 轮（首轮 5 个 Important 修复后通过；剩 6 个非阻塞 Minor 见 2.2） |
 | `d698900` | Task 13/12 自动合并真实接线：`ReviewShards` 配置 + `ShardMeta` → 包级 `ReviewGate`（`cmdSubmitReviewGated`），只有 `GateApproved`（槽位齐、覆盖合法、Artifact/Base/RuleDigest/RunID 绑定精确候选、只读独立审阅）才 pass/auto 合并；`initRunMission` 在 run 创建时创建/核验规范 mission 分支与 worktree 并记录 `BaseOID`；`autoAuditBase=merge-base(mission HEAD,candidate)`；候选范围/写域闭合（`ClosedWriteIntents`）校验，成功落盘后才释放写域；按确定性 actionID 审计 + `ReconcilePublication`/`VerifyMergeCommit` 对账崩溃重放；拒绝非规范 `MissionRef`；已发布包幂等；未配置分片/旧单审路径 `work=auto` 保守停在 `PkgPassed` 并写原因 | 独立审核 3 轮（C1 伪造 GateSummary + I1–I6 修复后复审通过；剩 Minor 见 2.2） |
+| `5fe5108` | LocalEngine 归档与 M3 重开恢复：`<GlobalDir>/runs/<runID>/run.json`（会话冻结快照 + RunProjection 全字段+Events，0600 原子写/Seq 防旧覆盖）+ `events.jsonl`（追加日志、每 32 条批量 Sync；`appendEvent` 不再每事件全量重写）+ `prompt.txt`；`NewLocalEngine` 只读加载归档恢复会话/最新 run/事件，`running`/`cancelling`→`interrupted` 且不伪停证/不自动重跑/不调模型；损坏/缺字段/非法目录跳过并 Notice（有上限）；`M3FeedProvider{M3FeedMessages(sessionID)}` 按活动会话恢复群聊历史（用户原文+成员结果；无 Final 给系统说明；中断部分输出带警告），详情/复制走归档；`RunTurn` 等终态归档完成信号后才返回（失败返回包装错误）；Windows rename 对 sharing violation 有限重试；prompt 写失败清理本次目录；`interrupted` 中文文案/StopBanner；测试 8→18 条含 520 事件、Seq 并发、并发读、失败注入 | 独立审核 2 轮（首轮 4 Important：会话切换历史泄漏、RunTurn 早返回、Windows rename 竞争、每事件 O(n²) 重写全部修复并复审通过；剩 5 个非阻塞 Minor：事件日志缺口/瞬时告警/终态也读日志等） |
+| `aea7947` | 修 Engine 已发布投影共享 map 缺陷：`cloneProjection` 原先 `out := p` 后 `json.Unmarshal(b,&out)` 复用非 nil map → 调用方修改快照或并发 `Projection()` 会并发读写 `e.proj` 的 map（workbench 轮询实测 `fatal error: concurrent map iteration and map write`）。改为解码到零值 `Projection`（全新 map/slice）；新增 `projection_clone_test.go`：确定性隔离 + 6 读者×80 次与 loop 60 次重建并发回归（overlay 旧实现可稳定复现失败/fatal） | 独立审核通过（无 Critical/Important；2 个非阻塞测试卫生 Minor） |
+| `dbed1a9` | 新增 `internal/workbench` 只读 Engine 适配（P1a 最小切片）：`Backend` 实现 `ui.M1Engine`（`New(eng, storeRoot, opts...)`、`Submit` 恒返回 `ErrCommandNotWired` 不改 Engine、`Projection()` 每次从真实 `eng.Projection()` 保守映射 Sessions/Run：不合成 Final/Messages/Caps/停证/未知；`StepAbandoned`/未闭合取消/放弃→`cancelling` 而非 idle；`memberStep` 优先 running/cancelling 再 queued；Detail `M3SessionDetail(runID,memberID)` 从 `DetailReader` 分页读取成员范围内持久化事件，`JournalCorrupt` 空 items，不串成员/跨 run，claims 全 false+原因；不实现 feed/prompt/actions）。真实 store+git+脚本 RunnerFunc 16 顶层测试（含真实 abandon/cancel/同成员多步/512 条分页/规范 mission 冒烟/模型探针自检） | 独立审核 2 轮（首轮 3 Important：测试依赖未提交 ui、abandoned 映射 idle、queued 覆盖 running 修复后通过；随后引擎 clone 修复后 workbench 复跑 PASS） |
+| `d132c0a` | 测试健壮性：`reopen_test.go` 的归档读取对 Windows 瞬时共享冲突有限重试（25×10ms）；`TestRunArchiveACPCancelGoroutinePersists` 轮询改用不触发 Fatal 的 tryRead 直到 Seq/超时。生产写方 rename 重试已在前一提交；此项仅测试读取 | 修复全量并发下 UI 唯一失败点；`-count=10` 与 ui 全包复跑 PASS |
 
-### 2.1.1 当前验证基线（2026-12-24 晚实跑，HEAD=d698900）
+### 2.1.1 当前验证基线（2026-12-24 晚实跑，HEAD=d698900；下方为 5fe5108/aea7947/dbed1a9/d132c0a 后的补充）
 
 - `go test ./internal/engine -count=1 -timeout 1800s`（单独全包）：**PASS**（559.6s；含新增 `TestAutoMerge*` 约 30 条真实 Git/worktree 用例、`TestM2*`、`TestEngineHardening*` 等）。
 - 非 engine 全包 `go test <go list ./... 去掉 engine> -count=1 -timeout 900s`：**全 PASS**（worktree 163.3s、ui 41.4s、dsh 40.3s、store 37.0s、acp 26.4s、cli 19.9s、其余小包全过）。
@@ -81,6 +85,11 @@
 - `CGO_ENABLED=0` 三端交叉 `go build ./cmd/coagents ./cmd/coagents-cli`（windows/darwin/linux）全部 exit 0。
 - `go run ./scripts/acceptance-check -stage m1|m2|m3 -os windows`：三阶段均如实非零退出 `BLOCKED`（m1 exit1、m2 exit2、m3 exit1）；`docs/acceptance/{m1,m2,m3}.md` 无预填 PASS，未预填产品门证据。
 
+**新提交通知（2026-12-24 夜，HEAD=d132c0a）**：
+- 修复前一次 `go test ./... -count=1`：engine 520.6s PASS、workbench 97.6s PASS、worktree 175.7s PASS、store 44.5s PASS 等，仅 `internal/ui` 的 `TestRunArchiveACPCancelGoroutinePersists` 因测试读取与 Windows 写方 rename 共享冲突失败（生产写方已有 rename 重试；测试容错在 `d132c0a` 修复）。
+- `d132c0a` 后最终 `go test ./... -count=1`：engine 555.7s PASS、ui 67.5s PASS（含 520 事件/归档重开测试）、workbench 149.6s PASS、worktree 195.9s 中**仅** `TestMergeRefusesDirtyTargetOrMovedHead`、`TestManualApprovalIsExactSHAAndCannotSkipScope` 因 Windows `runtime error R6016 not enough space for thread data` 噪声混入 git 输出失败；这两条单独 `-count=2` 全 PASS（51.9s）。其余包全 PASS。根因是本机资源/线程数据限制导致的已知环境抖动（与代码逻辑无关；建议后续给 worktree 只读 git 查询同样加有限 R6016 重试）。
+- `go vet ./...` 0；`go build ./...` 0；三端交叉构建与 acceptance-tag 交叉 vet 同前；`acceptance-check` 仍全部 `BLOCKED`。
+
 ### 2.2 已知限制与语义说明（I4 已接线，见 2.1 追加提交）
 
 - **真实驱动逐工具 `ScopeManager.Admit` 已接线（原 I4 缺口已闭合）**：`internal/agent/gate.go` 定义驱动侧窄契约（依赖方向：agent 不 import engine）；engine 侧 `NewScopeAdmitGate(sm)` 适配；`AgentRunner.Gate` 未配置即拒绝启动（fail-closed）；acp 宿主对 fs/read、fs/write、terminal/create 在实际执行前过门，拒绝返回结构化 HostError(-32000 scope-blocked) 并汇总整轮失败；dsh `RunWithFacts` 在探测/启动进程前第一道屏障；engine 步骤持有预留时 launchStep 写 `StepSpec.RepoIdentity` 并注入 Request。写者 outbox 白名单（`.coagents/outbox/<member>/<file>`）已并入写域预留（`outboxDomainKeys`）。read-only 角色（reviewer）经宿主写自己 outbox 交付物是经审核接受的最小语义扩展：仅当 IntentID 关联预留、写键全部落在该成员 outbox 且逐键被预留覆盖时放行（`scope.go` read-only 分支），其余只读写仍 Denied。
@@ -88,7 +97,8 @@
 - **M1 ACP 驱动 HostPolicy 能力全关（已知限制）**：`ui/engine_bridge.go` 的 M1 直跑对 ACP 传零值 Config，宿主 fs/terminal 均不可用，逐工具门在该路径实际不触发；逐工具门真正生效于 engine/M2 装配（`AgentRunner.Gate`）。
 - **terminal/create 与 session/request_permission**：terminal 非 mature profile 声明域 Unknown，真实门下必然阻断（诚实语义，非有屏障才拒）；request_permission 声明为完整空域（权限协商无共享副作用），单独拒绝不升级整轮失败。
 - **M3 桌面仍是 `LocalEngine`（M1 单主对话适配层）之上的群聊/详情投影，未把 `internal/engine.Engine`（M2/M3 多角色调度、ReviewGate、自动合并、持久化 feed/detail）接入桌面/CLI 运行路径**：`engine.Engine` 目前只在包内测试与库 API 层被真实驱动（含真实 Git/worktree/状态存储）；桌面 `cmd/coagents` 与 `coagents-cli run` 通过 `ui.NewLocalEngine` 走 M1 单轮流。`M3StepActionEngine`（真实 step 重试/打回）当前没有生产引擎实现，M3 详情里 retry/rework 恒 disabled 并有原因；运行页 retry/rework 同样无能力契约恒 disabled。`M3Controller.Cancel/RunAction` 只会经 `LocalEngine` 取消单 run。若要实现「M3 桌面图形化驱动真实多角色引擎」，需要新增 Engine↔UI 适配（投影、命令、角色模板/发现、真实 Runner 装配），属后续开发缺口。
-- **LocalEngine 不持久化完整 run 历史**：只把 prompt 原文归档到 `<GlobalDir>/runs/<runID>/prompt.txt`；事件/feed/run 终态仅在内存投影中，重启后不恢复历史群聊/详情（引擎层 `DetailReader`/`feed.go` 的持久化重开测试已通过，但桌面适配层未接）。复制 prompt 依赖归档文件当前字节（无摘要防篡改 sidecar）；系统剪贴板按平台文本约定，Windows `CF_UNICODETEXT` 可能把行尾规范为 CRLF（归档/驱动输入仍是原字节），普通测试只验证注入 writer 的入参。
+- **LocalEngine 持久化（`5fe5108` 后）**：`<GlobalDir>/runs/<runID>/run.json` + `events.jsonl` + `prompt.txt` 归档；重启恢复会话/最新 run/事件与 M3 群聊/详情（`M3FeedProvider.M3FeedMessages(sessionID)` 仅返回构造时恢复的活动会话历史；本进程新 run 仍由 `c.messages`+`engineRunMessages` 展示）；`running/cancelling`→`interrupted`（不补停证、不自动重跑/不调模型）；损坏归档安全跳过并 Notice；`RunTurn` 等终态归档落盘后才返回。边界：`events.jsonl` 每 32 条批量 Sync（断电最多丢 ≤31 行运行中日志，终态 `run.json` 为最终权威）；同一 `GlobalDir` 假定单进程写（无跨进程锁/租约；CLI 与桌面并发可能各自生成同 `ws-N`）；事件日志瞬时失败后同 run 后续追加成功可能留「洞」，重开按快照长度拼接尾部事件（不校验 Seq 连续性；崩溃时该条不可恢复且无 Notice）；终态 `run.json` 已完整时仍会读 `events.jsonl`，其损坏会产生 Notice；归档恢复的 `restoredRuns` 只含构造时读到的 run；多进程/瞬态告警仅每类单槽。复制 prompt 仍读归档文件当前字节（无摘要防篡改 sidecar）；系统剪贴板按平台文本约定，Windows `CF_UNICODETEXT` 可能把行尾规范为 CRLF（归档/驱动输入仍是原字节），普通测试只验证注入 writer 的入参。
+- **`internal/workbench` 仅为 P1a 只读适配（不是生产后端）**：它让真实 `engine.Engine`（真实 store/git/脚本 Runner 造的数据）映射为 `ui.Projection` 并提供成员详情；`Submit` 一律拒绝（`ErrCommandNotWired`），没有 feed 气泡、prompt 复制（Engine 未 SealPrompt）、step 动作、写命令、控制面（工作区/发现/角色模板）。**`cmd/coagents`/`coagents-cli` 未改，仍使用 LocalEngine；默认产品路径不受影响也不因此成为 Engine 驱动。** P1a 的 `M3SessionDetail` 以 `runID+":"+memberID` 作为成员范围路由标记（非真实 step ID），items 为该成员全部步骤事件；`RunProjection` 无 CancelRequested/Abandoned 字段，`StepAbandoned`/未闭合取消映射 `cancelling` 是适配层保守解释（M1 文案可能显示“取消已请求”而实际可能是 abandon，详情准确）；`Finished` 仍压过未闭合取消/放弃（Engine `run.finish` 接受）；运行页取消按钮在 running 时会 enabled 但 `Submit` 拒绝（只读接口表示能力限制）；详情每次 View 重读成员全部事件（无缓存）；多数测试用显式非规范 `MissionRef=refs/heads/main` 避免 mission worktree 开销（另有规范 mission 冒烟测试）。
 - **自动合并的已知边界**：未配置 `ReviewShards` 的包（旧单审路径）`work=auto` 不自动合并，保守停 `PkgPassed` 并写明原因；`ReviewGate` 已收分片只存内存，崩溃/重启后需重放分片重新收齐（配置随 `PackageState.ReviewShards` 持久化）；`ClosedWriteIntents/ClosedWriteKeys` 是 `PublicationRequest` 的信任请求字段，直接调用 `PublicationManager` 的第三方可自报（Engine 路径内由本包已完成写者推导，不受影响）；自动合并在 Engine 串行 loop 内同步执行（60s 有界 context，期间阻塞 loop，已知取舍）；`IsMergedInto` 查询失败按未合入处理、`AllowReassign` 下非只读成员提交分片可造成阻断/消耗轮次（只在 GateApproved 阶段复核身份）；`worktree.AuditDiff` 等 worktree 包只读 git 调用无 R6016 重试（仅 engine 侧只读查询加有限重试）。
 - **其他 M3 已知小限**：桌面底栏取消优先走 `RunAction`，自定义 `M3Actions.Cancel` 会被默认 `RunAction` 覆盖（生产路径不传自定义）；复制成功提示仍写「prompt 原文（N 字节）」但平台剪贴板可能规范行尾；`HandleNavAction(open-detail)` 公开入口未重新解析 live（仓内无调用方）；`M3Controller.Cancel` 旧 M1 页面按钮未按 running 禁用（`Controller.Cancel` 会拒绝并显示 Notice）。
 
@@ -96,21 +106,37 @@
 
 - Windows 桌面负载高时，全量 `go test ./internal/engine` 偶发单个测试因 2s `waitCond` 超时或外部 git.exe 报 `Access is denied` / `runtime error R6016 not enough space for thread data` 失败；涉事测试单独复跑（含 `-count=3`）均通过，同一代码树多次全量绿。遇到这种情况先单独复跑定位，再择机重跑全量，不要据此回滚代码。
 
+### 2.4 真实 Engine↔M3 桌面接线：架构研究结论与后续路线（下一步的主要开发方向）
+
+只在测试/库层跑着的 `internal/engine` 要变成 M3 产品后端，还缺的不只是 UI 适配（P1a 已完成只读投影/详情）。研究（task-4，只读）确认的 Engine 侧缺口与建议分阶段：
+
+- **Engine 自身缺口（D1–D10）**：① Engine 生产路径**不写 `feed.jsonl`**（`Feed.Append`/`FeedProjector` 只在测试；`FeedProjector` 消息 ID 用 `time.Now().UnixNano()` 非确定性）；② Engine **不调用 `store.SealPrompt`**（`DetailReader.CopyPrompt` 依赖 `prompts/<stepID>.txt`，当前必失败）；③ 真实 Runner 过程事件（`EvProgress`）被 `handleStepEvent` 直接忽略，不落 `events.jsonl`（详情只有生命周期事件）；④ `AgentRunner` 不回流 `StopFacts`/`Delivered`/`ReviewRaw`（真实 dsh/acp 的 `RunWithFacts`/`LastStopFacts` 是额外接口），真驱动取消后会一直“停止未证实”、打回轮次证据不足；⑤ 无 plan→packages 生产链路（`verdict.ValidatePlan` 未接）、写完成不自动派审（`enqueueReviewForPackage` 无调用）；⑥ `ManualActions`/`PublishWork`/`ManualApproveWork`/`MergeMain` 未接 Engine 命令；`cmdPublishPackage` 只是状态翻转/释放写域、不做真实 Git 合并（现有测试依赖此语义，建议新增 `package.merge`/`manual.*` 命令而非改旧命令）；⑦ 问题卡无 `questions.answer` 命令/待答状态；⑧ `SessionService`（`work-sessions/`）、`RecoveryService` 与 Engine `loadFromDisk` 是三套世界，未统一；⑨ `StartSessionPayload` 无首条 `UserInput`（`cmdSessionStart` 的 packages prompt 默认取 `wp.Goal`，不等于用户原文）；⑩ `Engine.Config.MergeMode` 为死字段，生产 `NewEngine` Runner=nil 会静默用 `NoopRunner`，同一 DataRoot 无跨进程锁。
+- **UI 缺口**：`chat.go`/`cards.go` 的问题卡/审阅卡/`ChatInbox.FlushQueued` 未被 mygo 视图渲染或调用；M3 无会话列表/切换、无放弃确认/人工发布入口、无发现/角色模板/设置（在旧 M1 页面或 CLI）；`M3Controller` 的本地 `messages`/排队输入在真实 feed 接入后应改为只认 Engine feed。
+- **建议路线（选项 A：新包 `internal/workbench`，保留 LocalEngine 默认，cmd 显式切后端；不把 Engine 塞进 LocalEngine）**：
+  - **P1a（已完成，`dbed1a9`）**：只读 `Engine→ui.Projection`、成员详情、Submit 全拒。
+  - **P1b**：Engine 写 `feed.jsonl`（确定性 ID、按业务键幂等、发后落盘顺序策略）、`launchStep` 前 `SealPrompt`、`EvProgress` 落 `events.jsonl`、详情读 `DetailReader`；UI 增 `M3FeedProvider`/step 级详情/`M3StepPromptSource` 可选接口（P1a 的 `M3SessionDetail` 保留兼容）；`cmd/coagents -backend engine` opt-in（默认仍 local）；测试：真实 Engine+脚本 Runner 的 feed/detail/prompt 往返与重开、M3 不合成气泡、READ 零模型调用。
+  - **P2**：命令映射与控制面（workbench `Catalog`：工作区/发现/角色/草稿；首条输入→`StartSession` 需给 Engine 加 `UserInput` 或等价的权威首条输入记录 + 首步；续聊→`session.continue` 受信计划；取消→`step.cancel` 按真实 stepID，run 级取消语义另定；`step.resume`/`rework.retry` 映射真实可用条件；排队 flush；M3 会话列表）。
+  - **P3**：真实 Runner/驱动装配：从 LocalEngine 抽出共享驱动 bootstrap（`pickDriverLocked`/`buildACPCommandLocked`/cert/permission modes 等），构造 dsh/acp agents + `AdmitGate`；把 `StopFacts`/`Delivered`/`ReviewRaw`/原始事件接回 Engine；worktree 预建（成员/任务）与 Engine `initRunMission` 对齐；启动恢复唯一入口/单实例锁。真实认证/模型/窗口仍走显式验收（未授权 BLOCKED）。
+  - **P4**：卡片与人工动作：Engine 暴露 claims/收齐进度/待发布候选（注意 ReviewGate 分片态仅内存、重启需重收）；新增 `package.merge`/`manual.approve`/`manual.rework`/`questions.answer` 等命令或统一受控服务（保持 loop 单写者/action 幂等/写域释放一致）；UI 渲染问题卡/审阅卡/放弃确认，按钮按真实 claims 禁用带原因；`ChatInbox` 接线。
+  - **P5**：CLI `run`/`sessions` 切 Engine（`scan/probe/doctor` 留控制面）；用 Publisher 等待终态/超时/信号；明确桌面+CLI 并发与数据根隔离。
+  - **P6**：回归/默认后端切换/清理（`SessionService`/`RecoveryService` 统一或弃用、死路径、DTO 端口、文档）。
+- **需要产品决定的问题**：默认后端是否保持 LocalEngine、`-backend engine` opt-in（建议是）；是否允许扩展 Engine 工作流以支持首条输入/plan→packages/自动派审/人工合并命令（否则只能做只读/半自动展示）；人工合并用新命令还是改 `package.publish` 语义（建议新增命令）。
+
 ---
 
 ## 3. 接续顺序（2026-12-24 更新）
 
 1. 先跑 `go vet ./...` 确认现场未被外部改动（当前 0 错误）。
-2. **下一阶段开发缺口（按优先级）**：
-   - 把 `internal/engine.Engine` 真正接入桌面/CLI（或至少提供可注入的 `M1Engine`/M3 视图适配）：目前桌面是 LocalEngine 单主对话，真实多角色调度/ReviewGate/自动合并仅在引擎 API/测试中运行。需要投影适配（会话/run/step/feed/detail）、命令映射（StartSession/Continue/SubmitPackages/CmdSubmitReview/publish/manual 等）、真实 Runner（AgentRunner+AdmitGate）与发现/角色配置装配，并保留现有 UI 测试。
-   - LocalEngine 若继续作为桌面后端：持久化 run 事件/feed/终态并启动恢复（对齐 Task 17「重开读持久文件、无模型调用」）；以及把 prompt 归档加摘要校验。
-   - 若计划验收要求 M3 群聊中每一步都由真实 Engine 驱动，需补 UI 端集成测试（当前 M2 E2E 仅引擎层）。
+2. **下一阶段开发缺口（2026-12-24 晚更新；详见 2.4）**：
+   - P1a 只读 workbench 已落地（`dbed1a9`）；下一步 **P1b**：Engine 写 `feed.jsonl`（确定性 ID）、`launchStep` 前 `SealPrompt`、过程事件落 `events.jsonl`；UI 接 `M3FeedProvider`/step 级详情/prompt 源；`cmd/coagents -backend engine` opt-in。然后 P2 命令映射/控制面 → P3 真实 Runner 装配 → P4 卡片/人工动作 → P5 CLI → P6 清理/默认切换。
+   - 桌面默认仍为 LocalEngine（已持久化归档/重开恢复，`5fe5108`）；在没有完成 P1b–P4 前不要把 workbench 当作可用产品后端，也不要把它接到默认 `cmd` 路径。
+   - 若暂不做 Engine 接线：其他可做小项——prompt 归档摘要校验、LocalEngine 事件日志缺口/Seq 连续校验、`ReviewGate` 分片态持久化、`main=auto` 接 Engine 命令。
 3. **最终整体验证与产品门诚实检查**：
    - `go test ./... -count=1`（Windows 本机全量；worktree 包约 70s，engine 包约 85s，总超时建议 >=300s）；`go vet ./...`；`CGO_ENABLED=0` 三端交叉 `go build ./cmd/coagents ./cmd/coagents-cli`（`-o` 到 `$env:TEMP` 并清理）。
    - 带 `-tags=coagents_acceptance` 在 windows/darwin/linux 三平台跑 `go vet -tags=coagents_acceptance ./internal/acceptance ./scripts/acceptance-check`（当前已实测三端通过）。验收 tag 文件已就位：
      - `internal/acceptance/real_entry_{windows,darwin,linux}_test.go`：`TestAcceptanceM1RealEntry`（子 case `dsh`/`claude`/`codex`/`reasonix`/`window`/`install`）
      - `internal/acceptance/desktop_{windows,darwin,linux}_test.go`：`runAuthorized*` helper 与 `TestAcceptanceM3ActualWindow`（无授权采集器时 skip，台账拒 skip）
-   - 运行 `go run ./scripts/acceptance-check -stage m1 -os windows`、`m3 -os windows` 确认如实非零 `BLOCKED`，核对 `docs/acceptance/{m1,m2,m3}.md` 无预填 PASS。
+- 运行 `go run ./scripts/acceptance-check -stage m1 -os windows`、`m3 -os windows` 确认如实非零 `BLOCKED`，核对 `docs/acceptance/{m1,m2,m3}.md` 无预填 PASS。
 4. **产品门 BLOCKED 的真实原因（不可伪造）**：
    - 用户未授权真实模型调用、未授权开真桌面窗口、未授权联网安装第三方桥接。
    - 本机 PATH 只有 `dsh`（`0.3.0-rc.4`，且未跑过真实模型校准证书，状态为 `pending-driver`），`claude`/`codex`/`reasonix` 不在 PATH。
