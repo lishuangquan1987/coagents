@@ -439,6 +439,22 @@ func (e *Engine) cmdContinue(cmd Command) (CommandResult, error) {
 	step := &Step{StepSpec: spec, Status: StepQueued, WriteState: WriteUnknown, CreatedAt: nowUTC()}
 	st.Steps[step.ID] = step
 	st.StepOrder = append(st.StepOrder, step.ID)
+	// 用户原话先落 feed：写失败则命令明确失败、步骤归约为 needs-human 且绝不启动 Runner。
+	if p.UserInput != "" {
+		if feedErr := e.feedUserInput(st, step, p.UserInput); feedErr != nil {
+			step.Status = StepNeedsHuman
+			step.Err = feedErr.Error()
+			step.WriteState = WriteNone
+			step.FinishedAt = nowUTC()
+			st.NeedsHuman = true
+			st.Reason = feedErr.Error()
+			_ = e.persistSession(sess)
+			if perr := e.persistRun(st.ID); perr != nil {
+				return CommandResult{Accepted: false, Status: "feed-write-failed", RunID: runID, StepID: step.ID, Reason: feedErr.Error()}, errors.Join(feedErr, perr)
+			}
+			return CommandResult{Accepted: false, Status: "feed-write-failed", RunID: runID, StepID: step.ID, Reason: feedErr.Error()}, feedErr
+		}
+	}
 	e.enqueueStep(st, step)
 	_ = e.persistSession(sess)
 	if err := e.persistRun(st.ID); err != nil {
@@ -824,6 +840,11 @@ func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
 		if err := e.persistRun(st.ID); err != nil {
 			return CommandResult{Accepted: false}, err
 		}
+		if feedErr := e.feedQueuedCancel(st, step); feedErr != nil {
+			// 取消已生效并持久化，仅后置 feed 失败：如实 Accepted=true + 告警，不永久缓存假失败。
+			res := CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}
+			return addFeedWarning(res, feedErr), nil
+		}
 		return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
 	}
 	// 先持久化 tombstone（store 正式 meta + BarrierStore），再请求取消；全部成功后才改内存状态。
@@ -938,10 +959,34 @@ func (e *Engine) cmdRetryRework(cmd Command) (CommandResult, error) {
 	pkg.RetryableRework = false
 	step, err := e.startReworkAttempt(st, pkg, pkg.ReviewMember, pkg.LastIssues)
 	if err != nil {
-		return CommandResult{Accepted: false}, err
+		// 重试本身失败：如实归约 needs-human + 写真实原因的 feed，业务错误仍主导。
+		pkg.Status = PkgNeedsHuman
+		pkg.Reason = "打回无法派生: " + err.Error()
+		st.NeedsHuman = true
+		st.Reason = pkg.Reason
+		perr := e.persistRun(st.ID)
+		if perr != nil {
+			return CommandResult{Accepted: false, RunID: st.ID, Status: pkg.Status, Reason: pkg.Reason}, errors.Join(err, perr)
+		}
+		_ = e.feedReworkFailed(st, pkg, err.Error())
+		return CommandResult{Accepted: false, RunID: st.ID, Status: pkg.Status, Reason: pkg.Reason}, err
+	}
+	if step == nil {
+		// 额度用尽：startReworkAttempt 已把包/run 归约 needs-human，写真实原因 feed；业务已生效。
+		if perr := e.persistRun(st.ID); perr != nil {
+			return CommandResult{Accepted: false, RunID: st.ID, Status: pkg.Status, Reason: pkg.Reason}, perr
+		}
+		feedErr := e.feedReworkExhausted(st, pkg)
+		res := CommandResult{Accepted: true, RunID: st.ID, StepID: packageFeedStepRef(st, pkg), Status: pkg.Status, Reason: pkg.Reason}
+		return addFeedWarning(res, feedErr), nil
 	}
 	if err := e.persistRun(st.ID); err != nil {
-		return CommandResult{Accepted: false}, err
+		return CommandResult{Accepted: false, RunID: st.ID, StepID: step.ID, Status: pkg.Status, Reason: pkg.Reason}, err
+	}
+	feedErr := e.feedReworkDispatched(st, pkg, step, pkg.LastIssues)
+	if feedErr != nil {
+		res := CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: "rework-dispatched"}
+		return addFeedWarning(res, feedErr), nil
 	}
 	return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: "rework-dispatched"}, nil
 }
@@ -990,7 +1035,7 @@ func (e *Engine) cmdSubmitReview(cmd Command) (CommandResult, error) {
 	if p.CommitSHA != "" {
 		pkg.ApprovedSHA = p.CommitSHA
 	}
-	if err := e.applyReview(st, pkg, revMember, p.ReviewRaw); err != nil {
+	if err := e.applyReviewWithArtifact(st, pkg, revMember, p.ReviewRaw, p.CommitSHA); err != nil {
 		// schema 失败会触发一次 repair 或 needs-human；把当前非致命调度结果作为 Accepted 返回，
 		// 由调用方检查包状态；真正底层持久化错误才作为 error 返回。
 		var herr *reviewProtocolError
@@ -998,12 +1043,28 @@ func (e *Engine) cmdSubmitReview(cmd Command) (CommandResult, error) {
 			if perr := e.persistRun(st.ID); perr != nil {
 				return CommandResult{Accepted: false}, perr
 			}
-			return CommandResult{
+			res := CommandResult{
 				Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID,
 				Status: pkg.Status, Reason: pkg.Reason,
-			}, nil
+			}
+			if herr.feedErr != nil {
+				res = addFeedWarning(res, herr.feedErr)
+			}
+			return res, nil
 		}
-		return CommandResult{Accepted: false, Reason: err.Error()}, err
+		if errors.Is(err, errFeedWrite) {
+			// review 的 pass/fail 归约已生效并持久化（打回已派/包已 passed 或 published），仅后置 feed 写失败：
+			// 命令如实 Accepted=true + 告警，账本缓存真实业务结果，同 ID 重放不会假失败。
+			if perr := e.persistRun(st.ID); perr != nil {
+				return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: "persist-failed", Reason: perr.Error()}, perr
+			}
+			res := CommandResult{
+				Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID,
+				Status: pkg.Status, Reason: pkg.Reason,
+			}
+			return addFeedWarning(res, err), nil
+		}
+		return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: err.Error()}, err
 	}
 	if err := e.persistRun(st.ID); err != nil {
 		return CommandResult{Accepted: false}, err
@@ -1047,6 +1108,11 @@ func (e *Engine) cmdPublishPackage(cmd Command) (CommandResult, error) {
 	})
 	if err := e.persistRun(st.ID); err != nil {
 		return CommandResult{Accepted: false}, err
+	}
+	if feedErr := e.feedMergePublished(st, pkg, p.MergeCommit, pkg.ApprovedSHA, true); feedErr != nil {
+		// 发布状态/写域释放已持久化；feed 失败只作告警，不把已发布改报失败。
+		res := CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, Status: PkgPublished}
+		return addFeedWarning(res, feedErr), nil
 	}
 	return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, Status: PkgPublished}, nil
 }
@@ -1135,14 +1201,20 @@ func (e *Engine) cmdAbandonStop(cmd Command) (CommandResult, error) {
 		sess.Abandonments = append(sess.Abandonments, ab)
 		_ = e.persistSession(sess)
 	}
-	if _, err := e.st.AppendEvent(st.ID, store.EventRecord{
+	_, err := e.st.AppendEvent(st.ID, store.EventRecord{
 		Kind: "stop.abandoned", Body: p.Reason, MemberID: string(ab.MemberID),
 		Data: mustJSON(ab),
-	}); err != nil {
+	})
+	if err != nil {
 		return CommandResult{Accepted: false}, err
 	}
 	if err := e.persistRun(st.ID); err != nil {
 		return CommandResult{Accepted: false}, err
+	}
+	if feedErr := e.feedAbandon(st, ab); feedErr != nil {
+		// 放弃决定/步骤状态已持久化；feed 失败只作告警。
+		res := CommandResult{Accepted: true, RunID: st.ID, StepID: ab.StepID, Status: "abandoned", Reason: "已持久化放弃等待决定；原 tombstone 与冲突写阻断仍保留"}
+		return addFeedWarning(res, feedErr), nil
 	}
 	return CommandResult{Accepted: true, RunID: st.ID, StepID: ab.StepID, Status: "abandoned", Reason: "已持久化放弃等待决定；原 tombstone 与冲突写阻断仍保留"}, nil
 }

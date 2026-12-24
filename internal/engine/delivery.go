@@ -127,12 +127,23 @@ func isKnownWriteTool(name string) bool {
 }
 
 type reviewProtocolError struct {
-	msg string
+	msg     string
+	feedErr error // 业务归约已生效（needs-human/repair）后仅 feed 写入失败时保留，供命令转 Warnings
 }
 
-func (e *reviewProtocolError) Error() string { return e.msg }
+func (e *reviewProtocolError) Error() string {
+	if e.feedErr != nil {
+		return e.msg + "；" + e.feedErr.Error()
+	}
+	return e.msg
+}
+
+func (e *reviewProtocolError) Unwrap() error { return e.feedErr }
 
 func (e *Engine) launchStep(st *RunState, step *Step) error {
+	// 清除排队等待期间由 scheduler 写入的原因（成员在飞/写域冲突/依赖未发布等），
+	// 它不是本步的真实结果原因，不得被后续完成/失败 feed 当成终态说明。
+	step.Reason = ""
 	// 在启动 Runner 前准备权威 handoff 只读副本与隔离 outbox，并记录本步前 hash。
 	sess := e.sessions[st.SessionID]
 	if sess == nil {
@@ -177,6 +188,12 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	// 冷启动永不携带旧后端 session ID
 	if step.Kind == StepKindColdStart || step.ColdStarted {
 		step.BackendSessionID = ""
+	}
+
+	// 真实执行前先封存 step 原始 prompt 原文：raw 与传给 Runner 的 StepSpec.Prompt 完全同字节，
+	// clean 传 nil 表示不截断展示。seal 失败绝不启动 Runner，也不占用写域/成员。
+	if _, serr := e.st.SealPrompt(st.ID, step.ID, []byte(step.Prompt), nil); serr != nil {
+		return e.failStepLaunch(st, step, fmt.Errorf("封存 step %s 原始 prompt 失败: %w", step.ID, serr))
 	}
 
 	// 打回轮：写轮次变更 intent/证据后再派 Runner；计数先挂到 PendingRework（未确认交付不写死为已消耗）
@@ -335,6 +352,36 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	return nil
 }
 
+// failStepLaunch 在 Runner 尚未启动时如实把步骤归约为 needs-human：不启动 Runner、不占写域/成员锁，
+// 记录 step.failed 审计与 system feed 消息并持久化。返回包装后的错误（feed 落盘失败已另行审计）。
+func (e *Engine) failStepLaunch(st *RunState, step *Step, err error) error {
+	reason := err.Error()
+	step.Status = StepNeedsHuman
+	step.Err = reason
+	step.WriteState = WriteNone // Runner 从未启动，本步确定没有任何代码写入
+	step.FinishedAt = nowUTC()
+	st.NeedsHuman = true
+	st.Reason = reason
+	if step.WorkPackageID != "" {
+		if pkg := st.Packages[step.WorkPackageID]; pkg != nil {
+			pkg.Status = PkgNeedsHuman
+			pkg.Reason = reason
+			pkg.ActiveStepID = step.ID
+		}
+	}
+	if step.Kind == StepKindRework {
+		e.markPendingReworkNeedsHuman(st, step)
+	}
+	evRec, evErr := e.st.AppendEvent(st.ID, store.EventRecord{
+		Kind: "step.failed", StepID: step.ID, MemberID: string(step.MemberID), Body: reason, Origin: step.Origin,
+		Data: mustJSON(map[string]string{"stage": "seal-prompt", "error": err.Error()}),
+	})
+	feedErr := e.feedStepStatus(st, step, evRec.Seq, "needs-human",
+		fmt.Sprintf("步骤 %s（成员 %s，类型 %s）未能启动，需人工处理：%s", step.ID, step.MemberID, step.Kind, reason))
+	perr := e.persistRun(st.ID)
+	return mergeFeedError(errors.Join(err, evErr, perr), feedErr)
+}
+
 func resolveWriteState(spec StepSpec, reported string) string {
 	if reported == WriteNone || reported == WriteWritten || reported == WriteUnknown {
 		return reported
@@ -357,6 +404,11 @@ func (e *Engine) handleStepEvent(ev StepEvent) {
 		return
 	}
 	step := st.Steps[ev.StepID]
+	// 过程事件独立落盘：即便 step 已查不到（迟到/未知 StepID）也安全记录，不推进任何业务状态。
+	if ev.Kind == EvProgress {
+		e.recordProgress(st, step, ev)
+		return
+	}
 	if step == nil {
 		return
 	}
@@ -379,9 +431,6 @@ func (e *Engine) handleStepEvent(ev StepEvent) {
 			}
 		}
 		_ = e.persistRun(st.ID)
-		return
-	case EvProgress:
-		// 只记录观察，不推进状态
 		return
 	case EvStopFacts:
 		if ev.StopFacts != nil {
@@ -451,9 +500,11 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			}
 		}
 		e.lockMemberForUnknownStop(st, step, "outbox 归属/越权异常且写入范围未证实")
-		_, _ = e.st.AppendEvent(st.ID, store.EventRecord{
+		rejRec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 			Kind: "outbox.rejected", StepID: step.ID, MemberID: string(step.MemberID), Body: st.Reason,
 		})
+		_ = e.feedStepStatus(st, step, rejRec.Seq, "needs-human",
+			fmt.Sprintf("步骤 %s（成员 %s，类型 %s）未接纳，需人工处理：%s", step.ID, step.MemberID, step.Kind, st.Reason))
 		_ = e.persistRun(st.ID)
 		return
 	}
@@ -504,10 +555,11 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		if step.Kind == StepKindRework {
 			e.settlePendingReworkAfterNoWrite(st, step, true)
 		}
-		_, _ = e.st.AppendEvent(st.ID, store.EventRecord{
+		cancelRec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 			Kind: "step.cancelled", StepID: step.ID, MemberID: string(step.MemberID),
 			Body: step.Err,
 		})
+		_ = e.feedStepCancelled(st, step, cancelRec.Seq, stopProven)
 		_ = e.persistRun(st.ID)
 		return
 	}
@@ -529,9 +581,11 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				Kind: "step.cold-started", StepID: coldStep.ID, MemberID: string(step.MemberID),
 				Body: "ColdStarted: 会话过期明确证实，使用同一 FrozenRules 新建后端会话", Origin: "cold-start",
 			})
+			_ = e.feedColdStart(st, step, coldStep)
 			if err := e.launchStep(st, coldStep); err != nil {
 				st.NeedsHuman = true
 				st.Reason = "冷启动启动失败: " + err.Error()
+				_ = e.feedNeedsHumanUnlessExplained(st, st.Packages[coldStep.WorkPackageID], "cold-start-launch-failed", err.Error())
 			}
 			_ = e.persistRun(st.ID)
 			return
@@ -544,6 +598,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			if step.Kind == StepKindRework {
 				e.markPendingReworkNeedsHuman(st, step)
 			}
+			_ = e.feedStepFailure(st, step, 0, 0, "")
 			_ = e.persistRun(st.ID)
 			return
 		}
@@ -591,9 +646,10 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				}
 			}
 		}
-		_, _ = e.st.AppendEvent(st.ID, store.EventRecord{
+		failRec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 			Kind: "step.failed", StepID: step.ID, MemberID: string(step.MemberID), Body: step.Err, Origin: step.Origin,
 		})
+		_ = e.feedStepFailure(st, step, failRec.Seq, meta.ExitCode, "")
 		_ = e.persistRun(st.ID)
 		return
 	}
@@ -618,6 +674,8 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				step.Err = "持久化新后端会话绑定失败: " + err.Error()
 				st.NeedsHuman = true
 				st.Reason = step.Err
+				_ = e.feedStepStatus(st, step, 0, "needs-human",
+					fmt.Sprintf("步骤 %s（成员 %s，类型 %s）需人工处理：%s", step.ID, step.MemberID, step.Kind, step.Err))
 				_ = e.persistRun(st.ID)
 				return
 			}
@@ -636,7 +694,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			}
 		}
 	}
-	_, _ = e.st.AppendEvent(st.ID, store.EventRecord{
+	completedRec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 		Kind: "step.completed", StepID: step.ID, MemberID: string(step.MemberID),
 		Body: ev.Final, Origin: step.Origin,
 	})
@@ -660,12 +718,17 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			pkg.Reason = "协议 schema 重试后仍失败，交人处理，不重跑写者: " + errString(verr)
 			st.NeedsHuman = true
 			st.Reason = pkg.Reason
+			_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
+				fmt.Sprintf("审阅协议纠错步骤 %s 重发后仍无有效 review.json，需人工处理：%s", step.ID, pkg.Reason))
 		} else {
 			// 恢复进入正常 review 结论处理（review 失败可以触发正常打回，不是协议错误本身）
-			if err := e.applyValidatedReview(st, pkg, step.MemberID, res); err != nil {
+			if err := e.applyValidatedReview(st, pkg, step.MemberID, res, "", nil); err != nil && !errors.Is(err, errFeedWrite) {
 				pkg.Status = PkgNeedsHuman
 				pkg.Reason = err.Error()
 				st.NeedsHuman = true
+				st.Reason = err.Error()
+				_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
+					fmt.Sprintf("审阅协议纠错步骤 %s 未能完成审查归约，需人工处理：%s", step.ID, pkg.Reason))
 			}
 		}
 	case step.Kind == StepKindReview:
@@ -679,11 +742,14 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			if len(raw) > 0 {
 				if err := e.applyReview(st, pkg, step.MemberID, raw); err != nil {
 					var perr *reviewProtocolError
-					if !errors.As(err, &perr) {
+					if !errors.As(err, &perr) && !errors.Is(err, errFeedWrite) {
 						st.NeedsHuman = true
 						st.Reason = err.Error()
+						_ = e.feedNeedsHumanUnlessExplained(st, pkg, "review-apply-error", err.Error())
 					}
 				}
+			} else {
+				_ = e.feedReviewEmptyOutput(st, pkg, step, completedRec.Seq)
 			}
 		}
 	case step.Kind == StepKindRework:
@@ -700,6 +766,8 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			pkg.RetryableRework = true
 			step.Status = StepDone
 			step.Reason = "打回未发生代码写入，未消耗打回轮次"
+			_ = e.feedStepStatus(st, step, completedRec.Seq, "rework-nowrite",
+				fmt.Sprintf("打回步骤 %s（成员 %s）未发生代码写入，未消耗打回轮次；工作包 %s 可显式重试", step.ID, step.MemberID, pkg.ID))
 			_ = e.persistRun(st.ID)
 			return
 		}
@@ -711,6 +779,8 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			st.NeedsHuman = true
 			st.Reason = pkg.Reason
 			step.Status = StepNeedsHuman
+			_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
+				fmt.Sprintf("步骤 %s（成员 %s，类型 rework）需人工处理：%s", step.ID, step.MemberID, pkg.Reason))
 			_ = e.persistRun(st.ID)
 			return
 		}
@@ -722,6 +792,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			pkg.Status = PkgAwaitingReview
 			pkg.RetryableRework = false
 			pkg.Reason = "打回修改已交付，等待新审查结果"
+			_ = e.feedStepDone(st, step, completedRec.Seq)
 			// 若已有 review 返回在 ReviewRaw 中可直接处理
 			raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
 			if len(raw) == 0 {
@@ -741,6 +812,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				pkg.Status = PkgAwaitingReview
 				pkg.CodeVersion++
 				pkg.Reason = "执行完成，等待审查"
+				_ = e.feedStepDone(st, step, completedRec.Seq)
 				// 若运行中已产出 review 或修复文件，则按审查校验；不根据 final 文本伪造审查结论
 				raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
 				if len(raw) == 0 {
@@ -751,9 +823,11 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				}
 			} else {
 				step.Status = StepDone
+				_ = e.feedStepDone(st, step, completedRec.Seq)
 			}
 		} else {
 			step.Status = StepDone
+			_ = e.feedStepDone(st, step, completedRec.Seq)
 		}
 	}
 	_ = e.persistRun(st.ID)
@@ -1171,22 +1245,31 @@ func (e *Engine) markPendingReworkNeedsHuman(st *RunState, step *Step) {
 }
 
 func (e *Engine) applyReview(st *RunState, pkg *PackageState, reviewer agent.MemberID, raw []byte) error {
+	return e.applyReviewWithArtifact(st, pkg, reviewer, raw, "")
+}
+
+// applyReviewWithArtifact 与 applyReview 相同，但允许调用方在真实可得时附带本次 review 绑定的候选提交 SHA，
+// 仅用于 feed 事实消息的 Artifact 字段；空 artifact 表示不可得，绝不沿用旧候选冒充。
+func (e *Engine) applyReviewWithArtifact(st *RunState, pkg *PackageState, reviewer agent.MemberID, raw []byte, artifact string) error {
 	if pkg.Status == PkgPublished {
 		// 已发布包的迟到普通 review 不得把发布记录改成 needs-human 或重置审阅状态。
 		return nil
 	}
+	// 命令载荷 SHA 只有在核验为合法 OID 且等于候选写者 HEAD 后才可作为 feed artifact 事实。
+	artifact = e.verifiedCandidateArtifact(st, pkg, artifact)
 	if len(pkg.ReviewShards) > 0 {
 		pkg.Status = PkgNeedsHuman
 		pkg.Reason = "该包配置了审阅分片闸门，必须通过 review.submit 携带 ShardID/ShardMeta 经 ReviewGate 收齐，普通 review 不能直接通过"
 		pkg.AutoBlockedReason = pkg.Reason
 		st.NeedsHuman = true
 		st.Reason = pkg.Reason
+		_ = e.feedNeedsHuman(st, pkg, "review-shards-required", pkg.Reason)
 		return errors.New(pkg.Reason)
 	}
 	res, err := verdict.ValidateReview(raw)
 	if err == nil {
 		pkg.ReviewMember = reviewer
-		return e.applyValidatedReview(st, pkg, reviewer, res)
+		return e.applyValidatedReview(st, pkg, reviewer, res, artifact, nil)
 	}
 	// 协议 schema 错误：不当作业务 fail，不派写者改代码，不消耗打回轮。
 	// 先在原 reviewer 会话做一次 JSON 合法化重发（Runner 的 Kind=repair 步），不计入打回轮。
@@ -1195,7 +1278,8 @@ func (e *Engine) applyReview(st *RunState, pkg *PackageState, reviewer agent.Mem
 		pkg.Reason = "review.json schema 校验再次失败（已做过一次同 session 协议纠错），交人处理且不重跑写者: " + err.Error()
 		st.NeedsHuman = true
 		st.Reason = pkg.Reason
-		return &reviewProtocolError{msg: pkg.Reason}
+		feedErr := e.feedNeedsHuman(st, pkg, "review-schema-repair", pkg.Reason)
+		return &reviewProtocolError{msg: pkg.Reason, feedErr: feedErr}
 	}
 	pkg.SchemaRepairUsed = true
 	pkg.ReviewMember = reviewer
@@ -1204,7 +1288,8 @@ func (e *Engine) applyReview(st *RunState, pkg *PackageState, reviewer agent.Mem
 		pkg.Reason = "协议纠错重发未能启动: " + err.Error()
 		st.NeedsHuman = true
 		st.Reason = pkg.Reason
-		return &reviewProtocolError{msg: pkg.Reason}
+		feedErr := e.feedNeedsHumanUnlessExplained(st, pkg, "repair-launch-failed", err.Error())
+		return &reviewProtocolError{msg: pkg.Reason, feedErr: feedErr}
 	}
 	return &reviewProtocolError{msg: "review schema invalid, dispatched one same-session repair"}
 }
@@ -1243,15 +1328,16 @@ func (e *Engine) launchRepair(st *RunState, pkg *PackageState, reviewer agent.Me
 	return nil
 }
 
-func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer agent.MemberID, res *verdict.ReviewResult) error {
+func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer agent.MemberID, res *verdict.ReviewResult, artifact string, aggregateMembers []agent.MemberID) error {
 	pkg.LastIssues = res.Review.Issues
 	if res.NeedsHuman {
 		pkg.Status = PkgNeedsHuman
 		pkg.Reason = "审核结果协议语义无效需交人处理"
 		st.NeedsHuman = true
 		st.Reason = pkg.Reason
-		return nil
+		return mergeFeedError(nil, e.feedReviewNeedsHuman(st, pkg, pkg.Reason))
 	}
+	var cancelFeedErr error
 	if pkg.PendingRework != nil {
 		if cur := st.Steps[pkg.PendingRework.StepID]; cur != nil &&
 			(cur.Status == StepQueued || cur.Status == StepRunning || cur.Status == StepCancelling) {
@@ -1261,6 +1347,10 @@ func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer 
 				cur.CancelRequested = true
 				cur.WriteState = WriteNone
 				cur.Reason = "新的审查已通过，撤销未启动的排队打回"
+				// 撤销后 ActiveStepID 不得仍指向从未启动的 queued 打回；恢复到最近真实产出步骤，供 feed refs 使用。
+				restorePackageActiveStep(st, pkg)
+				cancelFeedErr = e.feedStepStatus(st, cur, 0, "cancelled",
+					fmt.Sprintf("步骤 %s（成员 %s，类型 rework）已取消：%s", cur.ID, cur.MemberID, cur.Reason))
 			} else {
 				// 正在启动/执行的打回仍属于当前轮；对旧提交的重复 blocker/pass 不得再派生一次。
 				return nil
@@ -1278,8 +1368,10 @@ func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer 
 		pkg.RetryableRework = false
 		pkg.Status = PkgPassed
 		pkg.Reason = "审查通过（NormalizedVerdict=pass）"
+		feedErr := errors.Join(cancelFeedErr, e.feedReviewResult(st, pkg, reviewer, res, artifact, aggregateMembers))
 		// 旧单审路径没有真实 ReviewGate 收齐裁定：manual 保持 passed；auto 保守停在 passed 并写明未接入/未收齐分片。
-		return e.publishPassedPackage(st, pkg, reviewer, nil, nil)
+		pubErr := e.publishPassedPackage(st, pkg, reviewer, nil, nil)
+		return mergeFeedError(pubErr, feedErr)
 	}
 	// 只有实际自动 blocker fail（NormalizedVerdict == "fail"）才触发打回
 	if pkg.PendingRework != nil {
@@ -1290,18 +1382,19 @@ func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer 
 	if reviewer == "" {
 		reviewer = agent.MemberID("reviewer")
 	}
+	reviewFeedErr := e.feedReviewResult(st, pkg, reviewer, res, artifact, aggregateMembers)
 	step, err := e.startReworkAttempt(st, pkg, reviewer, res.Review.Issues)
 	if err != nil {
 		pkg.Status = PkgNeedsHuman
 		pkg.Reason = "打回无法派生: " + err.Error()
 		st.NeedsHuman = true
 		st.Reason = pkg.Reason
-		return err
+		return mergeFeedError(err, errors.Join(reviewFeedErr, e.feedReworkFailed(st, pkg, err.Error())))
 	}
 	if step == nil {
-		return nil
+		return mergeFeedError(nil, errors.Join(reviewFeedErr, e.feedReworkExhausted(st, pkg)))
 	}
-	return nil
+	return mergeFeedError(nil, errors.Join(reviewFeedErr, e.feedReworkDispatched(st, pkg, step, res.Review.Issues)))
 }
 
 // ---------------------------------------------------------------------------

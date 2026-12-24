@@ -95,12 +95,20 @@ type CommandHandlerFunc func(e *Engine, cmd Command) (CommandResult, error)
 // 下列未导出字段（仅在 loop 内或通过 Submit/PostEvent 触达）以及注册扩展回调。
 type Engine struct {
 	st         *store.Store
+	feed       *Feed
 	runner     Runner
 	maxRounds  int
 	repo       string
 	missionRef string
 
 	scopes *ScopeManager
+
+	// progressWriteFailures/progressWriteLastError 与 feed 写入失败计数仅 loop goroutine 写，
+	// 重建投影时以 Facts 暴露（审计事件也写失败时的可观察兜底）。
+	progressWriteFailures  int
+	progressWriteLastError string
+	feedWriteFailures      int
+	feedWriteLastError     string
 
 	cmdCh  chan cmdEnvelope
 	evCh   chan StepEvent
@@ -180,6 +188,7 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 	}
 	e := &Engine{
 		st:           cfg.Store,
+		feed:         NewFeed(cfg.Store),
 		runner:       runner,
 		maxRounds:    maxRounds,
 		repo:         cfg.Repo,
@@ -445,9 +454,20 @@ func (e *Engine) loadFromDisk() error {
 		// 重启后不自动重跑在飞执行：running/cancelling 标 interrupted；queued 保持 queued 待准入
 		for _, s := range st.Steps {
 			if s.Status == StepRunning || s.Status == StepCancelling {
+				prevStatus := s.Status
 				s.Status = StepInterrupted
 				st.NeedsHuman = true
 				st.Reason = "重启后存在未完成步骤，禁止自动重跑工具"
+				// 真实重启节点：用确定 ID 写 system 说明（已存在同 ID 时由 helper 幂等跳过）。
+				_ = e.feedInterruptedStep(st, s, prevStatus)
+			} else if s.Status == StepInterrupted {
+				// RecoveryService 可能已先把步骤持久化为 interrupted：这里同样保证有确定性 feed 说明；
+				// 若该 ID 已有消息（此前转换时写过）则跳过，不重复/不因旧正文不同而冲突。
+				st.NeedsHuman = true
+				if st.Reason == "" {
+					st.Reason = "重启/恢复后存在中断步骤，禁止自动重跑工具"
+				}
+				_ = e.feedInterruptedStep(st, s, "")
 			}
 		}
 		if st.Version > e.vers {
@@ -571,6 +591,14 @@ func (e *Engine) rebuildProjection() {
 		proj.Facts["steps"] = fmt.Sprintf("%d", len(cur.Steps))
 	} else {
 		proj.State = "idle"
+	}
+	if e.progressWriteFailures > 0 {
+		proj.Facts["events.progress.failed"] = fmt.Sprintf("%d", e.progressWriteFailures)
+		proj.Facts["events.progress.lastError"] = e.progressWriteLastError
+	}
+	if e.feedWriteFailures > 0 {
+		proj.Facts["feed.failed.count"] = fmt.Sprintf("%d", e.feedWriteFailures)
+		proj.Facts["feed.failed.lastError"] = e.feedWriteLastError
 	}
 	if e.scopes != nil {
 		if ts, err := e.scopes.Store().LoadTombstones(); err == nil {

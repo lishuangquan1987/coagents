@@ -55,6 +55,11 @@ func provenStop() *agent.StopFacts {
 
 func waitCond(t *testing.T, timeout time.Duration, msg string, cond func() bool) {
 	t.Helper()
+	// 新增 prompt.seal 与 feed fsync 抬高启动延迟，且 Windows 高负载下 fsync/git 有抖动：
+	// 仅放宽正等待上限（低于 5s 时按 5s），不放宽任何 100–150ms “不得并发/不得发生”的负向断言。
+	if timeout < 5*time.Second {
+		timeout = 5 * time.Second
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
@@ -340,7 +345,8 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 		if g != nil {
 			select {
 			case <-g:
-			case <-time.After(5 * time.Second):
+			// 门只由测试显式 close 释放；高负载下测试调度可能远超 5s，自动超时会让“不该并发”的断言失去前提。
+			case <-time.After(5 * time.Minute):
 			}
 		}
 		mu.Lock()
@@ -410,7 +416,7 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 	submitStep("sA", "coder.c1", "WP-A", "internal/a", declaredPlan(&RunState{Repo: "repo"}, "coder.c1", []string{"internal/a"}, 1))
 	submitStep("sB", "coder.c2", "WP-B", "internal/b", declaredPlan(&RunState{Repo: "repo"}, "coder.c2", []string{"internal/b"}, 2))
 	// 不同成员且写域不交 -> 必须并发启动
-	waitCond(t, 2*time.Second, "WP-A 与 WP-B 并发启动", func() bool {
+	waitCond(t, 30*time.Second, "WP-A 与 WP-B 并发启动", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return running["sA"] && running["sB"]
@@ -425,13 +431,14 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 	submitStep("sU", "coder.c3", "WP-U", "internal/u", apU)
 	time.Sleep(150 * time.Millisecond)
 	mu.Lock()
-	if running["sD"] || running["sC"] || running["sU"] {
-		t.Fatalf("互斥失效：sD(同成员)=%v sC(写域重叠)=%v sU(Unknown)=%v 均不应在跑", running["sD"], running["sC"], running["sU"])
-	}
+	ranD, ranC, ranU := running["sD"], running["sC"], running["sU"]
 	mu.Unlock()
+	if ranD || ranC || ranU {
+		t.Fatalf("互斥失效：sD(同成员)=%v sC(写域重叠)=%v sU(Unknown)=%v 均不应在跑", ranD, ranC, ranU)
+	}
 	// 放开 WP-A 并发布 WP-A（释放重叠写域）-> WP-C 或 WP-D 可以放行，但同域重叠 WP-C 与 WP-D 可以按序
 	close(gates["WP-A"])
-	waitCond(t, 2*time.Second, "sA 完成", func() bool {
+	waitCond(t, 30*time.Second, "sA 完成", func() bool {
 		return stepByID(e.Projection(), runID, "sA").Status == StepDone
 	})
 	_, err = e.Submit(Command{
@@ -448,17 +455,18 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 	}
 	// WP-A 写域已释放，sC（成员 c3）可以启动；sD 仍与同成员 c1 不冲突（sA 已完成），但 WP-C 与 WP-D 路径不交
 	close(gates["WP-B"])
-	waitCond(t, 2*time.Second, "sC 在 WP-A 发布后启动", func() bool {
+	waitCond(t, 30*time.Second, "sC 在 WP-A 发布后启动", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return running["sC"]
 	})
 	// sD 和 sC 成员不同、路径不交，可同时运行；但 sU 为 Unknown 写域始终不能与任何写者并行
 	mu.Lock()
-	if running["sU"] {
+	ranU = running["sU"]
+	mu.Unlock()
+	if ranU {
 		t.Fatal("Unknown 写域 sU 不允许并行运行")
 	}
-	mu.Unlock()
 	close(gates["WP-C"])
 	close(gates["WP-D"])
 	close(gates["WP-U"])
@@ -492,7 +500,7 @@ func TestDependencyWaitsForApprovedPublishedResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCond(t, 2*time.Second, "WP1 执行完成", func() bool {
+	waitCond(t, 30*time.Second, "WP1 执行完成", func() bool {
 		return pkgFromProj(e.Projection(), runID, "WP1").Status == PkgAwaitingReview
 	})
 	// agent 自称完成绝不能触发依赖包
@@ -521,7 +529,7 @@ func TestDependencyWaitsForApprovedPublishedResult(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitCond(t, 2*time.Second, "WP1 published 后 WP2 启动", func() bool {
+	waitCond(t, 30*time.Second, "WP1 published 后 WP2 启动", func() bool {
 		for _, c := range runner.snapshotCalls() {
 			if c.WorkPackageID == "WP2" {
 				return true
@@ -563,13 +571,13 @@ func TestNoLockReleaseForUnknownStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCond(t, 2*time.Second, "w1 进入 running", func() bool {
+	waitCond(t, 30*time.Second, "w1 进入 running", func() bool {
 		return stepByID(e.Projection(), runID, "w1").Status == StepRunning
 	})
 	if _, err := e.Cancel(runID, "w1", "cancel-w1"); err != nil {
 		t.Fatal(err)
 	}
-	waitCond(t, 2*time.Second, "w1 标记 cancelled", func() bool {
+	waitCond(t, 30*time.Second, "w1 标记 cancelled", func() bool {
 		return stepByID(e.Projection(), runID, "w1").Status == StepCancelled
 	})
 	// 未证实停止 -> 不释放同写域新写者，也不释放成员资格

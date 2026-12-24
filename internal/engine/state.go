@@ -211,16 +211,18 @@ type Command struct {
 
 // CommandResult 是命令处理完成后的同步回复；重复同内容命令返回第一次结果。
 type CommandResult struct {
-	CommandID   string            `json:"commandId,omitempty"`
-	Accepted    bool              `json:"accepted"`
-	Duplicate   bool              `json:"duplicate"`
-	Version     uint64            `json:"version"`
-	SessionID   string            `json:"sessionId,omitempty"`
-	RunID       string            `json:"runId,omitempty"`
-	StepID      string            `json:"stepId,omitempty"`
-	StepIDs     []string          `json:"stepIds,omitempty"`
-	Status      string            `json:"status,omitempty"`
-	Reason      string            `json:"reason,omitempty"`
+	CommandID string   `json:"commandId,omitempty"`
+	Accepted  bool     `json:"accepted"`
+	Duplicate bool     `json:"duplicate"`
+	Version   uint64   `json:"version"`
+	SessionID string   `json:"sessionId,omitempty"`
+	RunID     string   `json:"runId,omitempty"`
+	StepID    string   `json:"stepId,omitempty"`
+	StepIDs   []string `json:"stepIds,omitempty"`
+	Status    string   `json:"status,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	// Warnings 记录业务操作已生效但群聊 feed 消息未落盘等非致命告警；随命令结果一并持久化到 ledger。
+	Warnings    []string          `json:"warnings,omitempty"`
 	RulesDigest string            `json:"rulesDigest,omitempty"`
 	FrozenRules agent.FrozenRules `json:"frozenRules"`
 	Data        json.RawMessage   `json:"data,omitempty"`

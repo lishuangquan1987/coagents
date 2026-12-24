@@ -36,6 +36,10 @@ const (
 
 const maxTitleRunes = 60
 
+// ErrFeedIDConflict 表示同一 run 内已存在相同 ID 的群聊消息，但语义内容不同；
+// 此时 Append 绝不静默返回旧消息或覆盖，调用方必须显式处理。
+var ErrFeedIDConflict = errors.New("feed message ID conflict")
+
 // Message 是群聊展示数据的一条消息；正文始终保留全文，Refs 绑定真实 run/message/event 引用。
 type Message struct {
 	ID                string    `json:"id"`
@@ -129,7 +133,10 @@ type Feed struct {
 // NewFeed 创建绑定持久化 Store 的群聊 Feed。
 func NewFeed(st *store.Store) *Feed { return &Feed{st: st} }
 
-// Append 追加一条消息到 run 的 feed.jsonl（相同 ID 已存在则幂等返回已有消息，不重复写行）。
+// Append 追加一条消息到 run 的 feed.jsonl。
+// 相同 ID 已存在时：Author/RunID/Kind/Role/Body/Refs 语义内容相同则幂等返回已有消息（不重复写行，
+// Summary/CollapseByDefault 为派生展示字段、At 为时间，均不参与比较）；语义内容不同则返回包装
+// ErrFeedIDConflict 的错误且不写行，绝不静默返回旧消息掩盖丢失。
 // 折叠展开等 UI 本地状态不进入此结构；CollapseByDefault 是消息自身的静态默认折叠元数据。
 func (f *Feed) Append(m Message) (Message, error) {
 	if f == nil || f.st == nil {
@@ -147,7 +154,10 @@ func (f *Feed) Append(m Message) (Message, error) {
 	}
 	for _, prev := range existing {
 		if prev.ID == m.ID {
-			return prev, nil
+			if feedMessageSameContent(prev, m) {
+				return prev, nil
+			}
+			return Message{}, fmt.Errorf("%w: run %s message %s already exists with different content", ErrFeedIDConflict, m.RunID, m.ID)
 		}
 	}
 	if m.At.IsZero() {
@@ -163,11 +173,14 @@ func (f *Feed) Append(m Message) (Message, error) {
 	if err != nil {
 		return Message{}, fmt.Errorf("encode feed message metadata: %w", err)
 	}
+	// 只有形如 step ID 的引用才绑定为 Store.FeedMessage.StepID；event:/artifact:/detail: 等引用不冒充步骤。
 	stepID := ""
 	for _, r := range m.Refs {
-		if stepID == "" {
-			stepID = r
+		if r == "" || strings.Contains(r, ":") {
+			continue
 		}
+		stepID = r
+		break
 	}
 	saved, err := f.st.AppendFeed(m.RunID, store.FeedMessage{
 		ID:     m.ID,
@@ -188,7 +201,25 @@ func (f *Feed) Append(m Message) (Message, error) {
 	return m, nil
 }
 
+// feedMessageSameContent 比较消息的语义内容；派生展示字段（Summary/CollapseByDefault）与时间 At 不参与。
+func feedMessageSameContent(a, b Message) bool {
+	if a.RunID != b.RunID || a.Author != b.Author || a.Kind != b.Kind || a.Role != b.Role || a.Body != b.Body {
+		return false
+	}
+	if len(a.Refs) != len(b.Refs) {
+		return false
+	}
+	for i := range a.Refs {
+		if a.Refs[i] != b.Refs[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // Read 从 feed.jsonl 恢复该 run 的全部消息（重开命源，不调用模型）。
+// 任何非空坏行由 Store.ReadFeed 返回包装 ErrFeedCorrupt 的错误（含 run/行号），此处 %w 透传，
+// 绝不把截断前缀当完整历史返回；调用方必须检查 err（DetailReader.Feed/workbench 均先判 err）。
 func (f *Feed) Read(runID string) ([]Message, error) {
 	if f == nil || f.st == nil {
 		return nil, errors.New("feed store is nil")
@@ -266,6 +297,7 @@ func (FeedProjector) Lead(runID, author, role, kind, title, body string, refs []
 }
 
 // CoderResult 用引擎已知事实构造 ≤3 行的 coder 摘要消息；原始工具输出留在详情事件不进群聊摘要。
+// Commit 为空、FileCount<=0 或 TestsKnown=false 都表示该事实不可得，不写成 0 个文件或自测结论。
 func (FeedProjector) CoderResult(runID, author string, fact CoderResultFact) Message {
 	refs := nonEmptyStrings(fact.StepID, fact.EventID)
 	head := fact.WorkPackage + " 完成"
@@ -273,7 +305,9 @@ func (FeedProjector) CoderResult(runID, author string, fact CoderResultFact) Mes
 	if fact.Commit != "" {
 		parts = append(parts, "commit "+fact.Commit)
 	}
-	parts = append(parts, fmt.Sprintf("%d 个文件", fact.FileCount))
+	if fact.FileCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个文件", fact.FileCount))
+	}
 	if fact.TestsKnown {
 		if fact.TestsPassed {
 			parts = append(parts, "自测通过")
@@ -312,6 +346,11 @@ func (FeedProjector) ReviewResult(runID, author string, fact ReviewFact) Message
 		refs = append(refs, "artifact:"+fact.Artifact)
 	}
 	refs = append(refs, "detail:"+runID)
+	body := line1
+	if len(fact.IssueIDs) > 0 {
+		// Issue ID 来自已验证 review.json 的真实 issues，仅作问题定位，不把模型自评正文当统计。
+		body = line1 + "\n问题：" + strings.Join(fact.IssueIDs, "、")
+	}
 	return Message{
 		ID:      newMessageID(runID, author, KindReviewFact),
 		RunID:   runID,
@@ -319,7 +358,7 @@ func (FeedProjector) ReviewResult(runID, author string, fact ReviewFact) Message
 		Kind:    KindReviewFact,
 		Role:    roleOfMember(author),
 		Summary: line1,
-		Body:    line1,
+		Body:    body,
 		Refs:    refs,
 		At:      time.Now().UTC(),
 	}

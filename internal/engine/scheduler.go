@@ -49,6 +49,11 @@ func (e *Engine) scheduleAfterChange() {
 				if perr := e.persistRun(st.ID); perr != nil {
 					step.Err += "; persist launch failure: " + perr.Error()
 				}
+				// 事件路径：启动失败的消息用确定 ID 幂等写入；feed 自身失败已写 feed.failed，不改变业务归约。
+				// 若 launchStep 的 failStepLaunch 已写过同一 needs-human 消息（不同措辞），不重复追加导致 ID 冲突。
+				if !e.feedHasMessage(st.ID, "feed-system-step-needs-human-"+step.ID) {
+					_ = e.feedStepFailure(st, step, 0, 0, "")
+				}
 			} else {
 				progress = true
 			}

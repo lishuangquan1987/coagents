@@ -1729,7 +1729,9 @@ func (e *Engine) markAutoMergeNeedsHuman(st *RunState, pkg *PackageState, reason
 	if perr := e.persistRun(st.ID); perr != nil {
 		return errors.Join(perr, evErr)
 	}
-	return evErr
+	// 事件路径：feed 写失败只记 feed.failed 审计，不把已归约的 needs-human 改坏；命令路径由调用方看到返回错误。
+	feedErr := e.feedAutoMergeNeedsHuman(st, pkg, reason)
+	return mergeFeedError(evErr, feedErr)
 }
 
 // appendPublishedMergeEventOnce 追加唯一的“自动发布成功”审计事件；重放/对账时按 packageId+mergeCommit+status
@@ -1785,7 +1787,8 @@ func (e *Engine) completeAutoMerge(st *RunState, pkg *PackageState, req Publicat
 	for _, s := range closedSteps {
 		e.tryReleaseScope(st, s)
 	}
-	return evErr
+	feedErr := e.feedMergePublished(st, pkg, mergeSHA, req.CandidateSHA, false)
+	return mergeFeedError(evErr, feedErr)
 }
 
 // autoAuditFileName 与 worktree.intentFilePath 使用同一安全字符映射，定位本动作的 publication 审计文件。
@@ -2023,7 +2026,10 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.AutoBlockedReason = reason
 		st.NeedsHuman = true
 		st.Reason = reason
-		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil
+		// 每个 gated needs-human 分支都写真实原因的 system 消息；feed 失败仅作为告警（业务已生效）。
+		feedErr := e.feedNeedsHuman(st, pkg, "review-gate", reason)
+		res := CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}
+		return addFeedWarning(res, feedErr), nil
 	}
 	if strings.TrimSpace(p.ShardID) == "" {
 		return fail("审阅分片提交缺少 ShardID，不能作为真实收齐闸门结论")
@@ -2142,10 +2148,19 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.Status = PkgPassed
 		pkg.Reason = "审查通过（NormalizedVerdict=pass）"
 		summary := GateSummary{Complete: true, Pass: true, Artifact: cand}
-		if err := e.publishPassedPackage(st, pkg, reviewer, &summary, fragments); err != nil {
-			return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: pkg.Status, Reason: pkg.Reason}, err
+		feedErr := e.feedReviewApproved(st, pkg, fragments, cand)
+		pubErr := e.publishPassedPackage(st, pkg, reviewer, &summary, fragments)
+		if pubErr != nil && !errors.Is(pubErr, errFeedWrite) {
+			// 业务失败主导：fed 成功也不能报 pass；feed 失败仍已审计/作为告警附注。
+			res := CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: pkg.Status, Reason: pkg.Reason}
+			if feedErr != nil {
+				res.Warnings = append(res.Warnings, feedOutcomeWarning(feedErr))
+			}
+			return res, mergeFeedError(pubErr, feedErr)
 		}
-		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil
+		// pubErr 为 nil 或纯 feed 失败：业务状态已生效，alerts 只进 Warnings，不报 Accepted=false。
+		res := CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}
+		return addFeedWarning(res, errors.Join(feedErr, pubErr)), nil
 	case GateBlocked:
 		prevAutoReason := pkg.AutoBlockedReason
 		if prevAutoReason != "" && st.NeedsHuman && st.Reason == prevAutoReason {
@@ -2159,8 +2174,21 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 			issues = append(issues, sc.Issue)
 		}
 		reviewer := revMember
+		aggMembers := make([]agent.MemberID, 0, len(dec.ScopedIssues))
 		if len(dec.ScopedIssues) > 0 && dec.ScopedIssues[0].Member != "" {
 			reviewer = dec.ScopedIssues[0].Member
+		}
+		for _, sc := range dec.ScopedIssues {
+			if sc.Member != "" {
+				aggMembers = append(aggMembers, sc.Member)
+			}
+		}
+		if len(aggMembers) == 0 {
+			for _, f := range dec.Fragments {
+				if f.Member != "" {
+					aggMembers = append(aggMembers, f.Member)
+				}
+			}
 		}
 		if reviewer == "" {
 			reviewer = agent.MemberID("reviewer")
@@ -2171,7 +2199,15 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 			NormalizedVerdict: "fail",
 			Review:            agent.Review{Verdict: "fail", Summary: dec.Reason, Issues: issues},
 		}
-		if err := e.applyValidatedReview(st, pkg, reviewer, res); err != nil {
+		if err := e.applyValidatedReview(st, pkg, reviewer, res, p.CommitSHA, aggMembers); err != nil {
+			if errors.Is(err, errFeedWrite) {
+				// 分片 fail 的归约（打回派发/额度用尽/needs-human）已生效，仅后置 feed 写失败。
+				if perr := e.persistRun(st.ID); perr != nil {
+					return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: "persist-failed", Reason: perr.Error()}, perr
+				}
+				okRes := CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}
+				return addFeedWarning(okRes, err), nil
+			}
 			return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: pkg.Status, Reason: pkg.Reason}, err
 		}
 		return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: pkg.ActiveStepID, Status: pkg.Status, Reason: pkg.Reason}, nil

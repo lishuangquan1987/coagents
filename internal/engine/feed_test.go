@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -226,5 +228,79 @@ func TestFeedFoldsLongLeadTextWithCollapseMetadata(t *testing.T) {
 	m601 := proj.Lead("r", "analyst.analyst", "analyst", "text", "标题", s601, nil)
 	if !m601.CollapseByDefault || m601.Body != s601 {
 		t.Fatalf("601 字应默认折叠且 Body 保留全文：collapse=%v bodyLen=%d", m601.CollapseByDefault, len(m601.Body))
+	}
+}
+
+// TestFeedReadCorruptJSONLineReturnsError 中间坏行（后随合法行）时 Feed.Read 必须报错而非返回截断前缀；
+// 错误包装 store.ErrFeedCorrupt 且含 run/行号；DetailReader.Feed 同样透传错误；Feed.Append 不向损坏日志续写。
+func TestFeedReadCorruptJSONLineReturnsError(t *testing.T) {
+	st := openFeedTestStore(t)
+	feed := NewFeed(st)
+	runID := "run-feed-corrupt-middle"
+	first := FeedProjector{}.User(runID, KindUserInput, "坏行前合法用户原文", []string{"step-1"})
+	if _, err := feed.Append(first); err != nil {
+		t.Fatalf("Append 首条合法消息失败: %v", err)
+	}
+	feedPath := filepath.Join(st.RunDir(runID), "feed.jsonl")
+	// 手工插入坏行与坏行之后的合法 JSON 行，证明不会静默丢弃后续消息或返回前缀。
+	f, err := os.OpenFile(feedPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("打开 feed.jsonl: %v", err)
+	}
+	broken := `{"id":"middle-broken","member":"user","kind":"user-input","body":` + "\n"
+	validAfter := `{"id":"after-broken","seq":3,"time":"2026-12-24T10:00:00Z","member":"system","kind":"system","body":"坏行后合法消息"}` + "\n"
+	if _, err := f.WriteString(broken + validAfter); err != nil {
+		f.Close()
+		t.Fatalf("写入坏行/后随合法行: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("关闭 feed.jsonl: %v", err)
+	}
+
+	got, err := feed.Read(runID)
+	if err == nil {
+		t.Fatalf("Feed.Read 遇坏行必须返回错误，不得把截断前缀当完整消息: %+v", got)
+	}
+	if !errors.Is(err, store.ErrFeedCorrupt) {
+		t.Fatalf("Feed.Read 错误必须包装 store.ErrFeedCorrupt: %v", err)
+	}
+	if !strings.Contains(err.Error(), runID) || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("Feed.Read 错误必须包含 run ID 与坏行行号: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Feed.Read 损坏时不应返回部分消息: %+v", got)
+	}
+
+	reader, err := NewDetailReader(st.Root())
+	if err != nil {
+		t.Fatalf("NewDetailReader: %v", err)
+	}
+	defer reader.Close()
+	detailMsgs, derr := reader.Feed(runID)
+	if derr == nil || !errors.Is(derr, store.ErrFeedCorrupt) {
+		t.Fatalf("DetailReader.Feed 必须透传损坏错误: msgs=%v err=%v", detailMsgs, derr)
+	}
+	if !strings.Contains(derr.Error(), runID) || !strings.Contains(derr.Error(), "line 2") {
+		t.Fatalf("DetailReader.Feed 错误必须保留 run ID/行号: %v", derr)
+	}
+	if len(detailMsgs) != 0 {
+		t.Fatalf("DetailReader.Feed 损坏时不应返回部分消息: %+v", detailMsgs)
+	}
+
+	before, err := os.ReadFile(feedPath)
+	if err != nil {
+		t.Fatalf("读取损坏日志字节: %v", err)
+	}
+	if _, aerr := feed.Append(FeedProjector{}.User(runID, KindUserInput, "不得追加到损坏日志", nil)); aerr == nil {
+		t.Fatal("损坏 feed 上 Feed.Append 必须返回错误")
+	} else if !errors.Is(aerr, store.ErrFeedCorrupt) {
+		t.Fatalf("Feed.Append 错误必须包装 store.ErrFeedCorrupt: %v", aerr)
+	}
+	after, err := os.ReadFile(feedPath)
+	if err != nil {
+		t.Fatalf("再次读取损坏日志字节: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("损坏 feed 不得被追加或改写:\n before=%q\n after=%q", before, after)
 	}
 }
