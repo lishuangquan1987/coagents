@@ -73,6 +73,11 @@ type M3Controller struct {
 	detailPageField   int
 	chatRunID         string
 	notice            string
+	// clipboard 由桌面装配注入系统剪贴板；测试注入内存写入器，普通测试不会触碰真实剪贴板。
+	clipboard func(string) error
+	// lastCopiedRunID/lastCopiedPrompt 只记录最近一次真实成功写入剪贴板的原文，失败不更新。
+	lastCopiedRunID  string
+	lastCopiedPrompt string
 }
 
 // NewM3Controller 创建绑定 M1Engine 的 M3 桌面控制器。
@@ -129,10 +134,12 @@ func (c *M3Controller) SetMessages(msgs []Message) {
 
 // OpenMemberDetail 打开指定成员、指定 step 的详情（宽窗 drawer / 窄窗 page）。
 // 详情路由严格限定在 (runID, memberID, stepID)，过滤其它成员的事件不属于此路由。
+// 这是公开注入入口：同样按引擎实际可选能力做归一化，无能力引擎不会出现 enabled 的 copy/retry/rework。
 func (c *M3Controller) OpenMemberDetail(memberID, stepID, runID string, live DetailLiveState, claims DetailClaims) {
+	live.RunID, live.MemberID, live.StepID = runID, memberID, stepID
+	live, claims = c.normalizeDetailProjection(live, claims)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	live.RunID, live.MemberID, live.StepID = runID, memberID, stepID
 	c.detailLive = live
 	c.detailClaims = claims
 	c.detailOpen = true
@@ -146,33 +153,63 @@ func (c *M3Controller) OpenMemberDetail(memberID, stepID, runID string, live Det
 	c.rebuildDetailLocked()
 }
 
+// firstDetailRef 取消息 Refs 中第一个非标记引用（跳过 detail:/artifact: 标记）作为 stepID。
+func firstDetailRef(refs []string) string {
+	for _, ref := range refs {
+		if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "detail:") || strings.HasPrefix(ref, "artifact:") {
+			continue
+		}
+		return ref
+	}
+	return ""
+}
+
+// visibleMessages 返回当前群聊可见的全部消息：外部注入的 c.messages 加上当前活动会话的引擎输出气泡。
+// 引擎气泡只存在于投影/View 中，OpenBubble/OpenMessageDetail 必须能解析它们，否则点击成员/气泡无反应。
+func (c *M3Controller) visibleMessages(p Projection, activeSessionID string) []Message {
+	c.mu.Lock()
+	out := append([]Message(nil), c.messages...)
+	for i := range out {
+		out[i].Refs = append([]string(nil), c.messages[i].Refs...)
+	}
+	c.mu.Unlock()
+	for _, em := range engineRunMessages(p, activeSessionID) {
+		exists := false
+		for _, m := range out {
+			if m.ID == em.ID {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			out = append(out, em)
+		}
+	}
+	return out
+}
+
+func (c *M3Controller) findVisibleMessage(messageID string) (Message, bool) {
+	p := c.eng.Projection()
+	m1v := c.m1.View()
+	for _, m := range c.visibleMessages(p, m1v.ActiveSessionID) {
+		if m.ID == messageID {
+			return m, true
+		}
+	}
+	return Message{}, false
+}
+
 // OpenMessageDetail 点击带 refs 的成员气泡时打开该气泡所属成员的详情。
 // stepID 取 Refs 中第一个非标记引用（跳过 detail:/artifact: 标记），runID 取消息所属 run。
 func (c *M3Controller) OpenMessageDetail(messageID string, live DetailLiveState, claims DetailClaims) {
-	c.mu.Lock()
-	var target *Message
-	for i := range c.messages {
-		if c.messages[i].ID == messageID {
-			m := c.messages[i]
-			target = &m
-			break
-		}
-	}
-	c.mu.Unlock()
-	if target == nil {
+	target, ok := c.findVisibleMessage(messageID)
+	if !ok {
 		c.mu.Lock()
 		c.notice = "未找到对应群聊消息：" + messageID
 		c.mu.Unlock()
 		return
 	}
-	stepID := ""
-	for _, ref := range target.Refs {
-		if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "detail:") || strings.HasPrefix(ref, "artifact:") {
-			continue
-		}
-		stepID = ref
-		break
-	}
+	stepID := firstDetailRef(target.Refs)
 	if stepID == "" {
 		stepID = live.StepID
 	}
@@ -190,24 +227,34 @@ func (c *M3Controller) OpenMessageDetail(messageID string, live DetailLiveState,
 	c.OpenMemberDetail(memberID, stepID, runID, live, claims)
 }
 
-// OpenMember 供头像点击直接调用：按 Engine 可选的只读快照（或已有消息 refs）解析
-// 当前 run/step 的实时状态与 claims 后打开该成员详情。
+// OpenMember 供头像点击直接调用：优先解析当前活动会话的最新 run（以及该 run 的引擎气泡），
+// 再按 Engine 可选的只读快照解析实时状态与 claims 后打开该成员详情。
 func (c *M3Controller) OpenMember(memberID string) {
+	p := c.eng.Projection()
+	m1v := c.m1.View()
+	msgs := c.visibleMessages(p, m1v.ActiveSessionID)
 	c.mu.Lock()
-	runID := c.chatRunID
-	stepID := ""
-	for _, m := range c.messages {
-		if m.Author == memberID && m.RunID != "" {
-			runID = m.RunID
-			for _, ref := range m.Refs {
-				if ref != "" && !strings.HasPrefix(ref, "detail:") && !strings.HasPrefix(ref, "artifact:") {
-					stepID = ref
-					break
-				}
-			}
-		}
+	runID := ""
+	if sess, ok := findSessionProjection(p, m1v.ActiveSessionID); ok && sess.Run != nil {
+		runID = sess.Run.RunID
+	}
+	if runID == "" {
+		runID = c.chatRunID
 	}
 	c.mu.Unlock()
+	stepID := ""
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Author != memberID || m.RunID == "" {
+			continue
+		}
+		if runID != "" && m.RunID != runID {
+			continue
+		}
+		runID = m.RunID
+		stepID = firstDetailRef(m.Refs)
+		break
+	}
 	live, claims := c.resolveMemberLive(memberID, runID, stepID)
 	if stepID == "" {
 		stepID = live.StepID
@@ -218,33 +265,23 @@ func (c *M3Controller) OpenMember(memberID string) {
 	c.OpenMemberDetail(memberID, stepID, runID, live, claims)
 }
 
-// OpenBubble 供群聊气泡点击直接调用：成员气泡打开其成员详情，refs 取消息自带引用。
+// OpenBubble 供群聊气泡点击直接调用：成员气泡打开其成员详情，refs 取消息自带引用；
+// 引擎生成的输出气泡同样按可见消息解析，并绑定其所属 run。
 func (c *M3Controller) OpenBubble(messageID string) {
-	c.mu.Lock()
-	var target *Message
-	for i := range c.messages {
-		if c.messages[i].ID == messageID {
-			m := c.messages[i]
-			target = &m
-			break
-		}
-	}
-	c.mu.Unlock()
-	if target == nil {
+	target, ok := c.findVisibleMessage(messageID)
+	if !ok {
 		return
 	}
-	stepID := ""
-	for _, ref := range target.Refs {
-		if ref != "" && !strings.HasPrefix(ref, "detail:") && !strings.HasPrefix(ref, "artifact:") {
-			stepID = ref
-			break
-		}
-	}
+	stepID := firstDetailRef(target.Refs)
 	live, claims := c.resolveMemberLive(target.Author, target.RunID, stepID)
 	if stepID == "" {
 		stepID = live.StepID
 	}
-	c.OpenMemberDetail(target.Author, stepID, target.RunID, live, claims)
+	runID := target.RunID
+	if runID == "" {
+		runID = live.RunID
+	}
+	c.OpenMemberDetail(target.Author, stepID, runID, live, claims)
 }
 
 func (c *M3Controller) resolveMemberLive(memberID, runID, stepID string) (DetailLiveState, DetailClaims) {
@@ -254,6 +291,7 @@ func (c *M3Controller) resolveMemberLive(memberID, runID, stepID string) (Detail
 			if stepID != "" {
 				live.StepID = stepID
 			}
+			live, claims = c.normalizeDetailProjection(live, claims)
 			c.mu.Lock()
 			c.detailItems = items
 			c.mu.Unlock()
@@ -261,7 +299,41 @@ func (c *M3Controller) resolveMemberLive(memberID, runID, stepID string) (Detail
 		}
 	}
 	live := DetailLiveState{RunID: runID, MemberID: memberID, StepID: stepID, StepMemberID: memberID, Status: "idle"}
-	claims := DetailClaims{AllowViewPrompt: true, AllowRetry: true, AllowRework: true}
+	// 引擎没有给出可信详情（run 不存在、member 不属于该 run 或引擎未实现只读快照）时不乐观放行任何动作，
+	// 由归一化进一步补齐能力原因。
+	claims := DetailClaims{
+		PromptReason: "未找到该 run/成员可用的详情投影（run 不存在、成员不属于该 run 或引擎未提供只读快照），不能复制 prompt",
+		CancelReason: "未找到该 run/成员可用的详情投影（run 不存在、成员不属于该 run 或引擎未提供只读快照），不能取消",
+		RetryReason:  "未找到该 run/成员可用的详情投影（run 不存在、成员不属于该 run 或引擎未提供只读快照），不能重试",
+		ReworkReason: "未找到该 run/成员可用的详情投影（run 不存在、成员不属于该 run 或引擎未提供只读快照），不能打回",
+	}
+	return c.normalizeDetailProjection(live, claims)
+}
+
+// normalizeDetailProjection 把 live/claims 与控制器实际可用的可选能力对齐：
+// 引擎未实现 M3StepActionEngine 时 retry/rework 一律不可用并补齐能力原因（无论原 claims 真假）；
+// 引擎未实现 M3PromptSource 时 copy 一律不可用并补齐原因。
+// 所有公开入口（OpenMemberDetail/OpenMessageDetail/OpenMember/OpenBubble 与 View 刷新）都经过这里，
+// 无能力引擎绝不会在任何公开路径显示 enabled 的 copy/retry/rework；AvailableDetailActions 仍是纯投影函数。
+func (c *M3Controller) normalizeDetailProjection(live DetailLiveState, claims DetailClaims) (DetailLiveState, DetailClaims) {
+	if _, ok := c.eng.(M3StepActionEngine); !ok {
+		claims.AllowRetry = false
+		if claims.RetryReason == "" {
+			claims.RetryReason = "当前引擎未提供可用的 step 重试能力"
+		}
+		claims.AllowRework = false
+		if claims.ReworkReason == "" {
+			claims.ReworkReason = "当前引擎未提供可用的 step 打回能力"
+		}
+	}
+	if _, ok := c.eng.(M3PromptSource); !ok {
+		claims.AllowViewPrompt = false
+		if claims.PromptReason == "" {
+			claims.PromptReason = "当前引擎未提供可用的 prompt 原文读取能力"
+		}
+		live.PromptStored = false
+		live.HasPromptRef = false
+	}
 	return live, claims
 }
 
@@ -388,32 +460,263 @@ func (c *M3Controller) SubmitInput(text string) error {
 	if err := c.m1.SubmitInput(text); err != nil {
 		return c.recordNotice(err)
 	}
+	// 运行已由引擎接受：从最新投影读取本次实际产生的 runID（第二次及以后 run 不能沿用旧 runID，
+	// 否则 OpenMember/OpenBubble 会拿旧 run 去查严格版详情而得到空结果）。
+	latestRunID := runID
+	m1vAfter := c.m1.View()
+	if sess, ok := findSessionProjection(c.eng.Projection(), m1vAfter.ActiveSessionID); ok && sess.Run != nil && sess.Run.RunID != "" {
+		latestRunID = sess.Run.RunID
+	}
 	c.mu.Lock()
 	c.messages = append(c.messages, Message{
-		ID: fmt.Sprintf("local-user-%d", time.Now().UTC().UnixNano()), RunID: runID,
+		ID: fmt.Sprintf("local-user-%d", time.Now().UTC().UnixNano()), RunID: latestRunID,
 		Author: "user", Kind: "user-input", Body: text, At: time.Now().UTC(),
 	})
-	if runID != "" {
-		c.chatRunID = runID
+	if latestRunID != "" {
+		c.chatRunID = latestRunID
+		c.inbox.RunID = latestRunID
 	}
 	c.notice = ""
 	c.mu.Unlock()
 	return nil
 }
 
-// Cancel 请求取消当前会话运行；是否真正停止只按 Engine 停止事实判定。
+// Cancel 请求取消当前活动会话正在运行的 run：与运行页取消按钮走同一 RunAction 校验，
+// 非 running、无活动会话或无按钮时一律拒绝，不绕过按钮状态直接发命令。
 func (c *M3Controller) Cancel() error {
-	if err := c.m1.Cancel(); err != nil {
+	return c.RunAction(DetailActionCancel)
+}
+
+// SetClipboard 注入剪贴板写入器：桌面装配用 mygo 系统剪贴板，测试注入内存写入器。
+// 未注入时复制动作返回明确错误，不会假装复制成功。传入 nil 撤销当前注入；之后若再经过
+// defaultM3Actions 桌面装配，ensureClipboard 会重新安装系统剪贴板写入器。
+func (c *M3Controller) SetClipboard(write func(string) error) {
+	c.mu.Lock()
+	c.clipboard = write
+	c.mu.Unlock()
+}
+
+// ensureClipboard 仅在当前未注入写入器时安装桌面默认实现，测试预先 SetClipboard 的写入器优先。
+func (c *M3Controller) ensureClipboard(write func(string) error) {
+	if write == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.clipboard == nil {
+		c.clipboard = write
+	}
+	c.mu.Unlock()
+}
+
+// CopiedPrompt 返回最近一次写入器真实成功接收的 prompt 原文；仅当该 run 是最近一次成功复制的 run 时 ok 为真。
+// 注意：这里记录的是交给注入写入器的原文。prompt 归档与驱动输入保持原字节；真实系统剪贴板遵循平台文本约定
+// （例如 Windows CF_UNICODETEXT 可能把行尾规范为 CRLF），因此本方法不等同于从 OS 剪贴板读回的字节。
+func (c *M3Controller) CopiedPrompt(runID string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastCopiedRunID == "" || c.lastCopiedRunID != runID {
+		return "", false
+	}
+	return c.lastCopiedPrompt, true
+}
+
+// DetailAction 是详情面板动作按钮的统一入口：始终按最新 View().DetailView.Actions 重新校验，
+// 未知或已禁用按钮只记录提示并返回错误，不发送任何命令；通过校验后按动作分派到真实能力：
+//   - copy-prompt：经 M3PromptSource 读取 prompt 原文并原样写入注入的剪贴板；
+//   - cancel：只针对详情路由 run 所属会话提交真实 cancel 命令，不碰其它 run；
+//   - retry/rework：仅在按钮 enabled 时经 M3StepActionEngine 转发真实 DetailCommand。
+func (c *M3Controller) DetailAction(actionID string) error {
+	v := c.View()
+	if !v.DetailOpen {
+		return c.recordNotice(errors.New("详情面板未打开，未执行任何动作"))
+	}
+	btn, ok := detailActionButton(v.DetailView.Actions, actionID)
+	if !ok {
+		return c.recordNotice(fmt.Errorf("未知的详情动作按钮 %q", actionID))
+	}
+	cmd, err := BuildDetailCommand(btn, v.DetailView.RunID, v.DetailView.MemberID, v.DetailView.StepID)
+	if err != nil {
 		return c.recordNotice(err)
 	}
+	switch btn.ID {
+	case DetailActionCopyPrompt:
+		return c.copyDetailPrompt(cmd)
+	case DetailActionCancel:
+		return c.cancelDetailRun(cmd)
+	case DetailActionRetry, DetailActionRework:
+		return c.submitDetailStepAction(cmd)
+	default:
+		return c.recordNotice(fmt.Errorf("未知的详情动作按钮 %q", btn.ID))
+	}
+}
+
+// RunAction 是运行页动作按钮的统一入口：按最新 View().Buttons 校验；取消提交活动会话的真实 cancel 命令。
+// 运行级 retry/rework 没有引擎能力契约而始终禁用，被调用时一律拒绝，不伪造成功。
+func (c *M3Controller) RunAction(actionID string) error {
+	v := c.View()
+	btn, ok := detailActionButton(v.Buttons, actionID)
+	if !ok {
+		if actionID == DetailActionCancel {
+			return c.recordNotice(errors.New("当前没有正在运行的任务，未发送取消"))
+		}
+		return c.recordNotice(fmt.Errorf("未知的运行页动作 %q", actionID))
+	}
+	if btn.Disabled || btn.Hidden {
+		return c.recordNotice(fmt.Errorf("按钮 %s 当前不可用：%s", btn.ID, btn.Reason))
+	}
+	switch btn.ID {
+	case DetailActionCancel:
+		return c.cancelActiveRun(v)
+	case DetailActionRetry, DetailActionRework:
+		return c.recordNotice(fmt.Errorf("当前引擎未提供可用的运行级%s能力，未发送命令", btn.Label))
+	default:
+		return c.recordNotice(fmt.Errorf("未知的运行页动作 %q", btn.ID))
+	}
+}
+
+func detailActionButton(btns []ActionButton, id string) (ActionButton, bool) {
+	for _, b := range btns {
+		if b.ID == id || b.ActionID == id || b.Kind == id {
+			return b, true
+		}
+	}
+	return ActionButton{}, false
+}
+
+func (c *M3Controller) copyDetailPrompt(cmd DetailCommand) error {
+	src, ok := c.eng.(M3PromptSource)
+	if !ok {
+		return c.recordNotice(errors.New("当前引擎未提供可用的 prompt 原文读取能力，未复制"))
+	}
+	prompt, ok := src.M3RunPrompt(cmd.RunID)
+	if !ok {
+		return c.recordNotice(fmt.Errorf("读取 run %s 的 prompt 原文失败，未复制", cmd.RunID))
+	}
+	c.mu.Lock()
+	write := c.clipboard
+	c.mu.Unlock()
+	if write == nil {
+		return c.recordNotice(errors.New("未配置剪贴板写入器，未复制 prompt"))
+	}
+	if err := write(prompt); err != nil {
+		return c.recordNotice(fmt.Errorf("写入剪贴板失败，未复制 prompt: %w", err))
+	}
+	c.mu.Lock()
+	// 记录的是交给写入器的原文；系统剪贴板读回值遵循平台文本约定（Windows CF_UNICODETEXT 会规范行尾），
+	// 因此不声称默认 OS 剪贴板逐字节等同归档。
+	c.lastCopiedRunID = cmd.RunID
+	c.lastCopiedPrompt = prompt
+	c.notice = fmt.Sprintf("已复制 run %s 的 prompt 原文（%d 字节）", cmd.RunID, len(prompt))
+	c.mu.Unlock()
 	return nil
 }
 
-// OpenWorkspace 透传 M1 控制器的工作区打开入口（仅校验并提交命令）。
-func (c *M3Controller) OpenWorkspace(path string) error { return c.m1.OpenWorkspace(path) }
+func (c *M3Controller) cancelDetailRun(cmd DetailCommand) error {
+	sid, run, ok := sessionForRun(c.eng.Projection(), cmd.RunID)
+	if !ok {
+		return c.recordNotice(fmt.Errorf("详情路由的 run %s 不属于当前会话投影，未发送取消", cmd.RunID))
+	}
+	if run.Status != "running" {
+		return c.recordNotice(fmt.Errorf("run %s 当前状态为 %s（非运行中），未发送取消", cmd.RunID, run.Status))
+	}
+	if err := c.m1.SendCommand(Command{Kind: "cancel", SessionID: sid, Fields: map[string]string{"runId": cmd.RunID}}); err != nil {
+		return c.recordNotice(err)
+	}
+	c.recordNotice(nil)
+	return nil
+}
 
-// NewSession 透传 M1 控制器的新建会话入口。
-func (c *M3Controller) NewSession() error { return c.m1.NewSession() }
+func (c *M3Controller) cancelActiveRun(v M3View) error {
+	sid := v.ActiveSessionID
+	if sid == "" {
+		return c.recordNotice(errors.New("当前没有可取消的运行"))
+	}
+	sess, ok := findSessionProjection(c.eng.Projection(), sid)
+	if !ok || sess.Run == nil || sess.Run.RunID == "" {
+		return c.recordNotice(errors.New("活动会话的运行已变化，未发送取消"))
+	}
+	runID := sess.Run.RunID
+	if sess.Run.Status != "running" {
+		return c.recordNotice(fmt.Errorf("run %s 当前状态为 %s（非运行中），未发送取消", runID, sess.Run.Status))
+	}
+	if err := c.m1.SendCommand(Command{Kind: "cancel", SessionID: sid, Fields: map[string]string{"runId": runID}}); err != nil {
+		return c.recordNotice(err)
+	}
+	c.recordNotice(nil)
+	return nil
+}
+
+func (c *M3Controller) submitDetailStepAction(cmd DetailCommand) error {
+	engine, ok := c.eng.(M3StepActionEngine)
+	if !ok {
+		return c.recordNotice(fmt.Errorf("当前引擎未提供可用的 step 动作 %s 能力，未发送命令", cmd.ActionID))
+	}
+	if err := engine.SubmitDetailAction(cmd); err != nil {
+		return c.recordNotice(fmt.Errorf("详情动作 %s 提交失败: %w", cmd.ActionID, err))
+	}
+	c.recordNotice(nil)
+	return nil
+}
+
+func sessionForRun(p Projection, runID string) (string, *RunProjection, bool) {
+	if runID == "" {
+		return "", nil, false
+	}
+	for _, s := range p.Sessions {
+		if s.Run != nil && s.Run.RunID == runID {
+			return s.ID, s.Run, true
+		}
+	}
+	return "", nil, false
+}
+
+// resetSessionViewLocked 在切换工作区/新建会话成功后清空 M3 的会话级展示状态：
+// 关闭旧详情、清空旧群聊与 chatRunID/inbox，避免把旧 run 的按钮、详情或取消入口带到新会话。
+func (c *M3Controller) resetSessionViewLocked() {
+	c.detailOpen = false
+	c.detailLive = DetailLiveState{}
+	c.detailClaims = DetailClaims{}
+	c.detailItems = nil
+	c.detailFilterField = "all"
+	c.detailPageField = 1
+	c.chatRunID = ""
+	c.inbox = NewChatInbox("")
+	c.messages = nil
+	mode := detailModeForWidth(c.width)
+	c.nav = NavState{Width: c.width, Mode: mode, ChatRunID: ""}
+	c.nav.Page.Mode = mode
+}
+
+// OpenWorkspace 打开工作区并提交 M1Engine 命令；真正切换成功后清空旧会话的群聊/详情/runID 显示。
+func (c *M3Controller) OpenWorkspace(path string) error {
+	before := c.m1.View().ActiveSessionID
+	if err := c.m1.OpenWorkspace(path); err != nil {
+		return c.recordNotice(err)
+	}
+	m1vAfter := c.m1.View()
+	after := m1vAfter.ActiveSessionID
+	c.mu.Lock()
+	// 活动会话变化，或校验已通过（无本地错误提示）但引擎替身未改活动 ID 时，都清空旧会话展示；
+	// 无效目录/非 Git 路径由 M1 OpenWorkspace 记为本地提示（Notice 非空）且活动会话未变，于是不清空已有群聊。
+	if after != "" && (after != before || m1vAfter.Notice == "") {
+		c.resetSessionViewLocked()
+	}
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
+
+// NewSession 新建独立工作会话；成功后清空旧会话的群聊/详情/runID，旧 run 不再显示也不再是取消目标。
+func (c *M3Controller) NewSession() error {
+	if err := c.m1.NewSession(); err != nil {
+		return c.recordNotice(err)
+	}
+	c.mu.Lock()
+	c.resetSessionViewLocked()
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
 
 func (c *M3Controller) recordNotice(err error) error {
 	c.mu.Lock()
@@ -586,16 +889,30 @@ func (c *M3Controller) View() M3View {
 	}
 
 	// 若详情已打开且 Engine 暴露只读成员运行快照，则按最新 live/claims 重算按钮与停止标签（保留过滤与页码）。
+	// 路由 run 已不在引擎投影中（或 member 不属于该 run）时同样覆盖旧 live/claims，并给出明确的不可用原因，
+	// 避免沿用过期能力或把 ghost 路由显示成可操作。
 	if c.detailOpen {
 		if provider, ok := c.eng.(m3LiveDetailProvider); ok {
 			live, claims, items := provider.M3SessionDetail(c.nav.Route.RunID, c.nav.Route.MemberID)
 			if live.RunID != "" {
-				stepID := c.nav.Route.StepID
-				live.RunID, live.MemberID, live.StepID = c.nav.Route.RunID, c.nav.Route.MemberID, stepID
-				c.detailLive, c.detailClaims = live, claims
-				c.detailItems = items
-				c.rebuildDetailLocked()
+				live.RunID, live.MemberID = c.nav.Route.RunID, c.nav.Route.MemberID
+				// 路由 stepID 为空（如点击无 refs 的引擎气泡）时保留引擎投影给出的 stepID，否则按钮会因缺 step 无法构造命令。
+				if c.nav.Route.StepID != "" {
+					live.StepID = c.nav.Route.StepID
+				}
+			} else {
+				live = DetailLiveState{}
+				claims = DetailClaims{
+					PromptReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能复制 prompt",
+					CancelReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能取消",
+					RetryReason:  "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能重试",
+					ReworkReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能打回",
+				}
+				items = nil
 			}
+			live, claims = c.normalizeDetailProjection(live, claims)
+			c.detailLive, c.detailClaims, c.detailItems = live, claims, items
+			c.rebuildDetailLocked()
 		}
 	}
 
@@ -662,10 +979,13 @@ func (c *M3Controller) View() M3View {
 		}
 		r := s.Run
 		stopProven := r.StopProven
-		v.Buttons = []ActionButton{
-			buildRunCancelButton(r),
-			buildRunTakeoverButton(DetailActionRetry, "重试", r, stopProven),
-			buildRunTakeoverButton(DetailActionRework, "打回", r, stopProven),
+		// 没有运行投影（如新建会话后）不虚构取消/重试/打回按钮，避免把旧 run 的操作入口带到新会话。
+		if r.Present {
+			v.Buttons = []ActionButton{
+				buildRunCancelButton(r),
+				buildRunTakeoverButton(DetailActionRetry, "重试", r, stopProven),
+				buildRunTakeoverButton(DetailActionRework, "打回", r, stopProven),
+			}
 		}
 		if !stopProven && r.Present && (r.CancelRequested || strings.Contains(r.StatusText, "未证实") || r.Status == "cancelling" || hasClosedOutputsUnproven(activeSess)) {
 			v.StopBanner = "停止未证实：输出关闭/取消请求不代表进程树、工具或外部副作用已停止"
@@ -685,6 +1005,19 @@ func (c *M3Controller) View() M3View {
 // m3LiveDetailProvider 由暴露真实成员运行详情的 Engine（如 LocalEngine）可选实现。
 type m3LiveDetailProvider interface {
 	M3SessionDetail(runID, memberID string) (DetailLiveState, DetailClaims, []DetailItemView)
+}
+
+// M3PromptSource 由持久化运行 prompt 原文的引擎可选实现；复制动作据此逐字节读取原文，
+// 不裁剪、不重新拼接上下文。未实现该接口的引擎不会得到可用的复制按钮。
+type M3PromptSource interface {
+	M3RunPrompt(runID string) (string, bool)
+}
+
+// M3StepActionEngine 由真实支持 step 级重试/打回的引擎可选实现。
+// M3Controller 只在按钮按最新 live/claims 校验通过后，把携带 run/member/step/actionID 的
+// DetailCommand 原样转发给它；未实现该接口的引擎（包括 LocalEngine）不会出现 enabled 的 retry/rework。
+type M3StepActionEngine interface {
+	SubmitDetailAction(cmd DetailCommand) error
 }
 
 // engineRunMessages 把本地单成员运行的真实输出投影为群聊消息，不伪造工具摘要。
@@ -712,20 +1045,38 @@ func hasClosedOutputsUnproven(s SessionProjection) bool {
 	return s.Run != nil && s.Run.OutputsClosed && !(s.Run.ProcessTreeReaped && s.Run.ToolsStopped && s.Run.EffectsStopped)
 }
 
+// buildRunCancelButton 只在 run 真正处于 running 且尚无完整停止证据时启用取消；
+// cancelling/completed/failed/cancelled 或 StopProven 已成立时禁用并说明原因。
 func buildRunCancelButton(r RunView) ActionButton {
 	b := ActionButton{ID: DetailActionCancel, ActionID: DetailActionCancel, Kind: DetailActionCancel, Label: "取消（请求停止）"}
-	if !r.Present || r.Status == "completed" || r.Status == "succeeded" || r.Status == "failed" || (r.CancelRequested && r.StopProven) {
+	switch {
+	case !r.Present:
 		b.Disabled = true
 		b.Reason = "当前没有正在运行且需要取消的任务"
+	case r.StopProven:
+		b.Disabled = true
+		b.Reason = "已有完整停止证据，无需重复取消"
+	case r.Status != "running":
+		b.Disabled = true
+		b.Reason = fmt.Sprintf("当前运行状态为 %s（非正在运行），不能取消", r.Status)
 	}
 	return b
 }
 
+// buildRunTakeoverButton 构造运行页的重试/打回按钮：当前没有任何引擎提供运行级重试/打回能力契约，
+// 所以即使停止证据齐全也保持禁用并说明原因，不留下可点击的空操作。
 func buildRunTakeoverButton(id, label string, r RunView, stopProven bool) ActionButton {
 	b := ActionButton{ID: id, ActionID: id, Kind: id, Label: label}
-	if !r.Present || r.Status == "running" || !stopProven {
-		b.Disabled = true
-		b.Reason = "停止未证实：需进程树回收、工具与外部副作用均停止后才可" + label
+	b.Disabled = true
+	switch {
+	case !r.Present:
+		b.Reason = "当前没有可" + label + "的运行"
+	case r.Status == "running":
+		b.Reason = "停止未证实：运行尚未结束，且当前引擎未提供可用的运行级" + label + "能力"
+	case !stopProven:
+		b.Reason = "停止未证实：需进程树回收、工具与外部副作用均停止后才可" + label + "；当前引擎未提供可用的运行级" + label + "能力"
+	default:
+		b.Reason = "当前引擎未提供可用的运行级" + label + "能力（成员详情中的 step 动作也需引擎明确支持）"
 	}
 	return b
 }

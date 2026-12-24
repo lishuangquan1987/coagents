@@ -45,11 +45,17 @@ type DetailLiveState struct {
 }
 
 // DetailClaims 是引擎当前下发的动作权限 claims 与冻结能力。
+// 各 Reason 字段是引擎明确不提供/不允许对应动作时的禁用原因；非空时优先于默认权限文案，
+// 让「引擎没有该能力」与「只是当前无权」在界面上可区分且诚实。
 type DetailClaims struct {
 	AllowViewPrompt bool
+	PromptReason    string
 	AllowCancel     bool
+	CancelReason    string
 	AllowRetry      bool
+	RetryReason     string
 	AllowRework     bool
+	ReworkReason    string
 	PauseSupported  bool
 	Caps            agent.Caps
 }
@@ -159,17 +165,21 @@ func AvailableDetailActions(live DetailLiveState, claims DetailClaims) []ActionB
 	}
 	ownsStep := detailStepOwner(live) == live.MemberID
 
-	// 复制 prompt：必须存在已存 prompt 引用且权限允许查看。
+	// 复制 prompt：必须权限允许且存在已存 prompt 引用；引擎不提供读取能力时由 claims 带原因拒绝。
 	copyBtn := ActionButton{
 		ID: DetailActionCopyPrompt, ActionID: DetailActionCopyPrompt, Kind: DetailActionCopyPrompt,
 		Label: "复制 prompt",
 	}
-	if !detailPromptAvailable(live) {
+	switch {
+	case !claims.AllowViewPrompt:
+		copyBtn.Disabled = true
+		copyBtn.Reason = claims.PromptReason
+		if copyBtn.Reason == "" {
+			copyBtn.Reason = "当前权限不允许查看或复制该 step 的 prompt"
+		}
+	case !detailPromptAvailable(live):
 		copyBtn.Disabled = true
 		copyBtn.Reason = "该 step 尚无已持久化的 prompt 原件引用"
-	} else if !claims.AllowViewPrompt {
-		copyBtn.Disabled = true
-		copyBtn.Reason = "当前权限不允许查看或复制该 step 的 prompt"
 	}
 
 	// 取消：只对正在运行的 step 且未处于已证实停止时可用。
@@ -181,7 +191,10 @@ func AvailableDetailActions(live DetailLiveState, claims DetailClaims) []ActionB
 	switch {
 	case !claims.AllowCancel:
 		cancelBtn.Disabled = true
-		cancelBtn.Reason = "当前权限不允许取消该 step"
+		cancelBtn.Reason = claims.CancelReason
+		if cancelBtn.Reason == "" {
+			cancelBtn.Reason = "当前权限不允许取消该 step"
+		}
 	case !ownsStep:
 		cancelBtn.Disabled = true
 		cancelBtn.Reason = "目标 step 不属于当前成员"
@@ -215,7 +228,10 @@ func AvailableDetailActions(live DetailLiveState, claims DetailClaims) []ActionB
 	}
 	if !claims.AllowRetry {
 		retryBtn.Disabled = true
-		retryBtn.Reason = "当前权限不允许重试该 step"
+		retryBtn.Reason = claims.RetryReason
+		if retryBtn.Reason == "" {
+			retryBtn.Reason = "当前权限不允许重试该 step"
+		}
 	} else if ok, why := takeoverAllowed(); !ok {
 		retryBtn.Disabled = true
 		retryBtn.Reason = why
@@ -227,7 +243,10 @@ func AvailableDetailActions(live DetailLiveState, claims DetailClaims) []ActionB
 	}
 	if !claims.AllowRework {
 		reworkBtn.Disabled = true
-		reworkBtn.Reason = "当前权限不允许打回该 step"
+		reworkBtn.Reason = claims.ReworkReason
+		if reworkBtn.Reason == "" {
+			reworkBtn.Reason = "当前权限不允许打回该 step"
+		}
 	} else if ok, why := takeoverAllowed(); !ok {
 		reworkBtn.Disabled = true
 		reworkBtn.Reason = why

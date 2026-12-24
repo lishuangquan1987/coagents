@@ -24,7 +24,11 @@ import (
 
 // 在桌面/CLI 与 Task 11 internal/engine 对接前，本地 M1Engine 由 LocalEngine 提供；
 // 对接真实 Engine 时只需把同一个实现注入 NewController，无需改 UI 状态逻辑。
-var _ M1Engine = (*LocalEngine)(nil)
+var (
+	_ M1Engine             = (*LocalEngine)(nil)
+	_ m3LiveDetailProvider = (*LocalEngine)(nil)
+	_ M3PromptSource       = (*LocalEngine)(nil)
+)
 
 // LocalEngineOptions 配置桌面与 CLI 共用的本地 M1 服务适配层。
 // 它不实现跨角色调度或事务恢复（那是 internal/engine 的职责，Task 11 接入时
@@ -483,7 +487,7 @@ func (e *LocalEngine) Submit(cmd Command) error {
 	case "submit-input", "start":
 		return e.startRun(cmd)
 	case "cancel":
-		return e.cancelRun(cmd.SessionID)
+		return e.cancelRun(cmd)
 	case "skip-scan":
 		// Controller 的 SkipScan 传入当前 View 的 Epoch；本地扫描在 epochKnown 前用本地句柄跳过，
 		// 若 cmd.Epoch 与引擎侧 Epoch 不一致但当前仍在 Scanning，同样跳过当前在途批次，避免竞态点空。
@@ -595,8 +599,9 @@ func (e *LocalEngine) pickDriverLocked(s *localSession) (string, string, agent.C
 }
 
 func (e *LocalEngine) startRun(cmd Command) error {
-	prompt := strings.TrimSpace(cmd.Text)
-	if prompt == "" {
+	// 原文即真实 prompt：发给驱动与落盘归档的是同一份字节，不裁剪首尾空白，保证复制结果与实际运行一致。
+	rawPrompt := cmd.Text
+	if strings.TrimSpace(rawPrompt) == "" {
 		return errors.New("输入内容为空")
 	}
 	// I4 fail-closed：写域准入门未配置/不可用时拒绝启动驱动轮次，
@@ -669,6 +674,23 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	backendID := s.proj.BackendSessID
 	useResume := backendID != "" && caps.Resume && cmd.Mode != "new"
 
+	// ACP 桥接启动命令必须在任何副作用（prompt 归档、驱动对象缓存）之前确定；缺失时保持草稿可改。
+	var acpArgv []string
+	if driverID != dsh.Name {
+		acpArgv, _ = e.buildACPCommandLocked(driverID)
+		if len(acpArgv) == 0 {
+			e.mu.Unlock()
+			return fmt.Errorf("未配置驱动 %s 的 ACP 桥接启动命令（可在实例 Bridge 字段指定桥接可执行路径、设 COAGENTS_ACP_COMMAND 或使用受管桥接目录），首条输入未生效且规则未冻结", driverID)
+		}
+	}
+
+	runID := fmt.Sprintf("run-%s-%d", sid, time.Now().UnixNano())
+	// prompt 归档先于驱动对象构造/缓存：归档失败时本次运行不启动，也不留下驱动缓存等副作用。
+	if err := e.writeRunPrompt(runID, rawPrompt); err != nil {
+		e.mu.Unlock()
+		return fmt.Errorf("持久化 prompt 原文失败，未启动运行: %w", err)
+	}
+
 	// 构造运行驱动对象与启动参数：任一失败都在设置 Frozen=true 之前返回，保持草稿可改。
 	var drv agent.Agent
 	var dshDrv *dsh.Driver
@@ -679,11 +701,6 @@ func (e *LocalEngine) startRun(cmd Command) error {
 		dshDrv = dsh.NewDriver(dsh.Config{EntryPath: driverPath, PermissionModes: pm, VerifiedManifest: cert})
 		drv = dshDrv
 	} else {
-		acpArgv, _ := e.buildACPCommandLocked(driverID)
-		if len(acpArgv) == 0 {
-			e.mu.Unlock()
-			return fmt.Errorf("未配置驱动 %s 的 ACP 桥接启动命令（可在实例 Bridge 字段指定桥接可执行路径、设 COAGENTS_ACP_COMMAND 或使用受管桥接目录），首条输入未生效且规则未冻结", driverID)
-		}
 		// 同一 UI 会话固定复用同一个 *acp.Driver 实例，保留其内部 sessions(cwd) 映射。
 		if s.acp == nil || s.driverID != driverID {
 			s.acp = e.cachedACPDriverLocked(sid, driverID, acpArgv)
@@ -699,7 +716,6 @@ func (e *LocalEngine) startRun(cmd Command) error {
 		s.proj.Frozen = true
 		s.proj.FrozenSummary = fmt.Sprintf("默认角色 %s · 驱动 %s · 模型 %s（启动后规则只读冻结）", roleID, driverID, modelLabel(model))
 	}
-	runID := fmt.Sprintf("run-%s-%d", sid, time.Now().UnixNano())
 	s.proj.Run = &RunProjection{
 		RunID: runID, Status: "running", Model: modelLabel(model), Driver: driverID, DriverID: driverID,
 		Caps: caps,
@@ -725,7 +741,7 @@ func (e *LocalEngine) startRun(cmd Command) error {
 		m1WriteKeys.Keys = []agent.DomainKey{{Kind: "repo", Identity: repoIdentity}}
 	}
 	req := agent.Request{
-		SessionID: "", MemberID: roleID, Cwd: s.proj.Dir, Prompt: prompt,
+		SessionID: "", MemberID: roleID, Cwd: s.proj.Dir, Prompt: rawPrompt,
 		Role: roleSpec, Model: model, Approval: roleSpec.Approval, Sandbox: roleSpec.Sandbox,
 		Gate: e.gate, RunID: runID, RepoIdentity: repoIdentity,
 		Plan: agent.ActionPlan{
@@ -955,8 +971,19 @@ func (e *LocalEngine) writeSessionToListLocked(s *localSession) {
 	}
 }
 
-func (e *LocalEngine) cancelRun(sessionID string) error {
+// cancelRun 原子校验期望 run 与运行态后才发出取消请求：只有当前 run 仍为 running 才转 cancelling，
+// 已完成/失败/已取消/已在取消中的 run 一律拒绝且投影不变。Fields["runId"] 是点击瞬间看到的 run，
+// 校验与状态迁移在同一把锁内完成，避免 run 已切换后误取消新 run。
+func (e *LocalEngine) cancelRun(cmd Command) error {
+	expectedRunID := ""
+	if cmd.Fields != nil {
+		expectedRunID = cmd.Fields["runId"]
+	}
+	if expectedRunID == "" {
+		return errors.New("取消命令缺少期望 runId，拒绝发送")
+	}
 	e.mu.Lock()
+	sessionID := cmd.SessionID
 	if sessionID == "" {
 		sessionID = e.proj.ActiveSessionID
 	}
@@ -965,15 +992,25 @@ func (e *LocalEngine) cancelRun(sessionID string) error {
 		e.mu.Unlock()
 		return ErrNoSession
 	}
+	r := s.proj.Run
+	if r == nil {
+		e.mu.Unlock()
+		return errors.New("当前会话没有正在运行的任务，未发送取消")
+	}
+	if r.RunID != expectedRunID {
+		e.mu.Unlock()
+		return fmt.Errorf("run 已变化（期望 %s，当前 %s），未发送取消", expectedRunID, r.RunID)
+	}
+	if r.Status != "running" {
+		e.mu.Unlock()
+		return fmt.Errorf("run %s 当前状态为 %s（非运行中），未发送取消", r.RunID, r.Status)
+	}
 	cancel := s.cancel
 	backendID := s.proj.BackendSessID
-	runID := ""
-	if s.proj.Run != nil {
-		runID = s.proj.Run.RunID
-		s.proj.Run.Status = "cancelling"
-		s.proj.Run.StopEvidence = "cancel-request-sent"
-		e.writeSessionToListLocked(s)
-	}
+	runID := r.RunID
+	r.Status = "cancelling"
+	r.StopEvidence = "cancel-request-sent"
+	e.writeSessionToListLocked(s)
 	acpDrv := s.acp
 	e.mu.Unlock()
 
@@ -1281,37 +1318,147 @@ func (e *LocalEngine) Projection() Projection {
 	return p
 }
 
+const (
+	localStepRetryUnsupportedReason  = "当前本地适配层未提供可用的 step 重试能力（不会伪造已重试）"
+	localStepReworkUnsupportedReason = "当前本地适配层未提供可用的 step 打回能力（不会伪造已打回）"
+)
+
+// safeRunID 只接受单一路径分量形态的 runID，避免归档路径被 ../ 或盘符/分隔符带出 runs 目录。
+func safeRunID(runID string) bool {
+	if runID == "" || runID == "." || runID == ".." {
+		return false
+	}
+	for _, r := range runID {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (e *LocalEngine) promptPath(runID string) (string, bool) {
+	if !safeRunID(runID) {
+		return "", false
+	}
+	return filepath.Join(e.globalDir, "runs", runID, "prompt.txt"), true
+}
+
+// writeRunPrompt 把真实 prompt 原文逐字节原子写入 <GlobalDir>/runs/<runID>/prompt.txt（0600）。
+func (e *LocalEngine) writeRunPrompt(runID, prompt string) error {
+	path, ok := e.promptPath(runID)
+	if !ok {
+		return fmt.Errorf("非法的 runID %q", runID)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("创建 prompt 归档目录: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".prompt-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建 prompt 临时文件: %w", err)
+	}
+	tmpName := tmp.Name()
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("设置 prompt 文件权限: %w", err)
+	}
+	if _, err := tmp.WriteString(prompt); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("写入 prompt 原文: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("同步 prompt 文件: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭 prompt 文件: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("落盘 prompt 原文: %w", err)
+	}
+	removeTmp = false
+	return nil
+}
+
+// M3RunPrompt 逐字节读取该 run 启动时持久化的 prompt 原文（不裁剪、不重新拼接上下文），供 M3 复制动作使用。
+// 归档不存在、不可读或 runID 非法时返回 ("", false)。
+func (e *LocalEngine) M3RunPrompt(runID string) (string, bool) {
+	path, ok := e.promptPath(runID)
+	if !ok {
+		return "", false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+// localRunHasMember 校验 memberID 是否属于该本地 run：LocalEngine 单成员轮次的成员即会话冻结角色 role，
+// 引擎气泡使用的成员标识是 role+"."+role；其它伪成员不返回 live，避免伪造的 member 打开/取消他人详情。
+func localRunHasMember(sess SessionProjection, memberID string) bool {
+	role := sess.DefaultRole
+	if role == "" || memberID == "" {
+		return false
+	}
+	return memberID == role || memberID == role+"."+role
+}
+
 // M3SessionDetail 为 M3 成员详情提供 LocalEngine 当前会话运行成员的只读快照、
 // 可用动作 claims 与真实事件条目；纯只读，不启动模型或修改会话状态。
+// runID 非空时必须精确命中对应 run，且 memberID 必须属于该 run；绝不退回活动会话或伪成员冒充路由目标。
 func (e *LocalEngine) M3SessionDetail(runID, memberID string) (DetailLiveState, DetailClaims, []DetailItemView) {
 	p := e.Projection()
 	var sess SessionProjection
 	ok := false
-	for _, s := range p.Sessions {
-		if s.Run != nil && s.Run.RunID == runID {
-			sess, ok = s, true
-			break
+	if runID != "" {
+		for _, s := range p.Sessions {
+			if s.Run != nil && s.Run.RunID == runID {
+				sess, ok = s, true
+				break
+			}
+		}
+		if !ok {
+			return DetailLiveState{}, DetailClaims{}, nil
+		}
+	} else {
+		sess, ok = findSessionProjection(p, p.ActiveSessionID)
+		if !ok {
+			return DetailLiveState{}, DetailClaims{}, nil
 		}
 	}
-	if !ok {
-		sess, ok = findSessionProjection(p, p.ActiveSessionID)
-	}
-	if !ok || sess.Run == nil {
+	if sess.Run == nil || !localRunHasMember(sess, memberID) {
 		return DetailLiveState{}, DetailClaims{}, nil
 	}
 	r := sess.Run
+	_, promptStored := e.M3RunPrompt(r.RunID)
 	live := DetailLiveState{
-		RunID: r.RunID, MemberID: memberID, StepID: runID + ":" + memberID, StepMemberID: memberID,
-		Status: r.Status, PromptStored: true,
+		RunID: r.RunID, MemberID: memberID, StepID: r.RunID + ":" + memberID, StepMemberID: memberID,
+		Status: r.Status, PromptStored: promptStored, HasPromptRef: promptStored,
 		ProcessTreeReaped: r.ProcessTreeReaped, ClosedOutputs: r.OutputsClosed,
 		ToolsStopped: r.ToolsStopped, EffectsStopped: r.EffectsStopped,
 		CancelRequested: r.Status == "cancelling" || r.StopEvidence != "",
 		Caps:            r.Caps,
 		Meta:            DetailMetaView{Cwd: sess.Dir, WorkPackage: memberID},
 	}
+	// 本地 M1 适配层只有取消能力；step 重试/打回没有真实执行路径，claims 必须如实拒绝并说明原因，
+	// 不因 Caps.Resume 或停止证据齐全就放出可点击的空操作。
 	claims := DetailClaims{
-		AllowViewPrompt: true, AllowCancel: true,
-		AllowRetry: r.Caps.Resume, AllowRework: r.Caps.Resume, Caps: r.Caps,
+		AllowViewPrompt: true,
+		AllowCancel:     true,
+		AllowRetry:      false,
+		RetryReason:     localStepRetryUnsupportedReason,
+		AllowRework:     false,
+		ReworkReason:    localStepReworkUnsupportedReason,
+		Caps:            r.Caps,
 	}
 	items := make([]DetailItemView, 0, len(r.Events))
 	for _, ev := range r.Events {

@@ -33,6 +33,18 @@ func (f *m3FakeEngine) Submit(cmd Command) error {
 
 func (f *m3FakeEngine) Projection() Projection { return f.proj }
 
+// m3ActionCapableFake 在 m3FakeEngine 上显式实现 M3PromptSource 与 M3StepActionEngine：
+// 手工注入 enabled claims 的投影层测试必须由真正声明能力的引擎承载，否则控制器会按诚实语义禁用相关按钮。
+type m3ActionCapableFake struct {
+	*m3FakeEngine
+}
+
+func (f *m3ActionCapableFake) M3RunPrompt(runID string) (string, bool) {
+	return "prompt for " + runID, true
+}
+
+func (f *m3ActionCapableFake) SubmitDetailAction(cmd DetailCommand) error { return nil }
+
 func TestM3ChatViewRendersFullLeadAndSummaryBubbles(t *testing.T) {
 	eng := &m3FakeEngine{}
 	c := NewM3Controller(eng)
@@ -167,7 +179,7 @@ func TestM3AvatarAndBubbleClickOpenMemberScopedDetail(t *testing.T) {
 }
 
 func TestM3ActionButtonsBindFrozenAndStopEvidence(t *testing.T) {
-	eng := &m3FakeEngine{proj: Projection{
+	eng := &m3ActionCapableFake{m3FakeEngine: &m3FakeEngine{proj: Projection{
 		ActiveSessionID: "s1",
 		RoleTemplates: []RoleTemplateSummary{
 			{ID: "analyst", Enabled: true},
@@ -177,7 +189,7 @@ func TestM3ActionButtonsBindFrozenAndStopEvidence(t *testing.T) {
 			ID: "s1", Dir: `E:\repo`, Frozen: false, DefaultRole: "analyst", Model: "m-old", DriverID: "d1",
 			Run: &RunProjection{RunID: "run-1", Status: "cancelling", OutputsClosed: true, StopEvidence: "cancel-sent"},
 		}},
-	}}
+	}}}
 	c := NewM3Controller(eng)
 	v := c.View()
 	if v.Frozen || !v.CanEditSelectors {

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/lishuangquan1987/mygo-antdesign/v2/ant"
 )
@@ -589,6 +591,14 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	if in.DetailNextPage == nil {
 		in.DetailNextPage = func() { c.SetDetailPage(c.View().DetailView.Page + 1) }
 	}
+	if in.DetailAction == nil {
+		// 默认桌面装配：复制 prompt 真实写入系统剪贴板；普通测试不会调用到本函数。
+		c.ensureClipboard(mygoClipboardWriter)
+		in.DetailAction = func(actionID string) { _ = c.DetailAction(actionID) }
+	}
+	if in.RunAction == nil {
+		in.RunAction = func(actionID string) { _ = c.RunAction(actionID) }
+	}
 	if in.SetDraftInput == nil {
 		in.SetDraftInput = c.SetDraftInput
 	}
@@ -596,9 +606,28 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 		in.SubmitInput = func(text string) bool { return c.SubmitInput(text) == nil }
 	}
 	if in.Cancel == nil {
-		in.Cancel = func() { _ = c.Cancel() }
+		// 底栏取消与运行页按钮走同一 RunAction 校验：非 running/无按钮状态时拒绝且不发送 cancel 命令。
+		in.Cancel = func() { _ = c.RunAction(DetailActionCancel) }
 	}
 	return in
+}
+
+// mygoClipboardWriter 把文本写入系统剪贴板并返回真实写入错误。
+// 仅由 defaultM3Actions 在真实桌面装配中注入；普通测试不会执行到这里，也不会触碰真实剪贴板。
+// mygo 剪贴板在应用未就绪时会 panic；若在非主线程的未就绪测试里调用 onMain 会永久排队阻塞，所以先检查
+// App.IsReady()，未就绪立即返回 error，不进入剪贴板 API；recover 仅作兜底。
+// 系统剪贴板是平台文本通道，不是 prompt 原字节归档：Windows CF_UNICODETEXT 等平台约定可能规范化行尾
+// （如 CRLF），读回字节不保证与 prompt 归档逐字节一致；原字节以 prompt.txt 为准，驱动输入也使用同一原文。
+func mygoClipboardWriter(text string) (err error) {
+	if !mygo.App.IsReady() {
+		return errors.New("系统剪贴板不可用：mygo 应用尚未就绪（只能在桌面主循环启动后写入）")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("系统剪贴板当前不可用: %v", r)
+		}
+	}()
+	return mygo.Clipboard.Write(transfer.TextData(text))
 }
 
 func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, rev *ui.Signal[int]) {
@@ -754,11 +783,25 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							}
 						}
 					}))
-					ant.Button("取消运行", ant.Danger(), ant.OnClick(func() {
-						if actions.Cancel != nil {
-							actions.Cancel()
+					ui.Dynamic(func() {
+						v := snapshot()
+						btn, ok := detailActionButton(v.Buttons, DetailActionCancel)
+						disabled := !ok || btn.Disabled
+						reason := btn.Reason
+						if !ok {
+							reason = "当前没有正在运行的任务，未发送取消"
 						}
-					}))
+						ant.Button("取消运行", ant.Danger(), ant.Disabled(disabled), ant.OnClick(func() {
+							if actions.RunAction != nil {
+								actions.RunAction(DetailActionCancel)
+							} else if actions.Cancel != nil {
+								actions.Cancel()
+							}
+						}))
+						if disabled && reason != "" {
+							ant.Paragraph("取消运行禁用："+reason, ant.TextSecondary())
+						}
+					})
 				})
 			})
 		})

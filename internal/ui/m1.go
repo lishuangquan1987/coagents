@@ -737,18 +737,24 @@ func (c *Controller) ContinueRun(text string) error {
 	})
 }
 
-// Cancel 请求取消当前会话运行；停止是否证实完全看 Engine 投影中的停止事实。
+// Cancel 请求取消当前会话正在运行的 run；非 running（已完成/失败/已取消/已在取消中）一律拒绝且不发命令。
+// Fields["runId"] 把点击瞬间看到的 run 带给引擎，由引擎在锁内原子校验，避免 run 切换后误取消新 run。
+// 停止是否证实完全看 Engine 投影中的停止事实。
 func (c *Controller) Cancel() error {
 	p := c.eng.Projection()
 	sid := c.currentSessionID()
 	if sid == "" {
 		return c.recordError(ErrNoSession)
 	}
-	runID := ""
-	if s, ok := findSessionProjection(p, sid); ok && s.Run != nil {
-		runID = s.Run.RunID
+	sess, ok := findSessionProjection(p, sid)
+	if !ok || sess.Run == nil {
+		return c.recordError(errors.New("当前会话没有正在运行的任务，未发送取消"))
 	}
-	if err := c.SendCommand(Command{Kind: "cancel", SessionID: sid}); err != nil {
+	if sess.Run.Status != "running" {
+		return c.recordError(fmt.Errorf("当前运行状态为 %s（非正在运行），未发送取消", sess.Run.Status))
+	}
+	runID := sess.Run.RunID
+	if err := c.SendCommand(Command{Kind: "cancel", SessionID: sid, Fields: map[string]string{"runId": runID}}); err != nil {
 		return err
 	}
 	c.mu.Lock()
