@@ -138,7 +138,7 @@ func TestReadCachesHitOnUnchangedStateAndInvalidateOnFileChanges(t *testing.T) {
 	if _, err := st.SealPrompt(runID, "step-cache", []byte(rawPrompt), nil); err != nil {
 		t.Fatalf("seal prompt fixture: %v", err)
 	}
-	wantPromptsSig, ok := promptsDirSignature(promptDir)
+	wantPromptsSig, ok := dirEntriesSignature(promptDir)
 	if !ok || wantPromptsSig == oldPromptsSig {
 		t.Fatalf("新增 prompt 文件后 prompts 目录签名必须变化：old=%q new=%q ok=%v", oldPromptsSig, wantPromptsSig, ok)
 	}
@@ -182,14 +182,14 @@ func TestStatAndPromptsDirSignaturesTrackFileChanges(t *testing.T) {
 	}
 
 	prompts := filepath.Join(dir, "prompts")
-	s0, ok := promptsDirSignature(prompts)
+	s0, ok := dirEntriesSignature(prompts)
 	if !ok || s0 != "missing" {
 		t.Fatalf("不存在 prompts 目录应编码为 missing：%q ok=%v", s0, ok)
 	}
 	if err := os.MkdirAll(prompts, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s1, ok := promptsDirSignature(prompts)
+	s1, ok := dirEntriesSignature(prompts)
 	if !ok || s1 == s0 {
 		t.Fatalf("新增 prompts 目录应改变签名：%q", s1)
 	}
@@ -197,21 +197,21 @@ func TestStatAndPromptsDirSignaturesTrackFileChanges(t *testing.T) {
 	if err := os.WriteFile(pf, []byte("v1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s2, ok := promptsDirSignature(prompts)
+	s2, ok := dirEntriesSignature(prompts)
 	if !ok || s2 == s1 || !strings.Contains(s2, "step-a.txt") {
 		t.Fatalf("新增 prompt 文件应改变签名并列出文件名：%q", s2)
 	}
 	if err := os.WriteFile(pf, []byte("replaced-prompt-content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s3, ok := promptsDirSignature(prompts)
+	s3, ok := dirEntriesSignature(prompts)
 	if !ok || s3 == s2 || !strings.Contains(s3, "step-a.txt") {
 		t.Fatalf("替换 prompt 文件应改变签名：before=%q after=%q", s2, s3)
 	}
 	if err := os.Remove(pf); err != nil {
 		t.Fatal(err)
 	}
-	s4, ok := promptsDirSignature(prompts)
+	s4, ok := dirEntriesSignature(prompts)
 	if !ok || s4 == s3 || strings.Contains(s4, "step-a.txt") {
 		t.Fatalf("删除 prompt 文件应改变签名并移除条目：%q", s4)
 	}

@@ -1,4 +1,4 @@
-// Package workbench 是真实 internal/engine 到桌面 M3 只读投影的适配层（P1a 只读投影 + P1b 读侧）。
+// Package workbench 是真实 internal/engine 到桌面 M3 的适配层（P1a 只读投影 + P1b 读侧 + P2 控制面/命令桥）。
 //
 // 定位：把由真实 *engine.Engine 公开命令创建并持久化的会话/run 只读映射为 ui.Projection，
 // 并实现 ui 的可选只读提供者：
@@ -7,8 +7,18 @@
 //   - M3StepPrompt：由 DetailReader.CopyPrompt 按 step 逐字节读取 sealed prompt 原件；
 //   - M3SessionDetail：兼容 P1a 的成员范围详情（合成 stepID 路由标记，读取该成员全部 step 事件）。
 //
-// 它不是默认生产后端：桌面/CLI 运行路径仍由 ui.LocalEngine 提供；本包仍是只读读侧，不接写命令、
-// 控制面与 step 动作，所有 Submit 一律返回 ErrCommandNotWired。
+// P2 起新增本地控制面与命令映射：
+//   - 本地草稿（open-workspace/new-session 创建，set-default-role/model/driver 仅在未冻结时可改，
+//     close-draft 标记关闭）只保存在 Backend 内存，不写入 Engine store/runs；首次有效输入才按
+//     roles.LoadAll+roles.Freeze 构建 FrozenRules 并调用 Engine session.start 冻结会话与首个 step；
+//   - 已冻结、空闲且默认成员为只读的会话可经 session.continue 续聊（运行中不排队/不续聊）；
+//   - cancel 把 run 内 queued/running/cancelling 步骤逐个映射为 step.cancel；其余写命令仍未接线，
+//     返回 ErrCommandNotWired；
+//   - RoleTemplates 来自 roles.LoadAll(globalDir, dir) 的真实磁盘加载（按 dir + 目录签名缓存）。
+//
+// 它不是默认生产后端：桌面/CLI 运行路径仍由 ui.LocalEngine 提供；P2 尚未接真实驱动（Runner 由构造
+// Engine 的调用方提供）与 cmd 装配。草稿/工作区/最近目录只存在内存，重启不保留；命令 ID 确定性生成，
+// 由 Engine 幂等账本与版本号保证重放语义。
 //
 // 所有权：Backend 不拥有 Engine，也不关闭 Engine；调用方负责在退出时调用 eng.Close()。
 // Backend 自身没有常驻文件句柄；每次只读查询都重新读取 Engine 最新投影，并按 ep.Version + 相关文件
@@ -27,23 +37,28 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"coagents/internal/agent"
 	"coagents/internal/engine"
 	"coagents/internal/ui"
 )
 
-// ErrCommandNotWired 表示 workbench 只读切片（P1a/P1b 读侧）尚未把 UI 命令接到真实 Engine：
-// 所有 Submit 调用都以包装此错误的错误拒绝，且不修改任何状态。
+// ErrCommandNotWired 表示该 UI 命令在 P2 workbench 尚未接线到真实 Engine（retry/rework/set-rules/
+// update-rules/rescan/skip-scan/add-manual/install-bridge 与未知 Kind）：Submit 返回包装此错误的
+// 错误，且不修改 Engine 与本地控制面状态。已接线命令见 Backend.Submit。
 var ErrCommandNotWired = errors.New("workbench: command not wired to engine yet")
 
-// 详情 live/claims 的只读原因：只读适配不开放写动作，也不把「未接线」伪装成「当前无权」。
+// 详情 live/claims 的禁用原因：只对 running 的真实 step 开放取消；其余动作/路由明确说明未接线或
+// 状态不适用，不把「未接线」伪装成「当前无权」。
 const (
 	detailPromptScopeReason    = "成员范围详情没有单一真实 step，不能按 step 复制 sealed prompt"
 	detailPromptReadOnlyReason = "P1a 兼容成员范围详情未指定真实 step，只读适配不开放 run 级 prompt 复制"
-	detailCancelReadOnlyReason = "只读适配（P1b 读侧）：Submit 一律返回 ErrCommandNotWired，取消动作未接线"
-	detailRetryReadOnlyReason  = "只读适配（P1b 读侧）：未实现 M3StepActionEngine，step 重试未接线"
-	detailReworkReadOnlyReason = "只读适配（P1b 读侧）：未实现 M3StepActionEngine，step 打回未接线"
+	detailCancelReadOnlyReason = "成员范围详情（P1a 兼容）没有单一真实 step，不能按 step 取消；请打开具体运行中步骤的详情再取消"
+	detailCancelMemberScope    = "成员范围详情没有单一真实 step，不能在 step 级取消；请打开具体运行中步骤的详情再取消"
+	detailCancelNotRunningFmt  = "仅运行中的真实 step 可取消（当前 step 状态为 %s）"
+	detailRetryReadOnlyReason  = "P2 尚未接线详情重试命令（未实现 M3StepActionEngine），重试不可用"
+	detailReworkReadOnlyReason = "P2 尚未接线详情打回命令（未实现 M3StepActionEngine），打回不可用"
 )
 
 // 编译期确认 Backend 满足 ui 的 M1Engine 与所有只读可选提供者；P1a 的旧接口
@@ -58,12 +73,37 @@ var (
 	} = (*Backend)(nil)
 )
 
-// Backend 是真实 engine.Engine 的只读 M1/M3 适配器（P1a 投影 + P1b 读侧）：投影/详情/feed/prompt 只读映射，Submit 一律拒绝。
+// Backend 是真实 engine.Engine 的 M1/M3 适配器（P1a 投影 + P1b 读侧 + P2 控制面/命令桥）：
+// 投影/详情/feed/prompt 只读映射；Submit 把已接线的控制面命令与首条/续聊/取消映射到 Engine。
 // 它不拥有 Engine，也不关闭 Engine；调用方负责 eng.Close()。
 type Backend struct {
 	eng        *engine.Engine
 	storeRoot  string
 	detailOpts []engine.DetailOption
+	// globalDir 是角色模板用户目录（~/.coagents，空=仅内置与工作区覆盖）；missionRef 供 session.start
+	// 使用（空=Engine 配置默认）；discovery 是 option 注入的初始发现投影（深拷贝保存/返回）。
+	globalDir  string
+	missionRef string
+	discovery  ui.DiscoveryProjection
+
+	// submitMu 串行化 Submit：同一时刻只有一个命令在解析、调用 Engine 与更新本地控制面状态，
+	// 避免并发提交同一草稿重复冻结，或本地状态与 Engine 事实交错。
+	submitMu sync.Mutex
+	// attemptSeq 为「缓存失败重放」提供进程内单调的 attempt 序号（须与纳秒时间戳一起使用，避免跨进程
+	// 重启复用同一 ledger ID）；只在检测到 res.Duplicate && !res.Accepted && err==nil 时递增使用。
+	attemptSeq atomic.Uint64
+	// mu 保护本地控制面状态（workspaces/recent/drafts/activeID/lastWarning）；这些事实不写入 Engine。
+	mu          sync.Mutex
+	workspaces  []string
+	recent      []string
+	drafts      map[string]*draftSession
+	draftOrder  []string
+	activeID    string
+	lastWarning string
+	// roleCacheMu 保护按工作区目录缓存的角色模板摘要（键为 dir；条目带目录签名，磁盘变化即重载）。
+	roleCacheMu sync.Mutex
+	roleCache   map[string]roleCatalogCacheEntry
+
 	// cacheMu 保护以下单值只读缓存；缓存键包含 Engine 投影版本与真实文件 stat（大小/修改时间/存在性），
 	// 命中时返回深拷贝，调用方修改返回值不会污染缓存。读/解析失败的结果不缓存。
 	cacheMu         sync.Mutex
@@ -123,9 +163,10 @@ func statSignature(path string) (sig string, ok bool) {
 	return fmt.Sprintf("file:%d:%d", info.Size(), info.ModTime().UnixNano()), true
 }
 
-// promptsDirSignature 把 prompts 目录下全部条目的名称、大小与修改时间编码为签名（ReadDir 已按名称排序）；
-// 目录不存在编码为 missing。任一读取/Info 失败返回 ok=false，绕过缓存。
-func promptsDirSignature(dir string) (sig string, ok bool) {
+// dirEntriesSignature 把目录下全部条目的名称、大小与修改时间编码为签名（ReadDir 已按名称排序）；
+// 目录不存在编码为 missing。任一读取/Info 失败返回 ok=false，绕过缓存。它用于 prompts 目录与角色模板
+// 目录的轻量变化检测（只 stat/ReadDir，不解析模板内容）。
+func dirEntriesSignature(dir string) (sig string, ok bool) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return "missing", true
@@ -172,9 +213,13 @@ func cloneDetailItems(in []ui.DetailItemView) []ui.DetailItemView {
 
 type backendOptions struct {
 	detailOpts []engine.DetailOption
+	globalDir  string
+	workspaces []string
+	discovery  ui.DiscoveryProjection
+	missionRef string
 }
 
-// Option 配置 Backend 的可选只读依赖；目前仅用于透传详情读取器选项。
+// Option 配置 Backend 的可选依赖与本地控制面初值。
 type Option func(*backendOptions)
 
 // WithDetailOptions 把 engine.NewDetailReader 的只读选项（如测试用 engine.DetailWithModelCaller 计数探针）
@@ -185,7 +230,30 @@ func WithDetailOptions(opts ...engine.DetailOption) Option {
 	}
 }
 
-// New 创建绑定真实 Engine 的只读 Backend。eng 不能为 nil；storeRoot 是 Engine 的数据根
+// WithGlobalDir 设置角色模板的用户目录（如 ~/.coagents）；留空时只读内置模板与工作区覆盖
+// （<dir>/.coagents/roles）。它只影响 RoleTemplates 与 session.start 的 FrozenRules 构建。
+func WithGlobalDir(dir string) Option {
+	return func(o *backendOptions) { o.globalDir = dir }
+}
+
+// WithWorkspaces 设置本地控制面的初始工作区列表：去除空白/重复并 Clean，RecentWorkspaces 以同序
+// 初始化（首个视为最近）；之后 open-workspace 会把路径追加进 Workspaces 并移到 Recent 最前。
+func WithWorkspaces(paths ...string) Option {
+	return func(o *backendOptions) { o.workspaces = append(o.workspaces, paths...) }
+}
+
+// WithDiscovery 注入初始发现投影（默认零值）；Backend 保存并返回其深拷贝，不与调用方共享切片。
+func WithDiscovery(d ui.DiscoveryProjection) Option {
+	return func(o *backendOptions) { o.discovery = d }
+}
+
+// WithMissionRef 设置 session.start 使用的 MissionRef（空表示沿用 Engine 配置默认）。P2 不接真实
+// 驱动，但该引用决定 Engine 的 mission 分支/worktree 上下文，显式传入以保持行为可测。
+func WithMissionRef(ref string) Option {
+	return func(o *backendOptions) { o.missionRef = ref }
+}
+
+// New 创建绑定真实 Engine 的 Backend。eng 不能为 nil；storeRoot 是 Engine 的数据根
 // （必须与 eng.Store().Root() 相同，详情读取器据此读取 runs/<runID>/events.jsonl）。New 不修改
 // Engine，也不接管其所有权；调用方负责 eng.Close()。
 func New(eng *engine.Engine, storeRoot string, opts ...Option) (*Backend, error) {
@@ -207,21 +275,61 @@ func New(eng *engine.Engine, storeRoot string, opts ...Option) (*Backend, error)
 			opt(&o)
 		}
 	}
-	return &Backend{eng: eng, storeRoot: root, detailOpts: o.detailOpts}, nil
+	workspaces := normalizeWorkspacePaths(o.workspaces)
+	return &Backend{
+		eng: eng, storeRoot: root, detailOpts: o.detailOpts,
+		globalDir: cleanOptionalDir(o.globalDir), missionRef: strings.TrimSpace(o.missionRef),
+		discovery:  cloneDiscovery(o.discovery),
+		workspaces: workspaces, recent: append([]string(nil), workspaces...),
+		drafts: map[string]*draftSession{}, roleCache: map[string]roleCatalogCacheEntry{},
+	}, nil
 }
 
 // Engine 返回 Backend 绑定的真实 Engine；所有权仍归调用方，Backend 不关闭它。
 func (b *Backend) Engine() *engine.Engine { return b.eng }
 
-// Submit 实现 ui.M1Engine，但 workbench 是只读切片：一律返回包装 ErrCommandNotWired 的错误（携带
-// cmd.Kind），不调用 Engine、不修改任何状态。P1b 只接读侧，命令映射与控制面仍未接线。
+// Submit 实现 ui.M1Engine，把 P2 已接线的命令映射到真实 Engine（submit-input/start → session.start/
+// session.continue，cancel → step.cancel）或本地控制面（open-workspace/new-session/set-default-role/
+// set-model/set-driver/close-draft）；其余命令（retry/rework/set-rules/update-rules/rescan/skip-scan/
+// add-manual/install-bridge/未知/空 Kind）返回包装 ErrCommandNotWired 的错误且不改任何状态。
+//
+// 所有已接线命令在同一把 submitMu 下串行执行；失败如实返回（Engine error、Accepted=false 的 Status/
+// Reason、写角色/运行中/空输入等本地拒绝），不伪装成功、不本地追加消息或伪造 Engine 事实。
 func (b *Backend) Submit(cmd ui.Command) error {
-	return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（只读适配，P1b 读侧）", ErrCommandNotWired, cmd.Kind)
+	switch cmd.Kind {
+	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver",
+		"close-draft", "submit-input", "start", "cancel":
+	default:
+		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
+	}
+	b.submitMu.Lock()
+	defer b.submitMu.Unlock()
+	switch cmd.Kind {
+	case "open-workspace":
+		return b.openWorkspace(cmd)
+	case "new-session":
+		return b.newSession(cmd)
+	case "set-default-role", "set-model", "set-driver":
+		return b.setDraftField(cmd)
+	case "close-draft":
+		return b.closeDraft(cmd)
+	case "submit-input", "start":
+		return b.submitInput(cmd)
+	case "cancel":
+		return b.cancelRun(cmd)
+	}
+	return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine", ErrCommandNotWired, cmd.Kind)
 }
 
-// Projection 实现 ui.M1Engine：每次从 eng.Projection() 读取最新事实并映射为 ui.Projection，
-// 不缓存旧事实。只映射 Engine 真实拥有的会话/run 事实；控制面字段（Workspaces/RecentWorkspaces/
-// RoleTemplates/Discovery/Notice）与群聊 feed 尚未接线，保持零值，不伪造。
+// Projection 实现 ui.M1Engine：每次从 eng.Projection() 读取最新 Engine 事实并映射为 ui.Projection，
+// 不缓存旧事实；再把本地控制面（草稿/工作区/最近目录/角色模板/告警）合并进同一快照：
+//   - Sessions：Engine 会话按 ID 排序在前，本地草稿按创建序在后（同一 ID 已冻结时不重复展示草稿）；
+//   - ActiveSessionID：本地 activeID 仍指向存在的草稿或 Engine 会话时优先，否则回退 Engine 活动会话；
+//   - Workspaces/RecentWorkspaces：仅来自本地内存状态（Recent 最近在前、去重）；
+//   - RoleTemplates：对 active 草稿/Engine 会话的 Dir（否则首个 workspace）真实调用 roles.LoadAll；
+//   - Discovery：返回 option 注入值的深拷贝；Notice：最近一次已接受命令的 Warnings（无则空）。
+//
+// 草稿的 Frozen=false/无 Run 是本地未冻结事实，不会写进 Engine；Engine 的会话/run 字段仍只来自真实投影。
 func (b *Backend) Projection() ui.Projection {
 	ep := b.eng.Projection()
 	ids := make([]string, 0, len(ep.Sessions))
@@ -230,13 +338,61 @@ func (b *Backend) Projection() ui.Projection {
 	}
 	sort.Strings(ids)
 
+	b.mu.Lock()
+	workspaces := append([]string(nil), b.workspaces...)
+	recent := append([]string(nil), b.recent...)
+	drafts := make([]draftSession, 0, len(b.draftOrder))
+	for _, id := range b.draftOrder {
+		if d := b.drafts[id]; d != nil {
+			drafts = append(drafts, *d)
+		}
+	}
+	active := b.localActiveLocked(ep)
+	warning := b.lastWarning
+	b.mu.Unlock()
+	if active == "" {
+		active = activeSessionID(ep, ids)
+	}
+
 	p := ui.Projection{
-		ActiveSessionID: activeSessionID(ep, ids),
-		Sessions:        make([]ui.SessionProjection, 0, len(ids)),
+		Workspaces:       workspaces,
+		RecentWorkspaces: recent,
+		ActiveSessionID:  active,
+		Sessions:         make([]ui.SessionProjection, 0, len(ids)+len(drafts)),
+		Discovery:        cloneDiscovery(b.discovery),
+		Notice:           warning,
 	}
 	for _, id := range ids {
 		p.Sessions = append(p.Sessions, mapSession(id, ep.Sessions[id], ep.Runs))
 	}
+	for _, d := range drafts {
+		if _, frozen := ep.Sessions[d.ID]; frozen {
+			// 同 ID 的 Engine 会话已是权威事实（上次启动已生效但草稿未及清理），不重复展示草稿。
+			continue
+		}
+		p.Sessions = append(p.Sessions, ui.SessionProjection{
+			ID: d.ID, Dir: d.Dir, Frozen: false, DefaultRole: d.DefaultRole,
+			Model: d.Model, DriverID: d.DriverID, Closed: d.Closed,
+		})
+	}
+
+	dir := ""
+	if active != "" {
+		if s, ok := ep.Sessions[active]; ok {
+			dir = s.Dir
+		} else {
+			for _, d := range drafts {
+				if d.ID == active {
+					dir = d.Dir
+					break
+				}
+			}
+		}
+	}
+	if dir == "" && len(workspaces) > 0 {
+		dir = workspaces[0]
+	}
+	p.RoleTemplates = b.roleCatalog(dir)
 	return p
 }
 
@@ -371,8 +527,10 @@ func (b *Backend) M3SessionDetail(runID, memberID string) (ui.DetailLiveState, u
 //   - items/total/hasMore 按 DetailReader.Detail 的过滤/分页结果；filter 非法或读取失败、JournalCorrupt=true 时
 //     返回空 items、total=0、hasMore=false（不把损坏日志前缀当完整结果）；page/pageSize 由 DetailReader 规范化。
 //   - 仅真实 step 的 PromptStored/HasPromptRef 由 DetailReader.CopyPrompt 成功与否决定；AllowViewPrompt 仅在
-//     真实 step 的 sealed prompt 可读时为 true。Cancel/Retry/Rework 仍为 false 并带只读未接线原因；
-//     PauseSupported/Caps 全 false；停止证明字段保守留零（不把未映射的 StopFacts 伪装为已证实）。只读、不调模型。
+//     真实 step 的 sealed prompt 可读时为 true。AllowCancel 仅在真实 step 状态为 running 时为 true 且
+//     CancelReason 为空（配合同一 step 的 cancel → step.cancel 映射）；其它状态/成员范围取消禁用并说明
+//     原因。Retry/Rework 仍为 false 并说明 P2 未接线；PauseSupported/Caps 全 false；停止证明字段保守
+//     留零（不把未映射的 StopFacts 伪装为已证实）。只读、不调模型。
 //
 // 只读缓存：每次先按最新投影校验 run/成员/step 归属（非法路由不会命中或写入缓存）；合法路由的缓存键
 // 包含查询参数、ep.Version、events.jsonl 与 meta.json 的 stat、prompts 目录全部条目（名称/大小/修改
@@ -408,7 +566,7 @@ func (b *Backend) M3StepDetail(runID, memberID, stepID, filter string, page, pag
 	runDir := b.eng.Store().RunDir(runID)
 	eventsSig, okEvents := statSignature(filepath.Join(runDir, "events.jsonl"))
 	metaSig, okMeta := statSignature(filepath.Join(runDir, "meta.json"))
-	promptsSig, okPrompts := promptsDirSignature(filepath.Join(runDir, "prompts"))
+	promptsSig, okPrompts := dirEntriesSignature(filepath.Join(runDir, "prompts"))
 	sigOK := okEvents && okMeta && okPrompts
 	key := stepDetailCacheKey{
 		runID: runID, memberID: memberID, stepID: stepID, filter: filter,
@@ -430,8 +588,9 @@ func (b *Backend) M3StepDetail(runID, memberID, stepID, filter string, page, pag
 	if err != nil {
 		resultCacheable = false
 		promptErr := fmt.Errorf("打开详情读取器: %w", err)
+		allowCancel := !memberScope && step != nil && step.Status == engine.StepRunning
 		return stepDetailLive(run, memberID, step, stepID, memberScope, false, engine.DetailMeta{}),
-			stepDetailClaims(memberScope, false, promptErr), []ui.DetailItemView{}, 0, false
+			stepDetailClaims(memberScope, false, promptErr, allowCancel, memberLiveStatus(step)), []ui.DetailItemView{}, 0, false
 	}
 	defer reader.Close()
 
@@ -461,7 +620,10 @@ func (b *Backend) M3StepDetail(runID, memberID, stepID, filter string, page, pag
 		}
 	}
 	live := stepDetailLive(run, memberID, step, stepID, memberScope, promptOK, persistedMeta)
-	claims := stepDetailClaims(memberScope, promptOK, promptErr)
+	// 取消能力只对「真实 running step」开放：成员范围/合成路由没有单一 step，queued/done/cancelling/
+	// 其它状态不能把 step.cancel 伪装成当前可用的取消入口（UI 仍按 live.Status 禁用并说明原因）。
+	allowCancel := !memberScope && step != nil && step.Status == engine.StepRunning
+	claims := stepDetailClaims(memberScope, promptOK, promptErr, allowCancel, memberLiveStatus(step))
 	if sigOK && resultCacheable {
 		b.cacheMu.Lock()
 		b.stepDetailCache = stepDetailCacheEntry{
@@ -917,19 +1079,30 @@ func stepAbandoned(run engine.RunState, step *engine.Step) bool {
 	return false
 }
 
-// stepDetailClaims 生成只读详情 claims：AllowViewPrompt 仅在真实 step 的 sealed prompt 可读时为 true；
-// 取消/重试/打回仍禁用并带只读未接线原因；PauseSupported/Caps 全 false。成员范围无单一 step prompt，
-// 始终禁用复制并说明原因；真实 step 缺少 prompt 时保留 CopyPrompt 的真实错误说明。
-func stepDetailClaims(memberScope, promptOK bool, promptErr error) ui.DetailClaims {
+// stepDetailClaims 生成详情 claims：AllowViewPrompt 仅在真实 step 的 sealed prompt 可读时为 true；
+// AllowCancel 仅在真实 running step（allowCancel=true）时为 true 且 CancelReason 留空，其它状态/成员
+// 范围一律禁用并说明真实原因；重试/打回仍禁用并说明 P2 未接线；PauseSupported/Caps 全 false。
+// 成员范围无单一 step prompt，始终禁用复制并说明原因；真实 step 缺少 prompt 时保留 CopyPrompt 的
+// 真实错误说明。
+func stepDetailClaims(memberScope, promptOK bool, promptErr error, allowCancel bool, status string) ui.DetailClaims {
 	claims := ui.DetailClaims{
 		AllowViewPrompt: promptOK,
-		AllowCancel:     false,
-		CancelReason:    detailCancelReadOnlyReason,
+		AllowCancel:     allowCancel,
 		AllowRetry:      false,
 		RetryReason:     detailRetryReadOnlyReason,
 		AllowRework:     false,
 		ReworkReason:    detailReworkReadOnlyReason,
 		PauseSupported:  false,
+	}
+	switch {
+	case allowCancel:
+		claims.CancelReason = ""
+	case memberScope:
+		claims.CancelReason = detailCancelMemberScope
+	case status == "":
+		claims.CancelReason = fmt.Sprintf(detailCancelNotRunningFmt, "idle")
+	default:
+		claims.CancelReason = fmt.Sprintf(detailCancelNotRunningFmt, status)
 	}
 	if promptOK {
 		return claims
@@ -987,8 +1160,9 @@ func stepBelongsToMember(run engine.RunState, stepID, memberID string) bool {
 	return s != nil && string(s.MemberID) == memberID
 }
 
-// readOnlyDetailClaims 返回 P1a 的只读 claims：不开放任何动作并给出明确「未接线」原因，
-// 避免把适配层缺口误显示为权限不足。Caps 全 false（Engine 不保存 driver 协商能力）。
+// readOnlyDetailClaims 返回 P1a 成员范围详情的 claims：没有单一真实 step 可操作，取消/重试/打回/
+// 复制全部禁用并给出明确原因，避免把适配层缺口误显示为权限不足。Caps 全 false（Engine 不保存 driver
+// 协商能力）。
 func readOnlyDetailClaims() ui.DetailClaims {
 	return ui.DetailClaims{
 		AllowViewPrompt: false,

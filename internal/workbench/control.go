@@ -1,0 +1,820 @@
+package workbench
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"coagents/internal/agent"
+	"coagents/internal/engine"
+	"coagents/internal/roles"
+	"coagents/internal/ui"
+)
+
+// draftSession 是未冻结的本地草稿：只存在于 Backend 内存，不写入 Engine store/runs，也没有 Engine run。
+// 首次有效输入被 Engine 接受后，草稿从草稿表移除并转为同 ID 的冻结 Engine 会话（Frozen=true）。
+type draftSession struct {
+	ID          string
+	Dir         string
+	DefaultRole string
+	Model       string
+	DriverID    string
+	Closed      bool
+}
+
+// roleCatalogCacheEntry 是某个工作区目录的角色模板摘要缓存；signature 编码工作区与用户角色目录
+// 的条目名/大小/修改时间，目录变化或换 dir 时重新 roles.LoadAll。
+type roleCatalogCacheEntry struct {
+	signature string
+	templates []ui.RoleTemplateSummary
+}
+
+func cleanOptionalDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Clean(dir)
+}
+
+// normalizeWorkspacePaths 去空白、Clean 并保序去重，作为本地 Workspaces（及初始 Recent）的初值。
+func normalizeWorkspacePaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		p = cleanOptionalDir(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// cloneDiscovery 深拷贝发现投影，避免调用方修改返回值影响 Backend 保存的注入值。
+func cloneDiscovery(in ui.DiscoveryProjection) ui.DiscoveryProjection {
+	out := in
+	if in.Instances == nil {
+		return out
+	}
+	out.Instances = make([]ui.DriverInstance, len(in.Instances))
+	for i, inst := range in.Instances {
+		out.Instances[i] = inst
+		out.Instances[i].Missing = append([]string(nil), inst.Missing...)
+		out.Instances[i].Models = append([]agent.ModelInfo(nil), inst.Models...)
+	}
+	return out
+}
+
+func indexPath(paths []string, path string) int {
+	for i, p := range paths {
+		if p == path {
+			return i
+		}
+	}
+	return -1
+}
+
+// addRecent 把 path 放到最近列表最前并去重，保持其余顺序。
+func addRecent(recent []string, path string) []string {
+	out := make([]string, 0, len(recent)+1)
+	out = append(out, path)
+	for _, p := range recent {
+		if p != path {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// localActiveLocked 返回仍有效的本地 activeID（调用方须持有 b.mu）：必须仍指向存在的草稿或 Engine 会话。
+// 已关闭草稿仍是存在的本地草稿（Closed=true 由 Projection 如实展示），不因此回退到别的会话。
+func (b *Backend) localActiveLocked(ep engine.Projection) string {
+	id := b.activeID
+	if id == "" {
+		return ""
+	}
+	if _, ok := ep.Sessions[id]; ok {
+		return id
+	}
+	if _, ok := b.drafts[id]; ok {
+		return id
+	}
+	return ""
+}
+
+func sortedSessionIDs(ep engine.Projection) []string {
+	ids := make([]string, 0, len(ep.Sessions))
+	for id := range ep.Sessions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// resolveTarget 解析命令目标：显式 SessionID 优先；否则取仍有效的本地活动会话；再回退 Engine 投影
+// 的活动会话（沿用 P1a activeSessionID 规则）。解析不到返回空串，由调用方给出明确错误。
+func (b *Backend) resolveTarget(ep engine.Projection, explicit string) string {
+	if t := strings.TrimSpace(explicit); t != "" {
+		return t
+	}
+	b.mu.Lock()
+	active := b.localActiveLocked(ep)
+	b.mu.Unlock()
+	if active != "" {
+		return active
+	}
+	return activeSessionID(ep, sortedSessionIDs(ep))
+}
+
+// nextDraftIDLocked 分配 ws-N：避开当前 Engine 会话/run ID 与本地全部草稿 ID（含已关闭草稿）。
+// 调用方须持有 b.mu 并串行化 Submit，避免并发创建得到同一 ID。
+func (b *Backend) nextDraftIDLocked(ep engine.Projection) string {
+	for n := 1; ; n++ {
+		id := fmt.Sprintf("ws-%d", n)
+		if _, exists := ep.Sessions[id]; exists {
+			continue
+		}
+		if _, exists := ep.Runs[id]; exists {
+			continue
+		}
+		if _, exists := b.drafts[id]; exists {
+			continue
+		}
+		return id
+	}
+}
+
+func (b *Backend) addDraftLocked(d *draftSession) {
+	b.drafts[d.ID] = d
+	b.draftOrder = append(b.draftOrder, d.ID)
+	b.activeID = d.ID
+}
+
+func (b *Backend) removeDraftOrderLocked(id string) {
+	for i, existing := range b.draftOrder {
+		if existing == id {
+			b.draftOrder = append(b.draftOrder[:i], b.draftOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+// roleDirsSignature 编码当前 dir 的工作区角色目录与 globalDir 的用户角色目录条目（名称/大小/修改
+// 时间）。目录不存在编码 missing；stat/ReadDir 失败返回 ok=false，调用方绕过缓存直接 LoadAll。
+func roleDirsSignature(globalDir, dir string) (sig string, ok bool) {
+	var b strings.Builder
+	if dir != "" {
+		ws, wok := dirEntriesSignature(filepath.Join(dir, ".coagents", "roles"))
+		if !wok {
+			return "", false
+		}
+		b.WriteString("workspace=")
+		b.WriteString(ws)
+		b.WriteByte(';')
+	}
+	if globalDir != "" {
+		user, uok := dirEntriesSignature(filepath.Join(globalDir, "roles"))
+		if !uok {
+			return "", false
+		}
+		b.WriteString("user=")
+		b.WriteString(user)
+		b.WriteByte(';')
+	}
+	return b.String(), true
+}
+
+// roleCatalog 返回 dir 工作区覆盖 + globalDir 用户覆盖 + 内置模板合并后的摘要（真实 roles.LoadAll）。
+// 结果按 dir 缓存，缓存键另含两侧角色目录的条目签名（文件新增/删除/改写会改变签名）；LoadAll 失败
+// 时保守返回一条 Enabled=false 的 Error 摘要供 UI 显示修复，错误结果按同一签名缓存，文件修复后重载。
+func (b *Backend) roleCatalog(dir string) []ui.RoleTemplateSummary {
+	sig, sigOK := roleDirsSignature(b.globalDir, dir)
+	if sigOK {
+		b.roleCacheMu.Lock()
+		if ent, ok := b.roleCache[dir]; ok && ent.signature == sig {
+			out := append([]ui.RoleTemplateSummary(nil), ent.templates...)
+			b.roleCacheMu.Unlock()
+			return out
+		}
+		b.roleCacheMu.Unlock()
+	}
+	tpls, err := roles.LoadAll(b.globalDir, dir)
+	var out []ui.RoleTemplateSummary
+	if err != nil {
+		out = []ui.RoleTemplateSummary{{ID: "analyst", Enabled: false, Error: err.Error()}}
+	} else {
+		out = make([]ui.RoleTemplateSummary, 0, len(tpls))
+		for _, t := range tpls {
+			out = append(out, ui.RoleTemplateSummary{
+				ID: t.Decl.ID, Name: t.Decl.Name, Enabled: !t.Decl.Disabled, Source: t.Source,
+			})
+		}
+	}
+	if sigOK {
+		b.roleCacheMu.Lock()
+		b.roleCache[dir] = roleCatalogCacheEntry{signature: sig, templates: append([]ui.RoleTemplateSummary(nil), out...)}
+		b.roleCacheMu.Unlock()
+	}
+	return out
+}
+
+// firstEnabledRole 返回 dir 角色目录中首个启用的真实模板 ID（内置顺序 analyst、coder、reviewer，
+// 其后按 ID 排序的自定义角色）；模板加载失败/无启用模板时返回空，不暗选默认。
+func (b *Backend) firstEnabledRole(dir string) string {
+	for _, rt := range b.roleCatalog(dir) {
+		if rt.Enabled && rt.Error == "" {
+			return rt.ID
+		}
+	}
+	return ""
+}
+
+// checkGitWorktree 只读校验 path 是 Git 工作树（git -C path rev-parse --is-inside-work-tree == true），
+// 设置 GIT_OPTIONAL_LOCKS=0 避免只读探测写 index.lock。绝不代为 git init。
+//
+// 共享 Windows 机器高负载下 git 可能以异常码（如 0xe06d7363 / R6016）在打印结果前后崩溃；这类非 128
+// 的异常退出做有限重试，避免把瞬时环境噪声误报成「非 Git 工作区」。git 正常退出但不是 "true"、或
+// 退出码 128（not a git repository）是确定性非 Git 答案，直接报错不重试。
+func checkGitWorktree(path string) error {
+	var lastErr error
+	lastOut := ""
+	for attempt := 0; attempt < 3; attempt++ {
+		cmd := exec.Command("git", "-C", path, "rev-parse", "--is-inside-work-tree")
+		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		out, err := cmd.CombinedOutput()
+		text := strings.TrimSpace(string(out))
+		if err == nil && text == "true" {
+			return nil
+		}
+		lastErr, lastOut = err, text
+		if err == nil {
+			break // git 正常退出但答案不是 true：确定性非 Git 工作区
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 128 {
+			break // git 正常回答 not a git repository：确定性非 Git 工作区
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+		}
+	}
+	if lastErr != nil {
+		if lastOut != "" {
+			return fmt.Errorf("workbench: 非 Git 工作区：%s（git rev-parse --is-inside-work-tree 失败：%v：%s；请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path, lastErr, lastOut)
+		}
+		return fmt.Errorf("workbench: 非 Git 工作区：%s（git rev-parse --is-inside-work-tree 失败：%v；请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path, lastErr)
+	}
+	return fmt.Errorf("workbench: 非 Git 工作区：%s（请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path)
+}
+
+// validateWorkspaceDir 校验路径存在且是目录、并且是 Git 工作树；open-workspace 与显式 cmd.Workspace 的
+// new-session 共用同一校验，失败时不修改任何本地/Engine 状态，绝不代为 git init。
+func validateWorkspaceDir(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("workbench: 目录不存在或不可访问：%s: %w", path, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("workbench: 路径不是目录：%s", path)
+	}
+	return checkGitWorktree(path)
+}
+
+// openWorkspace 校验目录存在且为 Git 工作树后，更新本地 Workspaces/Recent 并创建新草稿（active=新草稿）；
+// 不创建 Engine 会话。校验失败时不修改任何本地状态。
+func (b *Backend) openWorkspace(cmd ui.Command) error {
+	path := cleanOptionalDir(cmd.Workspace)
+	if path == "" {
+		return errors.New("workbench: 请输入工作区目录路径")
+	}
+	if err := validateWorkspaceDir(path); err != nil {
+		return err
+	}
+
+	ep := b.eng.Projection()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if indexPath(b.workspaces, path) < 0 {
+		b.workspaces = append(b.workspaces, path)
+	}
+	b.recent = addRecent(b.recent, path)
+	role := strings.TrimSpace(cmd.Role)
+	if role == "" {
+		role = b.firstEnabledRole(path)
+	}
+	b.addDraftLocked(&draftSession{
+		ID: b.nextDraftIDLocked(ep), Dir: path, DefaultRole: role, Model: cmd.Model, DriverID: cmd.DriverID,
+	})
+	b.lastWarning = ""
+	return nil
+}
+
+// newSession 在 cmd.Workspace、当前活动草稿/Engine 会话的 Dir 或首个 Workspaces 上创建新草稿；
+// role/model/driver 以 cmd 显式值为先，缺省继承活动会话的选择（已关闭草稿只继承 Dir，不继承其
+// 选择器，避免把关闭的写角色草稿带进新会话），再无则用该 dir 的首个启用角色。
+// 无可用 dir 时返回包装 ui.ErrNoSession 的错误，不创建草稿。
+func (b *Backend) newSession(cmd ui.Command) error {
+	explicitDir := cleanOptionalDir(cmd.Workspace)
+	if explicitDir != "" {
+		if err := validateWorkspaceDir(explicitDir); err != nil {
+			return err
+		}
+	}
+	ep := b.eng.Projection()
+	active := b.resolveTarget(ep, "")
+
+	var dir, role, model, driverID string
+	b.mu.Lock()
+	if d := b.drafts[active]; d != nil {
+		dir = d.Dir
+		if !d.Closed {
+			role, model, driverID = d.DefaultRole, d.Model, d.DriverID
+		}
+	}
+	b.mu.Unlock()
+	if sess, ok := ep.Sessions[active]; ok {
+		dir = sess.Dir
+		role = sess.DefaultRole
+		model, driverID, _ = defaultMemberFacts(sess)
+	}
+	if explicitDir != "" {
+		dir = explicitDir
+	}
+	if dir == "" {
+		b.mu.Lock()
+		if len(b.workspaces) > 0 {
+			dir = b.workspaces[0]
+		}
+		b.mu.Unlock()
+	}
+	if dir == "" {
+		return fmt.Errorf("workbench: 没有可用的工作区目录，无法新建工作会话: %w", ui.ErrNoSession)
+	}
+	if r := strings.TrimSpace(cmd.Role); r != "" {
+		role = r
+	}
+	if cmd.Model != "" {
+		model = cmd.Model
+	}
+	if cmd.DriverID != "" {
+		driverID = cmd.DriverID
+	}
+	if role == "" {
+		role = b.firstEnabledRole(dir)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.addDraftLocked(&draftSession{
+		ID: b.nextDraftIDLocked(ep), Dir: dir, DefaultRole: role, Model: model, DriverID: driverID,
+	})
+	b.lastWarning = ""
+	return nil
+}
+
+// setDraftField 实现 set-default-role/set-model/set-driver：target 为 Engine 冻结会话时返回
+// ui.ErrFrozenSession；target 为未关闭草稿时只改本地草稿字段（不调 Engine）；未知/已关闭草稿报错。
+func (b *Backend) setDraftField(cmd ui.Command) error {
+	ep := b.eng.Projection()
+	target := b.resolveTarget(ep, cmd.SessionID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, frozen := ep.Sessions[target]; frozen {
+		return ui.ErrFrozenSession
+	}
+	d := b.drafts[target]
+	if d == nil {
+		if target == "" {
+			return fmt.Errorf("workbench: 没有活动工作会话，无法修改选择器: %w", ui.ErrNoSession)
+		}
+		return fmt.Errorf("workbench: 会话 %s 不存在，无法修改选择器", target)
+	}
+	if d.Closed {
+		return fmt.Errorf("workbench: 草稿 %s 已关闭，不能修改；请新建工作会话", target)
+	}
+	switch cmd.Kind {
+	case "set-default-role":
+		d.DefaultRole = cmd.Role
+	case "set-model":
+		d.Model = cmd.Model
+	case "set-driver":
+		d.DriverID = cmd.DriverID
+	}
+	b.lastWarning = ""
+	return nil
+}
+
+// closeDraft 实现 close-draft：草稿（未关闭或已关闭）标记 Closed=true；Engine 冻结会话返回
+// ui.ErrFrozenSession；空目标/未知会话返回 nil（与 LocalEngine 一致），不改 Engine。
+func (b *Backend) closeDraft(cmd ui.Command) error {
+	ep := b.eng.Projection()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	target := strings.TrimSpace(cmd.SessionID)
+	if target == "" {
+		target = b.localActiveLocked(ep)
+	}
+	if target == "" {
+		b.lastWarning = ""
+		return nil
+	}
+	if _, frozen := ep.Sessions[target]; frozen {
+		return ui.ErrFrozenSession
+	}
+	if d := b.drafts[target]; d != nil {
+		d.Closed = true
+	}
+	b.lastWarning = ""
+	return nil
+}
+
+// buildSessionBindings 按冻结角色逐成员生成会话绑定：模板显式给出的 AgentID 与 pick 模型优先保留；
+// 模板留空（内置角色 agent/model 为空）时只把草稿上显式选择的 driver/model 带入默认成员绑定，
+// 不给其它成员猜值。默认成员模型为 pick 时 InstanceID 取模板 AgentID 或草稿 DriverID。
+func buildSessionBindings(frozen []agent.FrozenRole, defaultMember agent.MemberID, dir, model, driverID string) []agent.SessionBinding {
+	out := make([]agent.SessionBinding, 0, len(frozen))
+	for _, f := range frozen {
+		mc := f.Model
+		driver := f.AgentID
+		if f.Member == defaultMember {
+			if (mc.Mode != "pick" || mc.Selected == "") && strings.TrimSpace(model) != "" {
+				mc = agent.ModelChoice{Mode: "pick", InstanceID: firstNonEmpty(f.AgentID, mc.InstanceID, driverID), Selected: model}
+			}
+			if driver == "" && strings.TrimSpace(driverID) != "" {
+				driver = driverID
+			}
+		}
+		out = append(out, agent.SessionBinding{
+			Member: f.Member, AgentID: f.AgentID, Driver: driver, ModelChoice: mc, Cwd: dir,
+		})
+	}
+	return out
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// buildStartPayload 按 dir 真实加载并冻结角色模板，构建 session.start payload 与只读默认成员。
+// 只读默认角色才允许首条输入：写角色的默认成员（FrozenRole.Sandbox != "read-only"）明确拒绝，
+// 此时尚未调用 Engine，草稿保持可改；角色模板加载失败/无启用模板/默认角色不存在也同样拒绝。
+//
+// payload 保留模板真实 AgentID/Model；FrozenRules{ID:target, Roles, Binding, Merge:"manual"}、
+// Bindings、Dir/Cwd/Repo=dir、GroupName="coagents"、WorkMerge="manual"、MaxRounds=0；
+// UserInput 与 Prompt 均为原文（不 trim），并显式提供只读受信空写 ActionPlan（Complete=true、
+// EvidenceRef="read-only-role"、MemberID=默认成员），便于语义核对与 Engine 原子校验。
+func (b *Backend) buildStartPayload(target, dir, role, model, driverID, text string) (engine.StartSessionPayload, agent.MemberID, error) {
+	if dir == "" {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 工作区目录为空，无法创建会话")
+	}
+	tpls, err := roles.LoadAll(b.globalDir, dir)
+	if err != nil {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 加载角色模板失败，未创建会话: %w", err)
+	}
+	enabled := make([]roles.Template, 0, len(tpls))
+	for _, t := range tpls {
+		if !t.Decl.Disabled {
+			enabled = append(enabled, t)
+		}
+	}
+	if len(enabled) == 0 {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 没有启用的角色模板，未创建会话；请在角色模板设置中启用或修复模板")
+	}
+	frozen, err := roles.Freeze(enabled...)
+	if err != nil {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 冻结角色模板失败，未创建会话: %w", err)
+	}
+	defaultRole := strings.TrimSpace(role)
+	if defaultRole == "" {
+		defaultRole = enabled[0].Decl.ID
+	}
+	var defaultFrozen *agent.FrozenRole
+	for i := range frozen {
+		if frozen[i].RoleID == defaultRole && !frozen[i].Disabled {
+			defaultFrozen = &frozen[i]
+			break
+		}
+	}
+	if defaultFrozen == nil {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 默认角色 %q 不存在或已停用，未创建会话（草稿保留，请改用可用角色）", defaultRole)
+	}
+	if defaultFrozen.Member == "" {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 默认角色 %q 没有可用成员，未创建会话（草稿保留）", defaultRole)
+	}
+	if defaultFrozen.Sandbox != "read-only" {
+		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 默认角色 %q（成员 %s，sandbox=%q）不是只读角色：写角色需工作包/受信写计划，P2 尚未接线，未创建/冻结会话（草稿保留）", defaultRole, defaultFrozen.Member, defaultFrozen.Sandbox)
+	}
+	member := defaultFrozen.Member
+	bindings := buildSessionBindings(frozen, member, dir, model, driverID)
+	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: "manual"}
+	plan := agent.ActionPlan{
+		ID: "ap-" + target + "-initial", MemberID: string(member),
+		WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "read-only-role"},
+	}
+	payload := engine.StartSessionPayload{
+		Dir: dir, Cwd: dir, Repo: dir, MissionRef: b.missionRef,
+		DefaultRole: defaultRole, GroupName: "coagents", WorkMerge: "manual", MaxRounds: 0,
+		FrozenRules: rules, Bindings: bindings,
+		UserInput: text, Prompt: text, MemberID: member, ActionPlan: plan,
+	}
+	return payload, member, nil
+}
+
+// defaultReadOnlyMember 在冻结会话的 FrozenRules.Roles 中按声明顺序取默认角色的首个启用成员，
+// 并核对它确实存在于会话冻结角色/绑定中且 Sandbox=="read-only"。写默认成员返回明确错误（P2 未接线
+// 工作包/受信写计划续聊）；找不到默认成员也明确报错，不借用其它角色成员。
+func defaultReadOnlyMember(sess engine.SessionState) (agent.MemberID, error) {
+	role := strings.TrimSpace(sess.DefaultRole)
+	if role == "" {
+		return "", errors.New("会话缺少默认角色记录，无法确定只读默认成员")
+	}
+	for _, r := range sess.FrozenRules.Roles {
+		if r.RoleID != role || r.Disabled {
+			continue
+		}
+		if r.Member == "" {
+			break
+		}
+		if _, ok := sess.Roles[string(r.Member)]; !ok {
+			return "", fmt.Errorf("默认角色 %q 的成员 %s 不在会话冻结角色中", role, r.Member)
+		}
+		if _, ok := sess.Bindings[string(r.Member)]; !ok {
+			return "", fmt.Errorf("默认角色 %q 的成员 %s 缺少会话绑定", role, r.Member)
+		}
+		if r.Sandbox != "read-only" {
+			return "", fmt.Errorf("默认角色 %q（成员 %s，sandbox=%q）不是只读角色：写角色需工作包/受信写计划，P2 尚未接线，未发起续聊", role, r.Member, r.Sandbox)
+		}
+		return r.Member, nil
+	}
+	return "", fmt.Errorf("默认角色 %q 没有启用的冻结成员，无法发起续聊", role)
+}
+
+// runHasInFlightWork 判断当前 run 是否有仍在飞/排队步骤，或按保守映射为 running/cancelling。
+func runHasInFlightWork(run engine.RunState) bool {
+	for _, s := range run.Steps {
+		if s == nil {
+			continue
+		}
+		switch s.Status {
+		case engine.StepQueued, engine.StepRunning, engine.StepCancelling:
+			return true
+		}
+	}
+	switch runStatus(run) {
+	case "running", "cancelling":
+		return true
+	}
+	return false
+}
+
+// submitInput 实现 submit-input/start：
+//   - 输入仅空白：明确报错，不改草稿/Engine；
+//   - target 是 Engine 冻结会话：当前 run 有在飞/排队步骤时拒绝（运行中不排队/不续聊）；默认成员须只读；
+//     payload {UserInput:原文, Prompt:原文, MemberID:默认成员} 经 session.continue 发起新 run（不传写计划）；
+//   - target 是未关闭本地草稿：按 roles.LoadAll+roles.Freeze 构建 session.start（首条输入原文 + 首步），
+//     成功后才移除草稿并把 active 指向 Engine 返回的会话 ID；失败（含写角色拒绝）草稿保留可改；
+//   - target 既非草稿也非 Engine 会话：报 ui.ErrNoSession/明确错误。
+func (b *Backend) submitInput(cmd ui.Command) error {
+	text := cmd.Text
+	if strings.TrimSpace(text) == "" {
+		return errors.New("workbench: 输入内容为空，未提交")
+	}
+	ep := b.eng.Projection()
+	target := b.resolveTarget(ep, cmd.SessionID)
+	if target == "" {
+		return fmt.Errorf("workbench: 当前没有可提交的工作会话: %w", ui.ErrNoSession)
+	}
+	// Engine 会话优先：草稿若已冻结（或上次启动已生效但本地未及清理），按续聊处理。
+	if sess, ok := ep.Sessions[target]; ok {
+		return b.continueSession(ep, target, sess, text)
+	}
+	b.mu.Lock()
+	draft := b.drafts[target]
+	var snap draftSession
+	if draft != nil {
+		snap = *draft
+	}
+	b.mu.Unlock()
+	if draft == nil {
+		return fmt.Errorf("workbench: 会话 %s 不存在，无法提交输入: %w", target, ui.ErrNoSession)
+	}
+	if snap.Closed {
+		return fmt.Errorf("workbench: 草稿 %s 已关闭，不能提交输入；请新建工作会话", target)
+	}
+	role := strings.TrimSpace(cmd.Role)
+	if role == "" {
+		role = snap.DefaultRole
+	}
+	payload, _, err := b.buildStartPayload(target, snap.Dir, role, snap.Model, snap.DriverID, text)
+	if err != nil {
+		return err
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("workbench: 编码 session.start payload 失败: %w", err)
+	}
+	res, err := b.submitEngineCommand(engine.Command{
+		ID:        wbCommandID(engine.CmdSessionStart, target, ep.Version, payloadBytes),
+		SessionID: target, Kind: engine.CmdSessionStart, Payload: payloadBytes,
+	})
+	if cerr := b.finishCommand("submit-input", res, err); cerr != nil {
+		return cerr
+	}
+	b.mu.Lock()
+	delete(b.drafts, target)
+	b.removeDraftOrderLocked(target)
+	b.activeID = res.SessionID
+	if b.activeID == "" {
+		b.activeID = target
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+// continueSession 把已冻结会话的输入映射为 session.continue。只有当前 run 空闲、默认成员只读才允许；
+// 成功只把本地 activeID 指向该会话，不本地追加消息（用户原文/结果由 Engine 权威 feed 体现）。
+func (b *Backend) continueSession(ep engine.Projection, target string, sess engine.SessionState, text string) error {
+	if run, ok := sessionRun(sess, ep.Runs); ok && runHasInFlightWork(run) {
+		return fmt.Errorf("workbench: 会话 %s 当前 run %s 仍在运行或排队，运行中不排队/不续聊，未发送输入；请等本轮结束后再发送", target, run.ID)
+	}
+	member, err := defaultReadOnlyMember(sess)
+	if err != nil {
+		return fmt.Errorf("workbench: 会话 %s 不能续聊: %w", target, err)
+	}
+	payloadBytes, err := json.Marshal(engine.ContinuePayload{UserInput: text, Prompt: text, MemberID: member})
+	if err != nil {
+		return fmt.Errorf("workbench: 编码 session.continue payload 失败: %w", err)
+	}
+	res, err := b.submitEngineCommand(engine.Command{
+		ID:        wbCommandID(engine.CmdContinue, target, ep.Version, payloadBytes),
+		SessionID: target, Kind: engine.CmdContinue, Payload: payloadBytes,
+	})
+	if cerr := b.finishCommand("submit-input", res, err); cerr != nil {
+		return cerr
+	}
+	b.mu.Lock()
+	b.activeID = target
+	b.mu.Unlock()
+	return nil
+}
+
+// cancelRun 实现 cancel：Fields["runId"] 指定 run；缺省取活动会话当前 run；若显式给 SessionID 则校验
+// run 属于该会话。只从当前 Engine 投影收集该 run 里 queued/running/cancelling 的真实步骤（按 StepOrder
+// 稳定顺序）并逐个提交 step.cancel；无在飞步骤直接报错且不改状态；任一失败用 errors.Join 汇总，
+// 不伪造停止、不触碰其它 run/session。
+func (b *Backend) cancelRun(cmd ui.Command) error {
+	ep := b.eng.Projection()
+	explicitSession := strings.TrimSpace(cmd.SessionID)
+	runID := strings.TrimSpace(cmd.Fields["runId"])
+	target := explicitSession
+	if target == "" && runID == "" {
+		target = b.resolveTarget(ep, "")
+	}
+
+	var run engine.RunState
+	if runID == "" {
+		if target == "" {
+			return fmt.Errorf("workbench: 当前没有活动会话，没有正在运行或排队的步骤可取消: %w", ui.ErrNoSession)
+		}
+		sess, ok := ep.Sessions[target]
+		if !ok {
+			return fmt.Errorf("workbench: 会话 %s 没有正在运行或排队的步骤可取消", target)
+		}
+		r, ok := sessionRun(sess, ep.Runs)
+		if !ok {
+			return fmt.Errorf("workbench: 会话 %s 当前没有 run，没有正在运行或排队的步骤可取消", target)
+		}
+		run = r
+		runID = run.ID
+	} else {
+		r, ok := ep.Runs[runID]
+		if !ok {
+			return fmt.Errorf("workbench: run %s 不存在，没有正在运行或排队的步骤可取消", runID)
+		}
+		run = r
+	}
+	if explicitSession != "" && run.SessionID != explicitSession {
+		return fmt.Errorf("workbench: run %s 不属于会话 %s（实际属于 %s），拒绝取消其它会话的步骤", runID, explicitSession, run.SessionID)
+	}
+
+	steps := make([]*engine.Step, 0)
+	for _, id := range run.StepOrder {
+		s := run.Steps[id]
+		if s == nil {
+			continue
+		}
+		switch s.Status {
+		case engine.StepQueued, engine.StepRunning, engine.StepCancelling:
+			steps = append(steps, s)
+		}
+	}
+	if len(steps) == 0 {
+		return fmt.Errorf("workbench: run %s 没有正在运行或排队的步骤可取消", runID)
+	}
+
+	var errs []error
+	var warnings []string
+	for _, s := range steps {
+		payload, merr := json.Marshal(engine.CancelPayload{RunID: runID, StepID: s.ID})
+		if merr != nil {
+			errs = append(errs, fmt.Errorf("workbench: 编码 step %s 的取消 payload 失败: %w", s.ID, merr))
+			continue
+		}
+		res, err := b.submitEngineCommand(engine.Command{
+			ID:    wbCommandID(engine.CmdCancelStep, runID, ep.Version, payload),
+			RunID: runID, MemberID: s.MemberID, Kind: engine.CmdCancelStep, Payload: payload,
+		})
+		if cerr := commandFailure("cancel step "+s.ID, res, err); cerr != nil {
+			errs = append(errs, cerr)
+			continue
+		}
+		warnings = append(warnings, res.Warnings...)
+	}
+	if len(errs) > 0 {
+		if len(warnings) > 0 {
+			b.recordWarnings(warnings)
+		}
+		return fmt.Errorf("workbench: 取消 run %s 的步骤未全部成功（已提交的取消不回滚）: %w", runID, errors.Join(errs...))
+	}
+	b.recordWarnings(warnings)
+	return nil
+}
+
+// wbCommandID 生成确定性的 Engine 命令 ID：同一 kind/target/投影版本/关键 payload 重复计算得到同一
+// ID（由 Engine 幂等账本去重），不同 payload 或状态版本得到不同 ID。hash 覆盖 kind 与 payload。
+func wbCommandID(kind, target string, version uint64, payload []byte) string {
+	h := sha256.New()
+	h.Write([]byte(kind))
+	h.Write([]byte{0})
+	h.Write([]byte(target))
+	h.Write([]byte{0})
+	h.Write(payload)
+	return fmt.Sprintf("wb-%s-%s-v%d-%s", kind, target, version, hex.EncodeToString(h.Sum(nil))[:16])
+}
+
+// submitEngineCommand 向 Engine 提交一条命令，并处理「已缓存失败的重复结果」：
+// Engine.handleCommand 对非 ErrBadCommand/Conflict/FrozenLocked 的失败结果也会写入 ledger；同一确定性
+// 命令 ID 之后再提交会直接返回缓存结果（Duplicate=true、Accepted=false、err=nil），若原样重试就永远被挡住。
+// 因此仅在检测到这种「缓存失败」重放时，换一个全新的唯一 attempt ID（纳秒时间戳+进程内原子序号，避免
+// 重启后复用旧 ledger ID）重新提交一次；成功（Accepted）的重复命令保持同 ID 的幂等语义，不换 ID、不重复
+// 执行。只重试一次，仍失败则如实返回，由调用方报错（不循环）。
+func (b *Backend) submitEngineCommand(cmd engine.Command) (engine.CommandResult, error) {
+	res, err := b.eng.Submit(cmd)
+	if err != nil || !res.Duplicate || res.Accepted {
+		return res, err
+	}
+	retry := cmd
+	retry.ID = fmt.Sprintf("%s-retry-%d-%d", cmd.ID, time.Now().UnixNano(), b.attemptSeq.Add(1))
+	return b.eng.Submit(retry)
+}
+
+// commandFailure 把一次 Engine.Submit 的 error / Accepted=false 如实转成错误：error 用 %w 包装并附
+// Status/Reason；Accepted=false 但无 error 时也明确报错（含 Status/Reason），绝不假装成功。
+func commandFailure(label string, res engine.CommandResult, err error) error {
+	if err != nil {
+		if res.Status != "" || res.Reason != "" {
+			return fmt.Errorf("workbench: %s 提交失败（status=%q reason=%q）: %w", label, res.Status, res.Reason, err)
+		}
+		return fmt.Errorf("workbench: %s 提交失败: %w", label, err)
+	}
+	if !res.Accepted {
+		return fmt.Errorf("workbench: %s 未被 Engine 接受（status=%q reason=%q）", label, res.Status, res.Reason)
+	}
+	return nil
+}
+
+// finishCommand 检查统一提交结果：失败返回 error；成功把 res.Warnings 存入 lastWarning 供
+// Projection.Notice 展示（不把成功变失败；本次成功无告警则清空旧的 lastWarning）。
+func (b *Backend) finishCommand(label string, res engine.CommandResult, err error) error {
+	if cerr := commandFailure(label, res, err); cerr != nil {
+		return cerr
+	}
+	b.recordWarnings(res.Warnings)
+	return nil
+}
+
+// recordWarnings 保存最近一次已接受命令的告警（空切片=清空）；错误不改写告警。
+func (b *Backend) recordWarnings(warnings []string) {
+	b.mu.Lock()
+	if len(warnings) > 0 {
+		b.lastWarning = strings.Join(warnings, "；")
+	} else {
+		b.lastWarning = ""
+	}
+	b.mu.Unlock()
+}

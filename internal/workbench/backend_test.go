@@ -46,9 +46,11 @@ func TestNewValidatesInputs(t *testing.T) {
 	}
 }
 
-// TestBackendReadOnlySubmitDoesNotMutateEngine 验证 P1a 的 Submit 一律拒绝（errors.Is(ErrCommandNotWired)
-// 且错误携带 Kind），不调用 Engine、不触发 Runner、不改动 Engine 投影或 Backend 映射。
-func TestBackendReadOnlySubmitDoesNotMutateEngine(t *testing.T) {
+// TestBackendUnwiredSubmitDoesNotMutateEngine 验证 P2 仍未接线的命令（retry/rework/set-rules/update-rules/
+// rescan/skip-scan/add-manual/install-bridge/未知/空 Kind）一律返回包装 ErrCommandNotWired 的错误
+// （非空 Kind 的错误必须携带 Kind），不调用 Engine、不触发 Runner、不改动 Engine 投影或 Backend 投影
+// （含本地控制面/告警）。已接线命令由 P2 测试覆盖真实行为，不在此断言拒绝。
+func TestBackendUnwiredSubmitDoesNotMutateEngine(t *testing.T) {
 	f := newFixture(t)
 	f.start()
 	f.completeTwoPackages()
@@ -57,13 +59,15 @@ func TestBackendReadOnlySubmitDoesNotMutateEngine(t *testing.T) {
 	hitsBefore := f.runnerHits.Load()
 
 	cmds := []ui.Command{
-		{Kind: "open-workspace", Workspace: f.repo},
-		{Kind: "new-session", SessionID: f.sessionID, Workspace: f.repo},
-		{Kind: "close-draft", SessionID: f.sessionID},
-		{Kind: "submit-input", SessionID: f.sessionID, Workspace: f.repo, Role: "coder", Model: "fixture-model", DriverID: "fixture-driver", Text: "继续实现", Mode: "new"},
-		{Kind: "cancel", SessionID: f.sessionID, Fields: map[string]string{"runId": f.runID}},
-		{Kind: "set-model", SessionID: f.sessionID, Model: "other-model"},
 		{Kind: "retry", SessionID: f.sessionID},
+		{Kind: "rework", SessionID: f.sessionID},
+		{Kind: "set-rules", SessionID: f.sessionID},
+		{Kind: "update-rules", SessionID: f.sessionID},
+		{Kind: "rescan"},
+		{Kind: "skip-scan", Epoch: 1},
+		{Kind: "add-manual", Vendor: "fixture", Path: "/tmp/fixture"},
+		{Kind: "install-bridge", InstanceID: "fixture-inst"},
+		{Kind: "unknown-command", SessionID: f.sessionID},
 		{Kind: ""},
 	}
 	for _, cmd := range cmds {
@@ -76,6 +80,9 @@ func TestBackendReadOnlySubmitDoesNotMutateEngine(t *testing.T) {
 		}
 		if cmd.Kind != "" && !strings.Contains(err.Error(), cmd.Kind) {
 			t.Fatalf("Submit 错误应携带命令 Kind=%q，实际 %q", cmd.Kind, err.Error())
+		}
+		if cmd.Kind == "" && !strings.Contains(err.Error(), "kind=") {
+			t.Fatalf("空 Kind 的错误也必须明确携带 kind=%q，实际 %q", cmd.Kind, err.Error())
 		}
 		wrapped := fmt.Errorf("调用方包装: %w", err)
 		if !errors.Is(wrapped, workbench.ErrCommandNotWired) {

@@ -307,7 +307,7 @@ func (f *fixture) waitStep(runID, stepID, want string) engine.Step {
 	if !found {
 		f.t.Fatalf("等待步骤 %s 进入 %s 超时：run %s 中没有该步骤", stepID, want, runID)
 	}
-	f.t.Fatalf("等待步骤 %s 进入 %s 超时（当前 status=%s err=%q）", stepID, want, last.Status, last.Err)
+	f.t.Fatalf("等待步骤 %s 进入 %s 超时（当前 status=%s reason=%q err=%q）", stepID, want, last.Status, last.Reason, last.Err)
 	return engine.Step{}
 }
 

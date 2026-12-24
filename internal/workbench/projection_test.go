@@ -20,7 +20,8 @@ import (
 
 // TestBackendProjectionMapsRealEngineSession 用真实 store + 真实临时 Git 仓库 + 脚本化 Runner
 // 经真实 Engine 命令创建会话并完成两个成员的工作包步骤，断言 Backend.Projection 只读映射
-// 与 Engine 投影一致、控制面零值、停证/Caps/Final 不伪造，且 UI 控制器只读消费不 panic。
+// 与 Engine 投影一致、未注入工作区/发现时控制面为空、角色模板来自真实内置模板、停证/Caps/Final
+// 不伪造，且 UI 控制器只读消费不 panic。
 func TestBackendProjectionMapsRealEngineSession(t *testing.T) {
 	f := newFixture(t)
 	f.start()
@@ -52,10 +53,29 @@ func TestBackendProjectionMapsRealEngineSession(t *testing.T) {
 	}
 
 	p := f.backend.Projection()
-	// P1a 控制面未接线：不得伪造工作区列表、模板、发现或通知。
-	if len(p.Workspaces) != 0 || len(p.RecentWorkspaces) != 0 || len(p.RoleTemplates) != 0 || p.Notice != "" ||
+	// 未注入 WithWorkspaces/WithDiscovery：工作区/最近目录/发现/通知保持空，不伪造。
+	if len(p.Workspaces) != 0 || len(p.RecentWorkspaces) != 0 || p.Notice != "" ||
 		!reflect.DeepEqual(p.Discovery, ui.DiscoveryProjection{}) {
-		t.Fatalf("P1a 控制面字段必须保持零值：%+v", p)
+		t.Fatalf("未注入的控制面字段应保持空：%+v", p)
+	}
+	// P2：RoleTemplates 由真实 roles.LoadAll 从内置模板加载（无用户/工作区覆盖）。
+	if len(p.RoleTemplates) != 3 {
+		t.Fatalf("RoleTemplates 应来自真实 roles.LoadAll 的三个内置模板，实际 %+v", p.RoleTemplates)
+	}
+	for _, want := range []string{"analyst", "coder", "reviewer"} {
+		found := false
+		for _, rt := range p.RoleTemplates {
+			if rt.ID != want {
+				continue
+			}
+			found = true
+			if !rt.Enabled || rt.Error != "" || rt.Source != "builtin" {
+				t.Fatalf("内置角色 %s 应为 Enabled=true、Source=builtin、无 Error：%+v", want, rt)
+			}
+		}
+		if !found {
+			t.Fatalf("RoleTemplates 缺少内置角色 %s：%+v", want, p.RoleTemplates)
+		}
 	}
 	if p.ActiveSessionID != f.sessionID {
 		t.Fatalf("ActiveSessionID 应指向 Engine 活动 run 所属会话 %q，实际 %q", f.sessionID, p.ActiveSessionID)
