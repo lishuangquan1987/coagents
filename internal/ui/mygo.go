@@ -492,6 +492,7 @@ func RunDesktopApp(title string, controller *Controller) error {
 type M3Actions struct {
 	OpenWorkspace  func(path string)
 	NewSession     func()
+	SelectSession  func(sessionID string)
 	SelectRole     func(role string)
 	SelectModel    func(model string)
 	ToggleFold     func(messageID string)
@@ -563,6 +564,9 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.NewSession == nil {
 		in.NewSession = func() { _ = c.NewSession() }
+	}
+	if in.SelectSession == nil {
+		in.SelectSession = func(id string) { _ = c.SelectSession(id) }
 	}
 	if in.SelectRole == nil {
 		in.SelectRole = func(r string) { _ = c.SetDefaultRole(r) }
@@ -672,6 +676,37 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					actions.NewSession()
 				}
 			}))
+		})
+		// 会话条：展示 M1 视图中的全部会话（含草稿/冻结/关闭与 run 状态），点击仅做本地切换，不发业务命令。
+		// 依赖签名覆盖会话 ID、active、生命周期与 run 状态，列表或状态变化时重渲染。
+		ui.DynamicOn(func() string {
+			v := snapshot()
+			parts := make([]string, 0, len(v.Sessions)+1)
+			parts = append(parts, v.ActiveSessionID)
+			for _, s := range v.Sessions {
+				parts = append(parts, fmt.Sprintf("%s|%t|%t|%t|%s", s.ID, s.Closed, s.Frozen, s.Run.Present, s.Run.Status))
+			}
+			return strings.Join(parts, "\x00")
+		}, func(string) {
+			v := snapshot()
+			if len(v.Sessions) == 0 {
+				return
+			}
+			ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				for _, s := range v.Sessions {
+					sess := s
+					click := ant.OnClick(func() {
+						if actions.SelectSession != nil {
+							actions.SelectSession(sess.ID)
+						}
+					})
+					if sess.ID == v.ActiveSessionID {
+						ant.Button(m3SessionLabel(sess), ant.Primary(), click)
+					} else {
+						ant.Button(m3SessionLabel(sess), click)
+					}
+				}
+			})
 		})
 		ui.Dynamic(func() {
 			v := snapshot()
@@ -806,6 +841,24 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 			})
 		})
 	})
+}
+
+// m3SessionLabel 生成会话条按钮的纯文本标签：会话 ID、生命周期状态（已关闭/已冻结/草稿）与可选 run 状态。
+// active 标识由按钮主色样式表达，不写入标签；文案只陈述投影事实，不改变 M1 的会话/冻结语义。
+func m3SessionLabel(s SessionView) string {
+	label := s.ID
+	switch {
+	case s.Closed:
+		label += "·已关闭"
+	case s.Frozen:
+		label += "·已冻结"
+	default:
+		label += "·草稿"
+	}
+	if s.Run.Status != "" {
+		label += "·" + s.Run.Status
+	}
+	return label
 }
 
 func renderM3ChatPanel(v M3View, actions M3Actions) {

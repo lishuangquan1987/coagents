@@ -29,10 +29,13 @@ type MemberBadge struct {
 // M3View 是 M3 桌面群聊主视图的只读投影：聚合 M1 会话/冻结/运行事实、
 // 群聊气泡、成员头像条与成员详情导航（drawer 或整页 page）。
 type M3View struct {
-	Width              int
-	Layout             LayoutParams
-	Bubbles            []BubbleView
-	Members            []MemberBadge
+	Width   int
+	Layout  LayoutParams
+	Bubbles []BubbleView
+	Members []MemberBadge
+	// Sessions 是当前 M1 视图的全部工作会话（含未冻结草稿、已冻结/已关闭会话及其 Run 状态），
+	// 沿用 M1 SessionView 的字段语义与投影顺序，供 M3 会话条只读渲染和本地切换使用。
+	Sessions           []SessionView
 	DetailOpen         bool
 	DetailPresentation string // "drawer" | "page"
 	Detail             NavState
@@ -603,6 +606,35 @@ func (c *M3Controller) SetDetailItems(items []DetailItemView) {
 
 // SetDraftInput 更新本地输入草稿（不发 Engine 命令）。
 func (c *M3Controller) SetDraftInput(text string) { c.m1.SetDraftInput(text) }
+
+// SelectSession 在已投影的会话间做纯本地导航，不调用 Engine.Submit：
+// 未知或已失效的会话只记录提示并保持当前活动会话与展示状态；切换到有效目标且活动会话确实变化时，
+// 清空旧会话的群聊/详情/运行路由等展示状态以及旧会话遗留的 M1 本地错误提示（不碰 Engine Projection.Notice），
+// 但保留 M1Controller 按会话隔离的草稿输入与选择器草稿。
+// 目标已是当前活动会话时返回 nil 且不重置任何状态，避免无谓丢失当前详情或提示。
+func (c *M3Controller) SelectSession(sessionID string) error {
+	if _, ok := findSessionProjection(c.eng.Projection(), sessionID); !ok {
+		return c.recordNotice(fmt.Errorf("未找到会话 %q", sessionID))
+	}
+	before := c.m1.View().ActiveSessionID
+	c.m1.SelectSession(sessionID)
+	after := c.m1.View().ActiveSessionID
+	// 校验通过后目标可能在两次投影读取之间被引擎移除：M1 仍停留在原活动会话，按失效 ID 拒绝且不重置。
+	if after != sessionID {
+		return c.recordNotice(fmt.Errorf("未找到会话 %q", sessionID))
+	}
+	if after == before {
+		return nil
+	}
+	// 旧会话的 M1 本地错误（如驱动不可用、冻结规则修改被拒）不属于新会话，先清 M1 本地提示再重置 M3 展示；
+	// 只清本地提示，不触碰 Engine Projection.Notice。锁序：先释放 m1.mu，再取 c.mu（与既有路径一致）。
+	c.m1.clearLocalNotice()
+	c.mu.Lock()
+	c.resetSessionViewLocked()
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
 
 // SetDefaultRole 修改未冻结会话的默认角色并提交 M1Engine.Submit；冻结后拒绝。
 func (c *M3Controller) SetDefaultRole(role string) error { return c.m1.SetDraftRole(role) }
@@ -1270,6 +1302,7 @@ func (c *M3Controller) View() M3View {
 		Layout:             layout,
 		Bubbles:            bubbles,
 		Members:            members,
+		Sessions:           append([]SessionView(nil), m1v.Sessions...),
 		DetailOpen:         c.detailOpen,
 		DetailPresentation: mode,
 		Detail:             c.nav,

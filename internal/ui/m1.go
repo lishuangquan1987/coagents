@@ -558,6 +558,15 @@ func (c *Controller) SelectSession(id string) {
 	c.mu.Unlock()
 }
 
+// clearLocalNotice 清除 M1 层的本地错误提示（不改 Engine Projection.Notice，也不动草稿）。
+// 供 M3 在成功切换会话后清掉旧会话遗留的本地提示，使 View 回落到 Engine 的最新投影提示。
+func (c *Controller) clearLocalNotice() {
+	c.mu.Lock()
+	c.localNotice = ""
+	c.localNoticeSet = false
+	c.mu.Unlock()
+}
+
 // NewSession 在当前工作目录新建独立工作会话；旧会话与其进程/规则保持不变。
 func (c *Controller) NewSession() error {
 	p := c.eng.Projection()
