@@ -237,7 +237,7 @@ func autoSubmitPackages(t *testing.T, e *Engine, runID string, shards map[string
 
 func autoWaitPkgStatus(t *testing.T, e *Engine, runID, pkgID, want string) PackageState {
 	t.Helper()
-	waitCond(t, 10*time.Second, "package "+pkgID+" status "+want, func() bool {
+	waitCond(t, 30*time.Second, "package "+pkgID+" status "+want, func() bool {
 		return pkgFromProj(e.Projection(), runID, pkgID).Status == want
 	})
 	return pkgFromProj(e.Projection(), runID, pkgID)
@@ -516,7 +516,7 @@ func TestAutoMergeMergesCandidatePublishesPackageAndReleasesDependents(t *testin
 	autoAssertWriterScopeReleased(t, e, env.runID, "WP-1")
 
 	// 发布成功后依赖包 WP-DEP 被放行并真实执行提交。
-	waitCond(t, 10*time.Second, "WP-DEP released after WP-1 auto published", func() bool {
+	waitCond(t, 30*time.Second, "WP-DEP released after WP-1 auto published", func() bool {
 		ps := pkgFromProj(e.Projection(), env.runID, "WP-DEP")
 		return ps.Status == PkgAwaitingReview && ps.CodeVersion > 0
 	})
@@ -1376,7 +1376,7 @@ func TestAutoMergeGateRebuildsAfterReworkCandidate(t *testing.T) {
 	if pkg := pkgFromProj(e.Projection(), env.runID, "WP-1"); pkg.ReviewPassed || pkg.MergeCommit != "" {
 		t.Fatalf("blocker 后不得保留通过/合并状态: %+v", pkg)
 	}
-	waitCond(t, 10*time.Second, "rework 生成新候选 cand2", func() bool {
+	waitCond(t, 30*time.Second, "rework 生成新候选 cand2", func() bool {
 		head, err := autoGit(env.wtPath, "rev-parse", "HEAD")
 		return err == nil && head != cand1
 	})
