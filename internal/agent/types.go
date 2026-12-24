@@ -89,6 +89,15 @@ type Request struct {
 	Sandbox   SandboxPolicy
 	Approval  ApprovalPolicy
 	Model     string
+
+	// RunID/IntentID/RepoIdentity/Plan/Gate 由 Engine 的 Runner 注入：Gate 是每次
+	// 真实执行（tool/RPC/进程/模型回合）前的写域准入门，驱动拒绝时绝不执行该动作。
+	// 非 Engine 编排的独立单轮调用（如 M1 本地直跑）不注入 Gate，行为保持不变。
+	RunID        string
+	IntentID     string     // 写域预留 IntentID（无预留的步骤为空）
+	RepoIdentity string     // 规范仓库身份（路径域换算基准）
+	Plan         ActionPlan // 步骤级动作计划
+	Gate         AdmitGate
 }
 
 // Result preserves the driver's final observations; ExitCode is not proof of effect completion.

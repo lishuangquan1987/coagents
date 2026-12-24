@@ -48,6 +48,25 @@ func (d *Driver) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- 
 		return res, facts, res.Err
 	}
 
+	// I4：模型回合（实际启动入口子进程）之前先过写域准入门；拒绝时绝不解析入口、不探测、不启动进程。
+	// 该门是运行路径上的第一道硬屏障，先于 manifest 校验/Probe/沙箱映射等一切前置检查。
+	if req.Gate != nil {
+		turnSandbox := req.Sandbox
+		if turnSandbox == "" {
+			turnSandbox = req.Role.Sandbox
+		}
+		dec := req.Gate.AdmitAction(agent.GateRequest{
+			IntentID: req.IntentID, RunID: req.RunID, SessionID: req.SessionID, Member: req.MemberID,
+			Kind: "model", Tool: req.Plan.Tool, Plan: req.Plan, Cwd: req.Cwd, RepoIdentity: req.RepoIdentity,
+			Frozen: agent.GatePermission{Sandbox: turnSandbox, ReadOnly: turnSandbox == agent.SandboxPolicy("read-only")},
+		})
+		if !dec.Allowed {
+			res.Err = fmt.Errorf("dsh: scope gate denied model turn before process start (%s): %s", dec.Status, strings.Join(dec.Reasons, "; "))
+			res.ErrKind = agent.ErrScopeBlocked
+			return res, facts, res.Err
+		}
+	}
+
 	entry := d.resolveEntry()
 
 	// I5：有 VerifiedManifest 时必须通过 Validate 且 EntryArgv[0] 匹配；

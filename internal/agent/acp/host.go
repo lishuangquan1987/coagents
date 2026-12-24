@@ -24,6 +24,17 @@ type HostConfig struct {
 	RequestApproval   RequestApprovalFunc
 	MaxTerminalOutput int
 	Cwd               string // 会话工作目录：相对路径以此为基准解析，而非驱动进程 cwd
+	// Gate 是写域准入门（engine 装配处把 ScopeManager.Admit 适配注入）。
+	// 非 nil 时，宿主在每次实际执行 fs/terminal 写/读类动作与权限 RPC 前先过 Admit；
+	// 被拒绝时返回结构化 HostError（scope-blocked）且绝不执行该动作，并记录供驱动上报。
+	Gate     agent.AdmitGate
+	RunID    string
+	IntentID string
+	Member   string
+	// RepoIdentity 是 Engine 侧规范仓库身份；逐工具写键换算回仓库相对键时必须带同一身份，
+	// 否则预留覆盖校验会因 Identity 不等而误拒合法写。
+	RepoIdentity string
+	Frozen       agent.GatePermission
 }
 
 type terminalSession struct {
@@ -74,11 +85,24 @@ type Host struct {
 	apprPol   agent.ApprovalPolicy
 	maxOutput int
 	baseCwd   string
+	gate      agent.AdmitGate
+	runID     string
+	intentID  string
+	member    string
+	repoID    string
+	frozen    agent.GatePermission
 
 	mu        sync.Mutex
 	terminals map[string]*terminalSession
 	termSeq   atomic.Int64
 	closed    bool
+	denials   []hostGateDenial
+}
+
+// hostGateDenial 记录一次被准入门拒绝的宿主动作，供驱动在整轮结束时如实上报。
+type hostGateDenial struct {
+	Method   string
+	Decision agent.GateDecision
 }
 
 // NewHost 创建宿主能力执行器。
@@ -93,8 +117,60 @@ func NewHost(cfg HostConfig) *Host {
 		apprPol:   cfg.ApprovalPolicy,
 		maxOutput: limit,
 		baseCwd:   cfg.Cwd,
+		gate:      cfg.Gate,
+		runID:     cfg.RunID,
+		intentID:  cfg.IntentID,
+		member:    cfg.Member,
+		repoID:    cfg.RepoIdentity,
+		frozen:    cfg.Frozen,
 		terminals: make(map[string]*terminalSession),
 	}
+}
+
+// admitScope 在执行副作用前对单次宿主动作做写域准入；拒绝时返回结构化 HostError 并记录。
+// Plan 一律用 DescribeHostActionIn 的输出填充（与实际执行共用路径解析），不用模型自述。
+func (h *Host) admitScope(method string, params json.RawMessage) *agent.HostError {
+	return h.AdmitHostAction(method, params)
+}
+
+// AdmitHostAction 是宿主单次动作的写域准入门入口（导出以便组合测试与审计核对）；
+// 行为与内部各工具执行前的 admitScope 完全一致：拒绝返回结构化 HostError 并记录，绝不执行。
+func (h *Host) AdmitHostAction(method string, params json.RawMessage) *agent.HostError {
+	if h.gate == nil {
+		return nil
+	}
+	kind := "tool"
+	if method == "session/request_permission" {
+		kind = "rpc"
+	}
+	plan, err := DescribeHostActionIn(h.policy, h.baseCwd, method, params)
+	if err != nil {
+		// DescribeHostActionIn 正常不返回错误；保守按 Unknown 域继续走门，不静默绕过。
+		plan = agent.ActionPlan{EntryProfile: "acp-host", Tool: method, Operation: method}
+		plan.WriteKeys = agent.DomainSet{Complete: false, UnknownCause: "describe host action failed: " + err.Error()}
+	}
+	dec := h.gate.AdmitAction(agent.GateRequest{
+		IntentID: h.intentID, RunID: h.runID, Member: h.member, RepoIdentity: h.repoID,
+		Kind: kind, Tool: plan.Tool, Plan: plan, Args: params, Cwd: h.baseCwd,
+		Frozen: h.frozen,
+	})
+	if dec.Allowed {
+		return nil
+	}
+	h.mu.Lock()
+	h.denials = append(h.denials, hostGateDenial{Method: method, Decision: dec})
+	h.mu.Unlock()
+	return &agent.HostError{
+		Code:    CodeUnsupported,
+		Message: "scope-blocked (" + dec.Status + "): " + strings.Join(dec.Reasons, "; "),
+	}
+}
+
+// GateDenials 返回本会话宿主被准入门拒绝的动作记录。
+func (h *Host) GateDenials() []hostGateDenial {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]hostGateDenial(nil), h.denials...)
 }
 
 // Handle 按方法名执行宿主请求；不支持、未授权或参数非法一律返回 *agent.HostError。
@@ -115,6 +191,10 @@ func (h *Host) Handle(ctx context.Context, method string, params json.RawMessage
 	case "terminal/release":
 		return h.termRelease(params)
 	case "session/request_permission":
+		// 权限 RPC 同样先过准入门：Cancelling/Unknown 屏障存在时不向审批通道发送请求。
+		if herr := h.admitScope("session/request_permission", params); herr != nil {
+			return nil, herr
+		}
 		return h.approver.HandlePermission(ctx, h.policy, h.apprPol, params)
 	default:
 		return nil, &agent.HostError{Code: CodeMethodNotFound, Message: "method not found: " + method}
@@ -294,6 +374,10 @@ func (h *Host) readFile(params json.RawMessage) (any, *agent.HostError) {
 	if herr != nil {
 		return nil, herr
 	}
+	// 实际读文件之前过写域准入门（Cancelling 期间连不相交只读也拒绝）。
+	if herr := h.admitScope("fs/read_text_file", params); herr != nil {
+		return nil, herr
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, &agent.HostError{Code: CodeInternalError, Message: "read file failed: " + err.Error()}
@@ -358,6 +442,10 @@ func (h *Host) writeFile(params json.RawMessage) (any, *agent.HostError) {
 	if herr != nil {
 		return nil, herr
 	}
+	// 实际写盘（含 MkdirAll 的目录副作用）之前过写域准入门。
+	if herr := h.admitScope("fs/write_text_file", params); herr != nil {
+		return nil, herr
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, &agent.HostError{Code: CodeInternalError, Message: "create parent directory: " + err.Error()}
 	}
@@ -405,6 +493,10 @@ func (h *Host) termCreate(params json.RawMessage) (any, *agent.HostError) {
 	}
 	if fi, err := os.Stat(cwdResolved); err != nil || !fi.IsDir() {
 		return nil, invalidParams("terminal cwd is not an accessible directory")
+	}
+	// 实际启动进程之前过写域准入门；terminal 进程域是 Unknown，有活跃屏障时一律拒绝。
+	if herr := h.admitScope("terminal/create", params); herr != nil {
+		return nil, herr
 	}
 
 	argv := append([]string{p.Command}, p.Args...)
@@ -669,7 +761,16 @@ func DescribeHostActionIn(policy agent.HostPolicy, cwd, method string, args json
 		plan.WriteKeys = agent.DomainSet{Complete: true, Keys: []agent.DomainKey{key}, EvidenceRef: string(args)}
 		return plan, nil
 
+	case "session/request_permission":
+		// 权限协商本身不触碰任何共享资源（真正的工具随后仍逐个过门）；
+		// 声明为完整空域，避免在审批通道上必然 scope-blocked。
+		plan.ReadKeys = agent.DomainSet{Complete: true, Keys: []agent.DomainKey{}, EvidenceRef: string(args)}
+		plan.WriteKeys = agent.DomainSet{Complete: true, Keys: []agent.DomainKey{}, EvidenceRef: string(args)}
+		return plan, nil
+
 	case "terminal/create", "terminal/output", "terminal/wait_for_exit", "terminal/kill", "terminal/release":
+		// 已知限制：非成熟 terminal profile 声明域 Unknown，写域 Complete=false 在 Admit 中必然阻断。
+		// 这是任务 9「非成熟 profile=Unknown 不可判不交」的诚实语义，不是有活跃屏障才拒。
 		return unknown("terminal process may read/write arbitrary resources (pipes, redirection, child processes); no finite domain proof")
 	default:
 		return unknown("no mature profile declared for method " + method + "; cannot prove finite domain; original=" + string(args))

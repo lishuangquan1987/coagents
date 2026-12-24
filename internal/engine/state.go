@@ -86,6 +86,7 @@ type StepSpec struct {
 	EntryVersion               string
 	BackendSessionID           string
 	Model                      string
+	RepoIdentity               string // 规范仓库身份：launchStep 注入，供准入门把宿主绝对路径键换算回仓库相对域
 	Prompt                     string
 	RolePrompt                 string
 	Approval                   string

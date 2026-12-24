@@ -146,9 +146,20 @@ func waitTimeout(done <-chan struct{}, timeout time.Duration) bool {
 	}
 }
 
+// gateContext 是一次运行内传给宿主 Host 的准入门上下文（来自 Engine 注入的 Request）。
+type gateContext struct {
+	gate   agent.AdmitGate
+	runID  string
+	intent string
+	member string
+	frozen agent.GatePermission
+	// repoIdentity 沿 Request.RepoIdentity 透传给宿主逐工具门（见 gate.go 说明）。
+	repoIdentity string
+}
+
 // startSession 启动一个 ACP 入口子进程与独立 JSON-RPC Client，并挂接本轮专属 Host。
 // 所有 procDone 与回收逻辑只闭包捕获本次局部变量，绝不跨会话操作其它 Run 的进程。
-func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.HostPolicy, apprPol agent.ApprovalPolicy) (*runSession, error) {
+func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.HostPolicy, apprPol agent.ApprovalPolicy, gc gateContext) (*runSession, error) {
 	if len(d.cfg.Command) == 0 || strings.TrimSpace(d.cfg.Command[0]) == "" {
 		return nil, errors.New("acp command is empty")
 	}
@@ -193,6 +204,12 @@ func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.Host
 		RequestApproval:   d.cfg.RequestApproval,
 		MaxTerminalOutput: 1 << 20,
 		Cwd:               cwd,
+		Gate:              gc.gate,
+		RunID:             gc.runID,
+		IntentID:          gc.intent,
+		Member:            gc.member,
+		RepoIdentity:      gc.repoIdentity,
+		Frozen:            gc.frozen,
 	})
 
 	if err := cmd.Start(); err != nil {
@@ -304,7 +321,7 @@ func (d *Driver) initializeWithPolicy(ctx context.Context, cli *Client, policy a
 
 // Handshake 启动入口执行一次 initialize 协商后回收该探测进程；不与 Run 共享子进程或 Client。
 func (d *Driver) Handshake(ctx context.Context) (agent.Caps, error) {
-	sess, err := d.startSession(ctx, "", d.cfg.HostPolicy, d.effectiveApprovalPolicy("", ""))
+	sess, err := d.startSession(ctx, "", d.cfg.HostPolicy, d.effectiveApprovalPolicy("", ""), gateContext{})
 	if err != nil {
 		return agent.Caps{}, err
 	}
@@ -497,6 +514,26 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	// 生效审批与沙箱策略
 	effApproval := d.effectiveApprovalPolicy(req.Approval, req.Role.Approval)
 	effSandbox := effectiveSandboxPolicy(req.Sandbox, req.Role.Sandbox)
+
+	// I4：模型回合（实际启动入口子进程）之前先过写域准入门；拒绝时绝不启动进程，也不发任何 wire 请求。
+	gc := gateContext{
+		gate: req.Gate, runID: req.RunID, intent: req.IntentID, member: req.MemberID,
+		repoIdentity: req.RepoIdentity,
+		frozen:       agent.GatePermission{Sandbox: effSandbox, ReadOnly: effSandbox == agent.SandboxPolicy("read-only")},
+	}
+	if req.Gate != nil {
+		dec := req.Gate.AdmitAction(agent.GateRequest{
+			IntentID: req.IntentID, RunID: req.RunID, SessionID: req.SessionID, Member: req.MemberID,
+			Kind: "model", Tool: req.Plan.Tool, Plan: req.Plan, Cwd: cwdAbs, RepoIdentity: req.RepoIdentity,
+			Frozen: gc.frozen,
+		})
+		if !dec.Allowed {
+			res.ErrKind = agent.ErrScopeBlocked
+			res.Err = fmt.Errorf("acp: scope gate denied model turn before session start (%s): %s", dec.Status, strings.Join(dec.Reasons, "; "))
+			return res, res.Err
+		}
+	}
+
 	runPolicy := d.cfg.HostPolicy
 	runPolicy.WritableRoots = narrowRootsToCwd(runPolicy.WritableRoots, cwdAbs)
 	runPolicy.ApprovalID = ""
@@ -527,7 +564,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		}
 	}
 
-	sess, err := d.startSession(ctx, cwdAbs, runPolicy, effApproval)
+	sess, err := d.startSession(ctx, cwdAbs, runPolicy, effApproval, gc)
 	if err != nil {
 		return agent.Result{Err: err}, err
 	}
@@ -660,6 +697,48 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		if reaped := sess.teardown(); reaped {
 			facts.ProcessTreeReaped = true
 			facts.ClosedOutputs = true
+		}
+		// I4：本轮内任何宿主动作被准入门拒绝时，整轮结果必须如实失败（scope-blocked），
+		// 绝不因模型正常结束回合而吞掉拒绝继续当作成功。例外：权限协商 RPC 本身无共享副作用
+		// （其声明为完整空域，真正的工具仍逐个过门），单独的 request_permission 拒绝是审批通道
+		// 受限的诚实信号，不升级为整轮失败。
+		if sess.host != nil {
+			var hardDenials, softDenials []hostGateDenial
+			for _, dd := range sess.host.GateDenials() {
+				if dd.Method == "session/request_permission" {
+					softDenials = append(softDenials, dd)
+					continue
+				}
+				hardDenials = append(hardDenials, dd)
+			}
+			if len(softDenials) > 0 {
+				parts := make([]string, 0, len(softDenials))
+				for _, dd := range softDenials {
+					parts = append(parts, dd.Method+"("+dd.Decision.Status+"): "+strings.Join(dd.Decision.Reasons, "; "))
+				}
+				if ev != nil {
+					select {
+					case ev <- agent.Event{Kind: agent.EventError, Text: "acp: permission negotiation denied by scope gate (non-fatal): " + strings.Join(parts, " | ")}:
+					default:
+					}
+				}
+			}
+			if len(hardDenials) > 0 {
+				parts := make([]string, 0, len(hardDenials))
+				for _, dd := range hardDenials {
+					parts = append(parts, dd.Method+"("+dd.Decision.Status+"): "+strings.Join(dd.Decision.Reasons, "; "))
+				}
+				denialErr := fmt.Errorf("acp: scope gate denied %d host action(s): scope-blocked; %s", len(hardDenials), strings.Join(parts, " | "))
+				res.Err = errors.Join(res.Err, denialErr)
+				res.ErrKind = agent.ErrScopeBlocked
+				err = errors.Join(err, denialErr)
+				if ev != nil {
+					select {
+					case ev <- agent.Event{Kind: agent.EventError, Text: denialErr.Error()}:
+					default:
+					}
+				}
+			}
 		}
 		d.setLastStopFacts(facts)
 	}()

@@ -17,8 +17,11 @@ import (
 )
 
 // AgentRunner 把真实 agent.Agent 适配为 Engine 的 Runner 接口。
+// Gate 是写域准入门：真实装配路径必须配置（用 NewScopeAdmitGate 适配 ScopeManager）；
+// 未配置时 Run 拒绝启动任何步骤（fail-closed，不得静默放行），测试夹具须显式注入测试 gate。
 type AgentRunner struct {
 	Agents map[string]agent.Agent
+	Gate   agent.AdmitGate
 }
 
 // NewAgentRunner 创建基于 agent.Agent 注册表的 Runner；key 为 AgentID 或 "default"。
@@ -27,7 +30,12 @@ func NewAgentRunner(agents map[string]agent.Agent) *AgentRunner {
 }
 
 // Run 调用对应 agent.Agent.Run，将流式事件转发到 emit，并汇总终结 StepResult。
+// 未配置写域准入门时拒绝启动（fail-closed），绝不静默放行真实驱动执行。
 func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
+	if r.Gate == nil {
+		return StepResult{WriteState: WriteUnknown},
+			fmt.Errorf("AgentRunner 未配置写域准入门（scope admission gate），拒绝启动步骤 %s", spec.ID)
+	}
 	ag := r.Agents[spec.AgentID]
 	if ag == nil {
 		ag = r.Agents["default"]
@@ -63,6 +71,10 @@ func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEven
 			},
 			Schema: spec.Schema, Sandbox: agent.SandboxPolicy(spec.Sandbox),
 			Approval: agent.ApprovalPolicy(spec.Approval), Model: spec.Model,
+			// I4：注入写域准入门与步骤作用域上下文；驱动在每次真实 tool/RPC/进程/模型回合前调用。
+			// IntentID 仅在本步确实持有写域预留时非空（launchStep 填充），无预留步骤传空避免误判。
+			RunID: spec.RunID, IntentID: spec.ScopeIntentID,
+			RepoIdentity: spec.RepoIdentity, Plan: spec.ActionPlan, Gate: r.Gate,
 		}, evCh)
 		close(evCh)
 		done <- runOutcome{res: res, err: err}
@@ -234,6 +246,16 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 
 	beforeCopy := before
 	foreignCopy := foreignBefore
+	// I4：为真实驱动执行注入写域准入门上下文（只改本步启动副本，不改冻结的 StepSpec）。
+	// RepoIdentity 供准入门把宿主绝对路径键换算回仓库相对域；仅在本步确实持有写域预留时
+	// 携带 IntentID，只读/无预留步骤传空，避免 Admit 误判「预留不存在」而阻断合法只读调用。
+	runSpec := step.StepSpec
+	runSpec.RepoIdentity = canonicalRepoIdentity(st)
+	if _, hasScope, terr := e.scopes.Tombstone(scopeIntentID(step)); terr == nil && hasScope {
+		runSpec.ScopeIntentID = scopeIntentID(step)
+	} else {
+		runSpec.ScopeIntentID = ""
+	}
 	go func(spec StepSpec) {
 		evSink := func(ev StepEvent) {
 			if ev.StepID == "" {
@@ -309,7 +331,7 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 		}
 		cancel()
 		_ = e.EmitStepEvent(finalEv)
-	}(step.StepSpec)
+	}(runSpec)
 	return nil
 }
 

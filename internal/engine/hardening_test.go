@@ -405,8 +405,24 @@ func TestEngineHardeningReadOnlyContinueCanBeCancelled(t *testing.T) {
 	if !step.CancelRequested {
 		t.Fatalf("取消标记未保留: %+v", step)
 	}
-	if _, ok, err := e.scopes.Tombstone(scopeIntentID(&step)); err != nil || ok {
-		t.Fatalf("只读步骤取消不得创建假写域墓碑: ok=%v err=%v", ok, err)
+	// 只读 continue 带 outbox 白名单（review.json）时允许且仅允许窄的 outbox 写键预留；
+	// 绝不出现 Unknown/通配假写域墓碑。取消与停止证明随既有写键路径工作。
+	if ts, ok, terr := e.scopes.Tombstone(scopeIntentID(&step)); terr != nil {
+		t.Fatal(terr)
+	} else if !ok {
+		t.Fatal("带 outbox 白名单的只读 continue 必须持有窄 outbox 写键预留")
+	} else {
+		if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+			t.Fatalf("只读步骤预留不得携带 Unknown 域: %+v", ts)
+		}
+		if len(ts.WriteKeys) == 0 {
+			t.Fatalf("只读步骤预留必须仅含 outbox 写键: %+v", ts)
+		}
+		for _, k := range ts.WriteKeys {
+			if !strings.HasPrefix(NormalizeScopePath(k.Resource), ".coagents/outbox/reviewer.main/") {
+				t.Fatalf("只读步骤预留只允许 outbox 写键: %v", ts.WriteKeys)
+			}
+		}
 	}
 	tombstones, err := e.st.OpenTombstones(res.RunID)
 	if err != nil {
@@ -1115,6 +1131,8 @@ func (a *hardeningCaptureAgent) Run(ctx context.Context, req agent.Request, ev c
 func TestEngineHardeningAgentRunnerPassesFrozenRole(t *testing.T) {
 	ag := &hardeningCaptureAgent{}
 	runner := NewAgentRunner(map[string]agent.Agent{"fake": ag})
+	// AgentRunner 未配置写域准入门时拒绝启动（fail-closed）；测试夹具显式注入放行门。
+	runner.Gate = allowAllGate
 	spec := StepSpec{
 		ID: "h-role", RunID: "r1", MemberID: "coder.c1", AgentID: "fake",
 		Prompt: "user prompt", RolePrompt: "frozen role prompt", RoleOwns: []string{"outbox/report.md"},
@@ -1142,6 +1160,10 @@ func TestEngineHardeningAgentRunnerPassesFrozenRole(t *testing.T) {
 	}
 	if got.Model != "selected-model" || got.MemberID != "coder.c1" || got.SessionID != "old-session" || got.Cwd != spec.Worktree {
 		t.Fatalf("模型/成员/会话/工作目录透传错误: %+v", got)
+	}
+	// I4：准入门与作用域上下文必须随请求注入（无预留步骤 IntentID 为空）。
+	if got.Gate == nil || got.RunID != spec.RunID || got.IntentID != "" {
+		t.Fatalf("写域准入门上下文注入错误: gate=%v runID=%q intentID=%q", got.Gate, got.RunID, got.IntentID)
 	}
 	if string(got.Schema) != `{"type":"object"}` || string(got.Role.Schema) != `{"type":"object"}` {
 		t.Fatalf("结构约束未同时透传: req=%s role=%s", got.Schema, got.Role.Schema)

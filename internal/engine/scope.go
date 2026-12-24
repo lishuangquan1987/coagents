@@ -487,6 +487,29 @@ func isWriteToolName(name string) bool {
 		strings.Contains(l, "delete") || strings.Contains(l, "patch") || strings.Contains(l, "move")
 }
 
+// isOutboxOnlyWrite 判断写键是否全部落在成员专属 outbox 收集目录内
+// （".coagents/outbox/<member>/..."）。read-only 角色的唯一写交付物是这一目录下的白名单文件，
+// 引擎按 StepSpec.OutboxOwns 为其精确预留；这些键对应的写入不按越权写拒绝。
+func isOutboxOnlyWrite(keys []DomainKey) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for _, k := range keys {
+		if k.Kind != "path" {
+			return false
+		}
+		res := NormalizeScopePath(k.Resource)
+		if !strings.HasPrefix(res, ".coagents/outbox/") {
+			return false
+		}
+		rest := strings.TrimPrefix(res, ".coagents/outbox/")
+		if rest == "" || !strings.Contains(rest, "/") || strings.HasPrefix(rest, "/") {
+			return false
+		}
+	}
+	return true
+}
+
 func reservationCoversKey(ts ScopeTombstone, k DomainKey) bool {
 	if k.Kind == "path" {
 		res := NormalizeScopePath(k.Resource)
@@ -558,8 +581,17 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 
 	readOnly := req.Frozen.ReadOnly || req.Frozen.Sandbox == agent.SandboxPolicy("read-only")
 	hasWriteKeys := len(req.Write.Keys) > 0
+	// read-only 角色声明的唯一 outbox 交付物（如 reviewer 的 review.json）由引擎为其精确预留：
+	// 写键被该 IntentID 预留逐键覆盖时是角色冻结规则要求的交付动作，不按越权写拒绝；
+	// 预留之外或未关联预留的写仍一律 Denied。
+	readOnlyOutboxDelivery := false
 	if readOnly && (hasWriteKeys || len(req.Plan.WriteKeys.Keys) > 0 || isWriteToolName(req.ToolName) || isWriteToolName(req.Plan.Tool) || kind == "publish") {
-		return ScopeDecision{Allowed: false, Status: ScopeDenied, Reasons: []string{"冻结权限为 read-only，禁止写键/写工具/发布动作"}}
+		if req.IntentID != "" && kind == "tool" && req.Write.Complete &&
+			len(req.Plan.WriteKeys.Keys) == len(req.Write.Keys) && isOutboxOnlyWrite(req.Write.Keys) {
+			readOnlyOutboxDelivery = true
+		} else {
+			return ScopeDecision{Allowed: false, Status: ScopeDenied, Reasons: []string{"冻结权限为 read-only，禁止写键/写工具/发布动作"}}
+		}
 	}
 
 	// 关联自身预留时：核对 scope revision 一致且本次写键不越出预留范围。
@@ -578,6 +610,9 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 			if !reservationCoversKey(ts, wk) {
 				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"写键越出预留写域范围，需使用新 IntentID 重新预留: " + DomainScopeRef(wk)}}
 			}
+		}
+		if readOnlyOutboxDelivery && ts.Member != req.Member {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"read-only outbox 交付预留与请求成员不一致: " + req.IntentID}}
 		}
 	}
 

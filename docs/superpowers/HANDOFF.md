@@ -56,72 +56,41 @@
 
 ---
 
-## 2. 工作树中未提交的文件（明天直接接着改）
+## 2. 当前状态（2026-12-24 上午接手后更新；原 2.1–2.4 的未提交现场已全部落地提交）
 
-### 2.1 Task 11 Engine 核心（文件已落盘，正在修审核问题，3 个测试暂时 FAIL）
+### 2.1 已完成并推送的新提交（在 98f0b45 之后的 789a3ed/e3642e8 基础上）
 
-文件：`internal/engine/state.go`、`engine.go`、`commands.go`、`scheduler.go`、`delivery.go`、`engine_test.go`、`delivery_test.go`。
+| Commit | 内容 | 审核 |
+| --- | --- | --- |
+| `789a3ed` | Task 11/13/14 主体 + M3 UI 集成（engine 命令/交付/发布/恢复/会话、m3 UI、cmd 装配） | Task 13 部分、M3 UI 已由当时审核覆盖 |
+| `e3642e8` | 计划/HANDOFF/用户文档收尾提交 | docs |
+| `d46ff50` | Task 11 调度与证据边界修复：调度读写域互斥、`step.submit` 沿用成员后端会话、取消未证实停止只锁真实写键、冷启动承接原 IntentID、queued 打回幂等（PendingRework 入队前持久化）、`frozenMember` 冻结成员校验、显式冷启动元数据、`finishRun` 拒绝排队步骤、只读 Continue 受信 ActionPlan（`ContinueWithPlan`）、成员锁归属 `LockedStepID`、StopFacts 归属校验与解锁后自动调度；新增 `internal/engine/hardening_test.go` 12→18 条回归 | 独立审核 4 轮后通过（I4 真实驱动逐工具 Admit 未接线，作为已知缺口保留，见 2.3） |
+| `cd5ceda` | Task 14 会话冻结/恢复修复：`Reconcile` 只认落盘事件精确 actionId+Digest、已验证 merge 走祖先核验并 `CompleteRecoveredIntent`（`Intent.Recovered` provenance）收敛、`SettleRecoveredStep` 多 intent 全终态才收敛、`RepairRecoveredMetaLedger` 补修 meta 账本与 tx.json 快照、位置恢复备份 canonical 键/显式备份优先/写后回滚/成功后才写审计、`EvaluateColdStart` 权威步骤入口严格核对、恢复选项 ID 与 `ChooseStepRecovery` 对齐、`ScanRecovery` 自愈与计数一致、cancelling 步骤收敛 | 独立审核 6 轮后通过 |
 
-- **20 个计划具名测试原先已全部 PASS**；刚才 Task 11 按独立审核修复了 C1–C5 和 I1–I8（大部分已落盘：重启从 `LoadSessionSnapshot` 恢复规则并核对 digest、`RolePrompt`/`RoleOwns`/`Approval` 透传给 `AgentRunner`、删 ReadOnly Unknown 豁免与 `ReadKeys.Complete=false` 互斥、跨 run 同成员互斥、`e.vers`/`st.Version` 递增、账本顺序与错误返回、queued 重启重建队列、成员停证解锁、冷启动原 session/版本严格校验、缺 manifest Unknown 写集、取消错误不吞、死代码清理、`isWorkManual` 辅助函数用 `ParseFrozenMerge`）。
-- **修复后还没调稳的 3 个测试失败**：
-  1. `TestOneWriterPerDomainAndMemberParallelAcrossMembers`（WP-A 与 WP-B 超时未并发）——大概率是新增「跨 run 同 repo 写域互斥 / 双源 tombstone 检查 / 同 worktree 或 Identity 互斥」误判了测试夹具（测试里两个包是否共享默认 worktree 或 Identity 用了同一 cwd），请对照 `scheduler.go` `canAdmit` 排查。
-  2. `TestColdStartOnlyExplicitExpiredSameFrozenContext`（未产生 ColdStarted 步骤）——刚收紧的 `canColdStart` 要求 `Origin=="resume"` 或 `PriorSessionID != ""`，检查测试触发的 initial/resume 步骤满足哪个条件，核对实现与计划「原 `req.SessionID` 非空」哪个准确（若测试场景是 resume 但 `Origin` 字段名不匹配，放宽或对齐条件）。
-  3. `TestCancelDoesNotAutoRestartStep`（等待 s2 完成超时）——检查成员锁 `mb.Locked` 在取消后阻止了 s2，或取消步骤 tombstone 残留 `Cancelling` 被 `canAdmit` 拦截未闭合。
-- **审核员还提了两点未写完**：
-  - 尚未写 `TestEngineHardening...` 回归测试固化 C1–C5/I1–I7 的防回归断言。
-  - `applyValidatedReview` 目前统一保守停在 `PkgPassed`（`isWorkManual` 已定义但未真正接 `PublicationManager` 自动合并）。建议后续把 `work=auto` 接上 `NewPublicationManager(...).AutoMergeWork`（需同时传 Gate/范围/StopFacts），manual 保持登记候选等确认。
-  - I4 收紧了 `WriteState == WriteUnknown` 时不盲目 `confirmReworkConsumed`（标 NeedsHuman），确认现有 20 条测试里 runner 返回是否需补 `WriteState: WriteWritten`。
+### 2.2 已知限制与语义说明（I4 已接线，见 2.1 追加提交）
 
-### 2.2 Task 13 合并与人工动作（已修复并独立复核通过，但尚未 commit）
+- **真实驱动逐工具 `ScopeManager.Admit` 已接线（原 I4 缺口已闭合）**：`internal/agent/gate.go` 定义驱动侧窄契约（依赖方向：agent 不 import engine）；engine 侧 `NewScopeAdmitGate(sm)` 适配；`AgentRunner.Gate` 未配置即拒绝启动（fail-closed）；acp 宿主对 fs/read、fs/write、terminal/create 在实际执行前过门，拒绝返回结构化 HostError(-32000 scope-blocked) 并汇总整轮失败；dsh `RunWithFacts` 在探测/启动进程前第一道屏障；engine 步骤持有预留时 launchStep 写 `StepSpec.RepoIdentity` 并注入 Request。写者 outbox 白名单（`.coagents/outbox/<member>/<file>`）已并入写域预留（`outboxDomainKeys`）。read-only 角色（reviewer）经宿主写自己 outbox 交付物是经审核接受的最小语义扩展：仅当 IntentID 关联预留、写键全部落在该成员 outbox 且逐键被预留覆盖时放行（`scope.go` read-only 分支），其余只读写仍 Denied。
+- **M1 路径无写者互斥（已知限制）**：M1 直跑轮次无步骤生命周期、不产生 Reserve，`<GlobalDir>/scope-barriers` 恒为空；同仓并发 M1 writer 轮互不阻断。跨会话互斥待会话存储收敛到同一 scope 根后生效。
+- **M1 ACP 驱动 HostPolicy 能力全关（已知限制）**：`ui/engine_bridge.go` 的 M1 直跑对 ACP 传零值 Config，宿主 fs/terminal 均不可用，逐工具门在该路径实际不触发；逐工具门真正生效于 engine/M2 装配（`AgentRunner.Gate`）。
+- **terminal/create 与 session/request_permission**：terminal 非 mature profile 声明域 Unknown，真实门下必然阻断（诚实语义，非有屏障才拒）；request_permission 声明为完整空域（权限协商无共享副作用），单独拒绝不升级整轮失败。
 
-文件：`internal/engine/publication.go`、`manual.go`、`publication_test.go`、`manual_test.go`。
+### 2.3 环境注意事项（本机实测）
 
-- **独立审核已复核通过**（8 条具名 + `TestMergeConfigParsingAndPriority`/`TestMainMergeAuditIdempotencyAndPrechecks`/`TestWorkManualPendingRequiresGateOrManualEvidence` 全 PASS，刚才整包跑它们也全过）。
-- **未提交原因**：`manual.go`/`publication.go` 依赖 Task 11 的 `state.go`/`engine.go` 类型，为保证「每个 commit 单独 checkout 都能编译」，必须**在 Task 11 那 3 个测试修好提交之后，紧接着提交 Task 13 这 4 个文件**。
-
-### 2.3 Task 14 会话冻结与恢复（只修了一半审核问题，当前 13 条具名测试在上一轮整包中全 PASS，但未做整包全量验证之外的复核）
-
-文件：`internal/engine/session.go`、`recovery.go`、`session_test.go`、`recovery_test.go`。
-
-- **本轮审核发现的 8 个 Important（全部经 overlay 实测复现）及当前修复进度**：
-  - **I-6 `ValidateSessionEntryBinding`**：已在 `session.go` 修完（新增 `validateRoleBindingStructure`、`sandboxRank` 层级比较拒绝放宽权限、Driver 一致、Caps.Sandbox/ModelOverride、角色 `Model.Mode=pick` 一致）。
-  - **I-7 `Continue` actionID 幂等与 `StartSession` 空 Bindings panic**：已在 `session.go` 修完（`ActionIDToRun`/`ActionIDDigest` 持久化索引，同 actionID 同输入返回原 run，不同输入报错不建新 run；空 Bindings 报错；`instances` 空时仍做结构校验；`FinishRun` 改用 `st.CreateRun` 避免无锁直写 meta.json）。
-  - **I-8 `AdmitWrite` 硬编码 sandbox 与 worktree 占用**：已在 `session.go` 修完（`frozenSandboxForWrite` 取会话真实冻结 Sandbox + `worktreesBoundToRun` 查其它活跃 run worktree 占用）。
-  - **尚未修的 5 项（都在 `recovery.go` 和测试里）**：
-    1. **I-1 `Reconcile` 补记 `TxDone`**（`recovery.go` 约 281–294、400–411）：仍信任调用方 `ObservedDone`/`EventWritten` 且用 `strings.Contains` 匹配 actionID（`"m1"` 会误中 `"m10"`），可把伪造 `Result` 写成 done。要改成：从 `st.ReadEvents` 里找 `Data` JSON 精确 `actionId ==` 的结果事件，结果字节用落盘事件里的 result，校验 `ResultDigest`；事件不存在拒绝补 done；测试补连续两次 `Reconcile` 幂等断言。
-    2. **I-2 `git.merge` 对账后 intent 永停 `effect_unknown`**（`recovery.go` 约 259–276）：`verifiedMergeByGit` 通过后只补 `reconcile.merge` 审计事件，没把 intent 写成 `TxDone` 也没清 `meta.NeedsHuman`，导致重启后仍报 NeedsHuman 且返回 `State:"effect_unknown"`。另外 `verifiedMergeByGit` 只比 `HEAD == MergeCommitOID`（后续有新 commit 会误判），应改为核验对象存在 + `merge-base --is-ancestor` 祖先判断。注意：`store.Execute` 回调签名是 `func(ctx) ([]byte, error)`，store 未提供直接改 intent state 的公开 API，需要按 `internal/store/tx.go` 的格式向 `intents.jsonl` 追加一条 `seq` 递增的 `TxDone` 记录并正确落盘/读盘验证（先读 `internal/store/tx.go` 确认 store 的日志格式，不要写坏 journal），或通过 `st.Execute` 的合法路径完成。
-    3. **I-3 `RecoverLocation` 备份 map 混入 `"files/..."` 键与 `Files:nil`**（`recovery.go` 约 686–770）：`store.ReadRecoveryBackup` 返回 map 同一文件有 `files/src/wip.go` 和 `src/wip.go` 两个键，现在遍历 map 会在新目录多写一份 `files/src/wip.go`，且传给 `ApplyRecoveryLocationRequest` 的 `Files` 硬编码 `nil` 导致独立备份文件不进 `BackupManifest` SHA 核验。改为遍历 `bk.Manifest.Files` 取 `strings.TrimPrefix(fe.Path, "files/")` 并把恢复的相对路径传进 `Files`（先读 `internal/store/recovery.go` 的 `verifyAndPersistLocation` 看 store 怎么读 `req.Files` 和 origin/snapshot，保证 origin 不可读也能正确纳入 manifest）。
-    4. **I-4 `RecoverLocation` 顺序颠倒**（约 738–773）：现在是「写新目录文件 → 写 `recovery.location-verified` 审计事件 → 调 `st.ApplyRecoveryLocationRequest`」。store 校验失败时新目录已被污染且留下了假的成功审计！必须改为：先在写回前核对一致性与 git OID，调 `st.ApplyRecoveryLocationRequest` **成功后**再追加 `recovery.location-verified` 事件；若写回文件后 store 失败，回滚本次新建的文件（原本存在的文件不动）；快照损坏（`LoadSessionSnapshot` 报错）但 origin 目录可读时，不要盲信 origin 当前文件是「原未提交文件」。
-    5. **I-5 `EvaluateColdStart` 只看无人写的 `step-entries.json`**（`recovery.go` 约 572–605）：真实步骤 Entry/EntryVersion 在 `engine-state.json` 的 `Steps[stepID].Entry/EntryVersion` 和快照 `Bindings` 里，现在 `StepID==""` 或没有 `step-entries.json` 就跳过核对，导致跨驱动（dsh→claude）/跨版本也能冷启动！改为按 `engine-state.json` → `LoadSessionSnapshot`/`meta` 顺序取权威 Entry/EntryVersion 严格比较（请求传空也不许绕过非空冻结值），找不到记录保守拒绝，并在提议里带上权威 handoff。
-  - **Minor 未修**：`MutateFrozenSession` 测试断言补 `errors.Is(mutErr, ErrFrozenLocked)` 且 `DefaultRole=="analyst"`；`ChooseStepRecovery` 对已取消步骤在 `caps.Resume=true` 且用户显式选 `resume` 时允许（`AutoRestart=false`）；`ScanRecovery` 的 `InterruptedRuns` 只统计本次新标 interrupted 的 run 数。
-  - 修完后必须让原审核员 `review-task14-impl` 或新审核员复核（按 AGENTS 规则）。
-
-### 2.4 M3 UI 集成（本地实现已完成且测试全绿，**尚未独立审核，未 commit**）
-
-文件：`internal/ui/m3.go`、`m3_test.go`（新增）；`internal/ui/mygo.go`（纯追加 509 行 M3 渲染函数，M1 代码 0 删除）；`internal/ui/engine_bridge.go`（纯追加 `LocalEngine.M3SessionDetail` 方法）；`cmd/coagents/main.go`（默认启动 M3 `RunM3DesktopApp`，`-m1` flag 切回 M1）。
-
-- 4 个测试全 PASS：`TestM3ChatViewRendersFullLeadAndSummaryBubbles`、`TestM3AvatarAndBubbleClickOpenMemberScopedDetail`、`TestM3ActionButtonsBindFrozenAndStopEvidence`、`TestM3WindowWidthSwitchesDrawerAndFullPage`。
-- `go test ./internal/ui ./cmd/coagents ./cmd/coagents-cli` 全 PASS；三平台 `CGO_ENABLED=0 go build ./cmd/coagents` 全 exit 0。
-- **M3 已知缺口**：
-  - M3 详情面板按钮（复制 prompt / 取消 / 重试 / 打回）目前在 `defaultM3Actions` 里的 `DetailAction`/`RunAction` 只是占位入口，尚未对接真实 Engine `Submit` 命令与 `CopyPrompt`（取消可以调 `LocalEngine` 的 cancel，重试/打回应对接 Engine 命令）。接手时建议把这 4 个按钮接上真实动作（或如实禁用并显示原因），然后送独立审核再提交（提交文件：`internal/ui/m3.go`、`m3_test.go`、`mygo.go`、`engine_bridge.go`、`cmd/coagents/main.go`，提交后更新 `docs/acceptance/m3.md`）。
-  - `mygo-antdesign` 组件核查：使用的是 `ant.Title`、`ant.Paragraph`（rc 版无 `ant.Text`，对应文本是 `ant.Paragraph`+`ant.TextSecondary()` 等 option）、`ant.Card`、`ant.Alert`（AlertType 参数类型是 `ant.Status`）、`ant.Tag`、`ant.Avatar`、`ant.Select`、`ant.TextInput`、`ant.TextArea`，mygo 滚动容器叫 `ui.ScrollView()`。未发现已确认组件 bug，无需提 issue（若后续真窗发现组件问题，按 AGENTS.md 规则去 GitHub `lishuangquan1987/mygo-antdesign` 提 issue，不自己改样式绕过）。
+- Windows 桌面负载高时，全量 `go test ./internal/engine` 偶发单个测试因 2s `waitCond` 超时或外部 git.exe 报 `Access is denied` / `runtime error R6016 not enough space for thread data` 失败；涉事测试单独复跑（含 `-count=3`）均通过，同一代码树多次全量绿。遇到这种情况先单独复跑定位，再择机重跑全量，不要据此回滚代码。
 
 ---
 
-## 3. 明天建议的接续顺序
+## 3. 接续顺序（2026-12-24 更新）
 
-1. 先跑 `go vet ./internal/engine ./internal/ui` 确认现场未被外部改动。
-2. **修 Task 11 那 3 个失败测试**（见 2.1）并补 `TestEngineHardening*` 回归测试 → `go test ./internal/engine -count=1 -timeout 240s` 全包 0 失败 → 送一个无上下文审核员对 Task 11 修复复核 → 提交推送（文件：`state.go, engine.go, commands.go, scheduler.go, delivery.go, engine_test.go, delivery_test.go`）。提交信息建议 `feat: implement engine scheduling, rounds, and handoff boundaries`。
-3. **提交已通过复核的 Task 13 那 4 个文件**（此时 HEAD 含 Task 11 能独立编译）→ 推送。提交信息 `feat: add frozen merge publication and manual action paths`。
-4. **修 Task 14 剩余 I-1/I-2/I-3/I-4/I-5 与 Minor** → 跑 7+6 条正则与全包测试 → 送独立复核 → 提交 `session.go, recovery.go, session_test.go, recovery_test.go` 并推送（`feat: freeze work sessions and reconcile recovery locations`）。
-5. **M3 UI 详情按钮接真实 Engine 动作 + 独立审核 + 提交推送** → 更新 `docs/acceptance/m3.md`。
-6. **最终整体验证与产品门诚实检查**：
+1. 先跑 `go vet ./internal/engine ./internal/ui` 确认现场未被外部改动（当前应 0 错误）。
+2. **完成 I4 Admit 接线**（见 2.2）：实现 → 独立审核 → 全量验证 → 提交推送（涉及 `internal/agent/...`、`internal/engine/delivery.go`、`cmd/...`，提交信息建议 `feat: gate real driver tools through scope admission`）。
+3. **最终整体验证与产品门诚实检查**：
    - `go test ./... -count=1`（Windows 本机全量；worktree 包约 70s，engine 包约 85s，总超时建议 >=300s）；`go vet ./...`；`CGO_ENABLED=0` 三端交叉 `go build ./cmd/coagents ./cmd/coagents-cli`（`-o` 到 `$env:TEMP` 并清理）。
    - 带 `-tags=coagents_acceptance` 在 windows/darwin/linux 三平台跑 `go vet -tags=coagents_acceptance ./internal/acceptance ./scripts/acceptance-check`（当前已实测三端通过）。验收 tag 文件已就位：
      - `internal/acceptance/real_entry_{windows,darwin,linux}_test.go`：`TestAcceptanceM1RealEntry`（子 case `dsh`/`claude`/`codex`/`reasonix`/`window`/`install`）
      - `internal/acceptance/desktop_{windows,darwin,linux}_test.go`：`runAuthorized*` helper 与 `TestAcceptanceM3ActualWindow`（无授权采集器时 skip，台账拒 skip）
    - 运行 `go run ./scripts/acceptance-check -stage m1 -os windows`、`m3 -os windows` 确认如实非零 `BLOCKED`，核对 `docs/acceptance/{m1,m2,m3}.md` 无预填 PASS。
-7. **产品门 BLOCKED 的真实原因（不可伪造）**：
+4. **产品门 BLOCKED 的真实原因（不可伪造）**：
    - 用户未授权真实模型调用、未授权开真桌面窗口、未授权联网安装第三方桥接。
    - 本机 PATH 只有 `dsh`（`0.3.0-rc.4`，且未跑过真实模型校准证书，状态为 `pending-driver`），`claude`/`codex`/`reasonix` 不在 PATH。
    - 因此 `m1.real-entry`、`m1.real-window`（真窗采集）、`m1.real-install`（受管安装真验通）与 `m3.real-window` 四个产品门**客观保持 BLOCKED**，只有拿到用户显式授权与对应真实环境后才能运行 `-capture` 入口采集真实证据。本地所有代码与单测/E2E 绿只能证明 `local` 层证据。

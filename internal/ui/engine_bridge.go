@@ -18,6 +18,7 @@ import (
 	"coagents/internal/agent/discovery"
 	"coagents/internal/agent/dsh"
 	"coagents/internal/driverinstall"
+	"coagents/internal/engine"
 	"coagents/internal/roles"
 )
 
@@ -43,6 +44,12 @@ type LocalEngineOptions struct {
 	Manifests map[string]*calibration.Manifest
 	// ManifestDir 指定校准清单目录（递归查找 manifest.json）；留空时同时检查 <GlobalDir>/calibration 与 ~/.coagents/calibration。
 	ManifestDir string
+	// ScopeDir 是写域屏障（ScopeManager）持久化目录；留空用 <GlobalDir>/scope-barriers，
+	// 与 engine 的 scope-barriers 目录约定等价的会话级共享目录（同机各会话共享跨会话 tombstone）。
+	ScopeDir string
+	// ScopeGate 可选显式注入写域准入门；留空时按 ScopeDir 打开 ScopeManager 并用 engine.NewScopeAdmitGate 构造。
+	// 无论哪种方式，门不可用/未配置时启动驱动轮次一律 fail-closed 拒绝。
+	ScopeGate agent.AdmitGate
 }
 
 type localSession struct {
@@ -78,6 +85,9 @@ type LocalEngine struct {
 	batch      *scanBatch
 	acpDrivers map[string]*acp.Driver
 	certs      map[string]*calibration.Manifest
+	// gate 是每次真实驱动轮次前注入 Request 的写域准入门；nil 时 startRun fail-closed 拒绝启动。
+	gate    agent.AdmitGate
+	gateErr error
 }
 
 // NewLocalEngine 构造共享的本地 M1 服务；在 Start() 后按 AutoScan 后台执行首次只读扫描。
@@ -109,6 +119,21 @@ func NewLocalEngine(opts LocalEngineOptions) *LocalEngine {
 		sessions:   map[string]*localSession{},
 		acpDrivers: map[string]*acp.Driver{},
 		certs:      loadCalibrationManifests(opts.Manifests, opts.ManifestDir, globalDir),
+	}
+	// I4：为本地引擎构建写域准入门。默认与 cmd 两个二进制共用同一构造点；
+	// 打开 ScopeManager 失败时不静默放行，保留 gate=nil 由 startRun fail-closed 并如实上报原因。
+	if opts.ScopeGate != nil {
+		e.gate = opts.ScopeGate
+	} else {
+		scopeDir := opts.ScopeDir
+		if scopeDir == "" {
+			scopeDir = filepath.Join(globalDir, "scope-barriers")
+		}
+		if scopes, serr := engine.OpenScopeManager(scopeDir); serr != nil {
+			e.gateErr = fmt.Errorf("打开写域屏障目录 %s 失败: %w", scopeDir, serr)
+		} else {
+			e.gate = engine.NewScopeAdmitGate(scopes)
+		}
 	}
 	e.loadRecentLocked()
 
@@ -574,6 +599,14 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	if prompt == "" {
 		return errors.New("输入内容为空")
 	}
+	// I4 fail-closed：写域准入门未配置/不可用时拒绝启动驱动轮次，
+	// 在冻结会话或创建运行投影之前返回，不留半启动状态。
+	if e.gate == nil {
+		if e.gateErr != nil {
+			return fmt.Errorf("写域准入门不可用，拒绝启动驱动轮次（fail-closed）: %w", e.gateErr)
+		}
+		return errors.New("写域准入门未配置，拒绝启动驱动轮次（fail-closed）")
+	}
 	e.mu.Lock()
 	sid := cmd.SessionID
 	if sid == "" {
@@ -678,9 +711,27 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	s.cancel = cancel
 	s.driverID = driverID
 	s.dsh = dshDrv
+	// I4：注入写域准入门与轮次上下文（与 engine.AgentRunner 同一约定）。
+	// M1 单成员轮次没有步骤级 ActionPlan，按冻结沙箱诚实声明写域：
+	//   - read-only 角色：完整空写域（明确无写副作用）；
+	//   - 其余：会话工作区（Kind=repo，可判定的最粗有限域）。
+	// 跨会话 tombstone（Cancelling/Unknown/路径冲突）仍会如实阻断。
+	repoIdentity := s.proj.Dir
+	if abs, aerr := filepath.Abs(s.proj.Dir); aerr == nil {
+		repoIdentity = filepath.Clean(abs)
+	}
+	m1WriteKeys := agent.DomainSet{Complete: true, EvidenceRef: "m1-session-workspace"}
+	if roleSpec.Sandbox != "read-only" {
+		m1WriteKeys.Keys = []agent.DomainKey{{Kind: "repo", Identity: repoIdentity}}
+	}
 	req := agent.Request{
 		SessionID: "", MemberID: roleID, Cwd: s.proj.Dir, Prompt: prompt,
 		Role: roleSpec, Model: model, Approval: roleSpec.Approval, Sandbox: roleSpec.Sandbox,
+		Gate: e.gate, RunID: runID, RepoIdentity: repoIdentity,
+		Plan: agent.ActionPlan{
+			ID: "ap-m1-" + runID, MemberID: roleID, EntryProfile: "m1-local", Operation: "write",
+			WriteKeys: m1WriteKeys,
+		},
 	}
 	if useResume {
 		req.SessionID = backendID

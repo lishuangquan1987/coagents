@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1171,6 +1172,9 @@ func scopeIntentForStep(st *RunState, s *Step) ScopeIntent {
 		RepoIdentity: identity, Revision: 1, SessionInputDigest: s.FrozenRulesDigest,
 		WriteKeys: append([]agent.DomainKey(nil), s.ActionPlan.WriteKeys.Keys...),
 	}
+	// I4：成员 outbox 白名单并入写域预留，真实写者经宿主 fs/write 写 outbox 文件不被判越界；
+	// 键与 collectStepOutbox 的实际收集目录、memberOutboxWhitelist 映射规则保持一致。
+	in.WriteKeys = append(in.WriteKeys, outboxDomainKeys(st, s)...)
 	if !s.ActionPlan.WriteKeys.Complete {
 		in.UnknownWrite = true
 		if s.ActionPlan.WriteKeys.UnknownCause != "" {
@@ -1180,9 +1184,38 @@ func scopeIntentForStep(st *RunState, s *Step) ScopeIntent {
 	return in
 }
 
+// outboxDomainKeys 把 StepSpec.OutboxOwns 换算为仓库相对 outbox 写键
+// （".coagents/outbox/<member>/<file>"，仓库身份为 Identity）。
+// 非法白名单项不在预留阶段放大写域（返回 nil），由收集阶段的白名单校验如实拒绝。
+func outboxDomainKeys(st *RunState, s *Step) []agent.DomainKey {
+	if len(s.OutboxOwns) == 0 || s.MemberID == "" {
+		return nil
+	}
+	allowed, err := memberOutboxWhitelist(s.OutboxOwns, s.MemberID)
+	if err != nil {
+		return nil
+	}
+	files := make([]string, 0, len(allowed))
+	for f := range allowed {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	identity := canonicalRepoIdentity(st)
+	keys := make([]agent.DomainKey, 0, len(files))
+	for _, f := range files {
+		rel, rerr := safeRelativePath(path.Join(".coagents", "outbox", string(s.MemberID), f))
+		if rerr != nil {
+			continue
+		}
+		keys = append(keys, agent.DomainKey{Kind: "path", Identity: identity, Resource: rel})
+	}
+	return keys
+}
+
 func (e *Engine) reserveScopeTombstone(st *RunState, s *Step) error {
 	// 无写键的完整声明（只读审查、纯文本回复等）不持有写域墓碑；Unknown（Complete=false）仍必须预留。
-	if s.ActionPlan.WriteKeys.Complete && len(s.ActionPlan.WriteKeys.Keys) == 0 {
+	// 但带 outbox 白名单的只读计划（如 reviewer 写 review.json）确实产生写副作用，必须预留。
+	if s.ActionPlan.WriteKeys.Complete && len(s.ActionPlan.WriteKeys.Keys) == 0 && len(outboxDomainKeys(st, s)) == 0 {
 		return nil
 	}
 	in := scopeIntentForStep(st, s)

@@ -28,6 +28,11 @@ func TestMain(m *testing.M) {
 	if os.Getenv("GO_ACP_TERMINAL_HELPER") == "1" {
 		os.Exit(runTerminalHelper())
 	}
+	// terminal/create 准入门测试的可观察子进程：只写标记文件后退出，用于证明命令是否真的执行过。
+	if marker := os.Getenv("GO_ACP_GATE_MARKER"); marker != "" {
+		_ = os.WriteFile(marker, []byte("ran"), 0o644)
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 
@@ -226,6 +231,32 @@ func runFakeACPAgent() int {
 				"sessionUpdate": "agent_message_chunk",
 				"content":       map[string]any{"type": "text", "text": "checked"},
 			})
+			replyResult(pr.idKey, map[string]any{"stopReason": "end_turn"})
+			return
+		case "host-gate-write":
+			// 准入门拒绝测试夹具：只发起一次 fs/write_text_file，无论结果如何都结束回合。
+			root := os.Getenv("GO_ACP_TEST_ROOT")
+			writePath := filepath.Join(root, "gate-blocked.txt")
+			chW := registerPeerWaiter("gw-write")
+			sendPeerRequest("gw-write", "fs/write_text_file", map[string]any{"path": writePath, "content": "should-not-land"})
+			wres := waitPeerResponses(chW, 1, 8*time.Second)
+			for _, r := range wres {
+				b, _ := json.Marshal(r)
+				writeLog("GATE-WRITE-RESULT", b)
+			}
+			replyResult(pr.idKey, map[string]any{"stopReason": "end_turn"})
+			return
+		case "host-gate-identity":
+			// 装配点锁定夹具：发起一次 fs/write_text_file，让宿主逐工具门请求可被外层捕获。
+			root := os.Getenv("GO_ACP_TEST_ROOT")
+			writePath := filepath.Join(root, "identity-probe.txt")
+			chW := registerPeerWaiter("gi-write")
+			sendPeerRequest("gi-write", "fs/write_text_file", map[string]any{"path": writePath, "content": "probe"})
+			wres := waitPeerResponses(chW, 1, 8*time.Second)
+			for _, r := range wres {
+				b, _ := json.Marshal(r)
+				writeLog("GATE-IDENTITY-RESULT", b)
+			}
 			replyResult(pr.idKey, map[string]any{"stopReason": "end_turn"})
 			return
 		case "host-bridge":
