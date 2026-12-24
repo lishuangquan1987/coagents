@@ -42,7 +42,8 @@ func submitStartInput(t *testing.T, e *Engine, cmdID, sid string, p StartSession
 
 func waitStartStepStatus(t *testing.T, e *Engine, runID, stepID, want string) {
 	t.Helper()
-	waitCond(t, 15*time.Second, fmt.Sprintf("首步 %s 状态变为 %s", stepID, want), func() bool {
+	// Windows 高负载下 fsync/调度会显著变慢（HANDOFF §2.3）；只放宽正向等待，不放宽负向断言。
+	waitCond(t, 45*time.Second, fmt.Sprintf("首步 %s 状态变为 %s", stepID, want), func() bool {
 		return stepByID(e.Projection(), runID, stepID).Status == want
 	})
 }
@@ -599,16 +600,30 @@ func TestStartSessionWithInputFeedFailureDoesNotStartRunner(t *testing.T) {
 	e, st := newStartInputTestEngine(t, runner)
 	workDir := t.TempDir()
 	fr, bindings := defaultTestRoles(t, "coder.c1")
+	// 新 start 拒绝预建 runs/<runID>（runID 冲突）；改为在 Freeze 写 snapshot 的 BeforeRename 钩子里
+	// 把 ensureRunDirs 已建好的 feed.jsonl 替换为目录，让稍后的命令内部 feed 写入失败。
 	feedPath := filepath.Join(st.Root(), "runs", runID, "feed.jsonl")
-	if err := os.MkdirAll(feedPath, 0o700); err != nil {
-		t.Fatalf("注入 feed 写入失败（目录占用 feed.jsonl）: %v", err)
-	}
+	injected := false
+	st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+		if injected || !strings.Contains(filepath.ToSlash(path), "/snapshots/") {
+			return nil
+		}
+		injected = true
+		if rerr := os.Remove(feedPath); rerr != nil {
+			return fmt.Errorf("注入 feed 写失败：移除空 feed 文件失败: %w", rerr)
+		}
+		return os.MkdirAll(feedPath, 0o700)
+	}})
 	userInput := "  不能静默丢失的首条用户原话\n"
 	res, err := submitStartInput(t, e, "start-feed-fail-1", sid, StartSessionPayload{
 		RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "reviewer", GroupName: "g-start-feed-fail",
 		WorkMerge: "manual", FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings},
 		Bindings: bindings, UserInput: userInput,
 	})
+	st.SetHooks(store.Hooks{})
+	if !injected {
+		t.Fatal("故障注入未触发：Freeze 快照写前钩子未执行")
+	}
 	if err == nil {
 		t.Fatal("feed 写失败时首条输入命令必须返回错误，不能静默成功")
 	}
@@ -720,4 +735,505 @@ func TestStartSessionWithoutInputKeepsStartedCompatibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+// assertStartRolledBack 断言通过校验后的普通失败已回滚本次新建的内存/磁盘状态且未推进版本：
+// 投影中无该 session/run、队列为空、e.seq 回到命令前、无 run 目录/session 文件残留、Runner 0 调用。
+func assertStartRolledBack(
+	t *testing.T, e *Engine, st *store.Store, runner *scriptedRunner,
+	sid, runID string, seqBefore int, beforeVersion uint64,
+) {
+	t.Helper()
+	proj := e.Projection()
+	if proj.Version != beforeVersion {
+		t.Fatalf("回滚后版本不得推进: got=%d want=%d", proj.Version, beforeVersion)
+	}
+	if _, ok := proj.Sessions[sid]; ok {
+		t.Fatalf("回滚后投影中不得留下 session %s", sid)
+	}
+	if _, ok := proj.Runs[runID]; ok {
+		t.Fatalf("回滚后投影中不得留下 run %s", runID)
+	}
+	if len(proj.Sessions) != 0 || len(proj.Runs) != 0 {
+		t.Fatalf("回滚后投影应为空: sessions=%v runs=%v", proj.Sessions, proj.Runs)
+	}
+	if len(e.queue) != 0 {
+		t.Fatalf("回滚后本次 run 的队列项必须清空，实际 %d 项", len(e.queue))
+	}
+	if e.seq != seqBefore {
+		t.Fatalf("回滚后 e.seq 应恢复到命令前: got=%d want=%d", e.seq, seqBefore)
+	}
+	if _, serr := os.Stat(st.RunDir(runID)); serr == nil {
+		t.Fatalf("回滚后 runs/%s 目录不得残留", runID)
+	}
+	if _, serr := os.Stat(filepath.Join(st.Root(), "sessions", sid+".json")); serr == nil {
+		t.Fatalf("回滚后 sessions/%s.json 不得残留", sid)
+	}
+	if calls := runner.snapshotCalls(); len(calls) != 0 {
+		t.Fatalf("回滚后不得调用 Runner，实际调用 %d 次", len(calls))
+	}
+}
+
+// retryStartAfterRollback 以新命令 ID 重试同一 payload，验证回滚干净后可重新 start 并完成首步。
+func retryStartAfterRollback(
+	t *testing.T, e *Engine, st *store.Store, runner *scriptedRunner,
+	cmdID, sid string, p StartSessionPayload, wantStepID, replyText string,
+) {
+	t.Helper()
+	res, err := submitStartInput(t, e, cmdID, sid, p)
+	if err != nil || !res.Accepted {
+		t.Fatalf("回滚后以新命令 ID 重试应成功: res=%+v err=%v", res, err)
+	}
+	if res.StepID != wantStepID || res.Status != "running" {
+		t.Fatalf("重试首步 ID/状态不符: want=%s res=%+v", wantStepID, res)
+	}
+	waitStartStepStatus(t, e, res.RunID, res.StepID, StepDone)
+
+	proj := e.Projection()
+	runProj := proj.Runs[res.RunID]
+	if runProj.NeedsHuman || runProj.State != "idle" {
+		t.Fatalf("重试后首步正常完成，run 不应 needs-human: %+v", runProj)
+	}
+	step := stepByID(proj, res.RunID, res.StepID)
+	if step.Kind != StepKindInitial || step.Status != StepDone || step.Prompt != p.UserInput {
+		t.Fatalf("重试首步内容不符: %+v", step.StepSpec)
+	}
+	calls := runner.snapshotCalls()
+	if len(calls) != 1 || calls[0].ID != res.StepID || calls[0].Prompt != p.UserInput {
+		t.Fatalf("重试后 Runner 应恰被调用一次并收到原始 prompt: calls=%d", len(calls))
+	}
+	msgs := readFeedProduction(t, st, res.RunID)
+	if len(msgs) != 2 {
+		t.Fatalf("重试后 feed 应恰有 2 条（用户原文+结果），实际 %d: %v", len(msgs), feedMessageIDs(msgs))
+	}
+	if msgs[0].Author != AuthorUser || msgs[0].Kind != KindUserInput || msgs[0].Body != p.UserInput {
+		t.Fatalf("重试后 feed 首条应为用户原文: %+v", msgs[0])
+	}
+	feedAssertRefFirst(t, msgs[0], res.StepID)
+	if msgs[1].ID != "feed-result-"+res.StepID || msgs[1].Body != replyText {
+		t.Fatalf("重试后首步结果消息不符: %+v", msgs[1])
+	}
+	feedAssertRefFirst(t, msgs[1], res.StepID)
+}
+
+// TestStartSessionRollsBackOnPostValidationFailure 覆盖通过校验后、命令成功前的普通失败：
+// CreateRun/prepareRun、Freeze、handoff、registerPackages、persistSession、persistRun 任一失败都必须
+// 回滚本次新建的 session/run/step/队列/e.seq 与磁盘 run 目录/session 文件，且可用新命令 ID 重试成功。
+// （feed 写失败不回滚，由 TestStartSessionWithInputFeedFailureDoesNotStartRunner 单独覆盖约定 needs-human 语义。）
+func TestStartSessionRollsBackOnPostValidationFailure(t *testing.T) {
+	const (
+		sid       = "sess-start-rollback"
+		runID     = "run-start-rollback-1"
+		userInput = "  回滚测试的首条用户原文 αβ\n"
+		replyText = "重试后首步完成"
+		wantStep  = "step-" + runID + "-1"
+	)
+	newAttempt := func(t *testing.T) (*Engine, *store.Store, StartSessionPayload, *scriptedRunner) {
+		t.Helper()
+		runner := &scriptedRunner{fn: func(call int, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
+			return StepResult{Final: replyText, ExitCode: 0, Delivered: true, WriteState: WriteNone}, nil
+		}}
+		e, st := newStartInputTestEngine(t, runner)
+		workDir := t.TempDir()
+		fr, bindings := defaultTestRoles(t, "coder.c1")
+		p := StartSessionPayload{
+			RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "reviewer", GroupName: "g-start-rollback",
+			WorkMerge: "manual", FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings},
+			Bindings: bindings, UserInput: userInput,
+		}
+		return e, st, p, runner
+	}
+
+	t.Run("create_run_failure", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		target := filepath.Join(st.Root(), "runs", runID, "meta.json")
+		injected := false
+		st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+			if !injected && filepath.Clean(path) == filepath.Clean(target) {
+				injected = true
+				return errors.New("injected create-run meta failure")
+			}
+			return nil
+		}})
+		res, err := submitStartInput(t, e, "start-rollback-create-run", sid, p)
+		st.SetHooks(store.Hooks{})
+		if !injected {
+			t.Fatal("故障注入未触发：CreateRun 的 meta.json 钩子未执行")
+		}
+		if err == nil || res.Accepted {
+			t.Fatalf("CreateRun 失败时命令必须返回失败: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "injected create-run meta failure") || !strings.Contains(err.Error(), "create run in store") {
+			t.Fatalf("错误应保留 CreateRun 的真实失败原因: %v", err)
+		}
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+		retryStartAfterRollback(t, e, st, runner, "start-rollback-create-run-retry", sid, p, wantStep, replyText)
+	})
+
+	t.Run("freeze_failure", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		injected := false
+		st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+			if !injected && strings.Contains(filepath.ToSlash(path), "/snapshots/") {
+				injected = true
+				return errors.New("injected freeze snapshot failure")
+			}
+			return nil
+		}})
+		res, err := submitStartInput(t, e, "start-rollback-freeze", sid, p)
+		st.SetHooks(store.Hooks{})
+		if !injected {
+			t.Fatal("故障注入未触发：Freeze 快照写前钩子未执行")
+		}
+		if err == nil || res.Accepted {
+			t.Fatalf("Freeze 失败时命令必须返回失败: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "freeze session in store") || !strings.Contains(err.Error(), "injected freeze snapshot failure") {
+			t.Fatalf("错误应保留 Freeze 的真实失败原因: %v", err)
+		}
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+		retryStartAfterRollback(t, e, st, runner, "start-rollback-freeze-retry", sid, p, wantStep, replyText)
+	})
+
+	t.Run("freeze_failure_without_input", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		p.UserInput = "" // Prompt 也为空：不建首步，回滚必须同样覆盖该路径
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		injected := false
+		st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+			if !injected && strings.Contains(filepath.ToSlash(path), "/snapshots/") {
+				injected = true
+				return errors.New("injected freeze snapshot failure without input")
+			}
+			return nil
+		}})
+		res, err := submitStartInput(t, e, "start-rollback-freeze-noinput", sid, p)
+		st.SetHooks(store.Hooks{})
+		if !injected {
+			t.Fatal("故障注入未触发：Freeze 快照写前钩子未执行")
+		}
+		if err == nil || res.Accepted {
+			t.Fatalf("无首条输入时 Freeze 失败也必须返回失败: res=%+v err=%v", res, err)
+		}
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+
+		res2, err2 := submitStartInput(t, e, "start-rollback-freeze-noinput-retry", sid, p)
+		if err2 != nil || !res2.Accepted || res2.Status != "started" || res2.StepID != "" {
+			t.Fatalf("无首条输入回滚后重试应成功返回 started: res=%+v err=%v", res2, err2)
+		}
+		if runProj := e.Projection().Runs[runID]; len(runProj.Steps) != 0 {
+			t.Fatalf("无首条输入重试成功不应建步: %+v", runProj.Steps)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if calls := runner.snapshotCalls(); len(calls) != 0 {
+			t.Fatalf("无首条输入重试成功不得调用 Runner，实际调用 %d 次", len(calls))
+		}
+	})
+
+	t.Run("handoff_write_failure", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		p.Handoff = map[string][]byte{"../escape.txt": []byte("x")}
+		res, err := submitStartInput(t, e, "start-rollback-handoff", sid, p)
+		if err == nil || res.Accepted {
+			t.Fatalf("handoff 写失败时命令必须返回失败: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "非法 handoff 相对路径") {
+			t.Fatalf("错误应保留 handoff 失败的真实原因: %v", err)
+		}
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+		p.Handoff = nil
+		retryStartAfterRollback(t, e, st, runner, "start-rollback-handoff-retry", sid, p, wantStep, replyText)
+	})
+
+	t.Run("register_packages_failure", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		p.Packages = []agent.WorkPackage{
+			{ID: "WP-OK", Goal: "合法包", Owns: []string{"src/ok.txt"}, ACs: []string{"AC-1"}, Assignee: "coder.c1"},
+			{ID: "WP-BAD", Goal: "非法指派", Owns: []string{"src/bad.txt"}, ACs: []string{"AC-2"}, Assignee: "coder.ghost"},
+		}
+		res, err := submitStartInput(t, e, "start-rollback-packages", sid, p)
+		if err == nil || res.Accepted {
+			t.Fatalf("registerPackages 失败时命令必须返回失败: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "WP-BAD") || !strings.Contains(err.Error(), "assignee 无效") {
+			t.Fatalf("错误应指出非法工作包/成员: %v", err)
+		}
+		// 首个合法包已入队并使 e.seq 前进；回滚必须清掉队列项并恢复 e.seq（重试首步 ID 回到 -1）。
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+		p.Packages = nil
+		retryStartAfterRollback(t, e, st, runner, "start-rollback-packages-retry", sid, p, wantStep, replyText)
+	})
+
+	t.Run("persist_session_failure", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		sessionsPath := filepath.Join(st.Root(), "sessions")
+		if err := os.WriteFile(sessionsPath, []byte("not a directory"), 0o600); err != nil {
+			t.Fatalf("以普通文件占用 sessions 路径失败: %v", err)
+		}
+		defer func() { _ = os.Remove(sessionsPath) }()
+		res, err := submitStartInput(t, e, "start-rollback-persist-session", sid, p)
+		if err == nil || res.Accepted {
+			t.Fatalf("persistSession 失败时命令必须返回失败: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "persist session") {
+			t.Fatalf("错误应保留 persistSession 失败的真实原因: %v", err)
+		}
+		if fi, serr := os.Stat(sessionsPath); serr != nil || fi.IsDir() {
+			t.Fatalf("测试占位 sessions 文件不应被回滚误删: %v", serr)
+		}
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+		if err := os.Remove(sessionsPath); err != nil {
+			t.Fatalf("移除 sessions 占位文件失败: %v", err)
+		}
+		retryStartAfterRollback(t, e, st, runner, "start-rollback-persist-session-retry", sid, p, wantStep, replyText)
+	})
+
+	t.Run("persist_run_failure", func(t *testing.T) {
+		e, st, p, runner := newAttempt(t)
+		seqBefore := e.seq
+		beforeVersion := e.Projection().Version
+		runDir := st.RunDir(runID)
+		injected := false
+		st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+			if injected || !strings.Contains(filepath.ToSlash(path), "/snapshots/") {
+				return nil
+			}
+			injected = true
+			// 目标 engine-state.json 与 .bak 都被非空目录占据：writeJSONAtomic 的首轮 rename 与替换兜底都失败，
+			// 从而在 Freeze + persistSession 成功后注入首轮 persistRun 失败。
+			if err := os.MkdirAll(filepath.Join(runDir, "engine-state.json", "held"), 0o700); err != nil {
+				return fmt.Errorf("注入 persistRun 失败: %w", err)
+			}
+			return os.MkdirAll(filepath.Join(runDir, "engine-state.json.bak", "held"), 0o700)
+		}})
+		res, err := submitStartInput(t, e, "start-rollback-persist-run", sid, p)
+		st.SetHooks(store.Hooks{})
+		if !injected {
+			t.Fatal("故障注入未触发：Freeze 快照写前钩子未执行")
+		}
+		if err == nil || res.Accepted {
+			t.Fatalf("persistRun 失败时命令必须返回失败: res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "persist engine state") {
+			t.Fatalf("错误应保留 persistRun 失败的真实原因: %v", err)
+		}
+		// 此时持久化的 session 文件与冻结快照均已写出，回滚必须一并清理。
+		assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+		retryStartAfterRollback(t, e, st, runner, "start-rollback-persist-run-retry", sid, p, wantStep, replyText)
+	})
+}
+
+// TestStartSessionRollbackCleansNewMissionButKeepsExisting 用真实 Git 仓库验证 initRunMission 在失败前
+// 新建的 mission 分支/worktree 被回滚清理，而命令前已存在的成员分支/worktree 保留；重试可重新建立并完成首步。
+func TestStartSessionRollbackCleansNewMissionButKeepsExisting(t *testing.T) {
+	const (
+		sid       = "sess-start-rollback-mission"
+		runID     = "run-start-rollback-mission"
+		userInput = "  mission 回滚测试首条输入\n"
+		replyText = "mission 重试首步完成"
+	)
+	env := newAutoMergeEnv(t, runID, nil)
+	runner := &scriptedRunner{fn: func(call int, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
+		return StepResult{Final: replyText, ExitCode: 0, Delivered: true, WriteState: WriteNone}, nil
+	}}
+	e, st := newStartInputTestEngine(t, runner)
+	reviewerDir := t.TempDir()
+	fr, bindings := defaultTestRoles(t, "coder.c1")
+	for i := range bindings {
+		if bindings[i].Member == "coder.c1" {
+			bindings[i].Cwd = env.wtPath
+		} else {
+			bindings[i].Cwd = reviewerDir
+		}
+	}
+	p := StartSessionPayload{
+		RunID: runID, Dir: env.repo, Cwd: reviewerDir, Repo: env.repo, MissionRef: env.missionRef,
+		DefaultRole: "reviewer", GroupName: "g-start-rollback-mission",
+		WorkMerge: "manual", MergeConfig: "manual",
+		FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings},
+		Bindings:    bindings, UserInput: userInput,
+	}
+	seqBefore := e.seq
+	beforeVersion := e.Projection().Version
+	injected := false
+	st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+		if !injected && strings.Contains(filepath.ToSlash(path), "/snapshots/") {
+			injected = true
+			return errors.New("injected mission rollback freeze failure")
+		}
+		return nil
+	}})
+	res, err := submitStartInput(t, e, "start-rollback-mission-1", sid, p)
+	st.SetHooks(store.Hooks{})
+	if !injected {
+		t.Fatal("故障注入未触发：Freeze 快照写前钩子未执行")
+	}
+	if err == nil || res.Accepted {
+		t.Fatalf("Freeze 失败时命令必须返回失败: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(err.Error(), "injected mission rollback freeze failure") {
+		t.Fatalf("错误应保留真实失败原因: %v", err)
+	}
+
+	// 本次 initRunMission 新建的 mission 分支/worktree 必须被回滚清理。
+	if _, gerr := autoGit(env.repo, "rev-parse", "--verify", env.missionRef); gerr == nil {
+		t.Fatalf("回滚后本次新建的 mission 分支 %s 仍存在", env.missionRef)
+	}
+	if _, serr := os.Stat(env.missionDir); serr == nil {
+		t.Fatalf("回滚后本次新建的 mission worktree %s 仍存在", env.missionDir)
+	}
+	// 命令前已存在的成员分支/worktree 必须原样保留。
+	if _, gerr := autoGit(env.repo, "rev-parse", "--verify", "refs/heads/coagents/"+runID+"/coder.c1"); gerr != nil {
+		t.Fatalf("回滚误删既有成员分支: %v", gerr)
+	}
+	if fi, serr := os.Stat(env.wtPath); serr != nil || !fi.IsDir() {
+		t.Fatalf("回滚误删既有成员 worktree %s: %v", env.wtPath, serr)
+	}
+	assertStartRolledBack(t, e, st, runner, sid, runID, seqBefore, beforeVersion)
+
+	res2, err2 := submitStartInput(t, e, "start-rollback-mission-retry", sid, p)
+	if err2 != nil || !res2.Accepted {
+		t.Fatalf("回滚后以新命令 ID 重试应成功: res=%+v err=%v", res2, err2)
+	}
+	waitStartStepStatus(t, e, runID, res2.StepID, StepDone)
+	if _, gerr := autoGit(env.repo, "rev-parse", "--verify", env.missionRef); gerr != nil {
+		t.Fatalf("重试成功后应重新创建 mission 分支: %v", gerr)
+	}
+	if fi, serr := os.Stat(env.missionDir); serr != nil || !fi.IsDir() {
+		t.Fatalf("重试成功后应重新创建 mission worktree %s: %v", env.missionDir, serr)
+	}
+	runProj := e.Projection().Runs[runID]
+	if runProj.NeedsHuman || runProj.MissionDir != env.missionDir || runProj.MissionRef != env.missionRef {
+		t.Fatalf("重试后 run 的 mission 上下文不符: %+v", runProj)
+	}
+	step := stepByID(e.Projection(), runID, res2.StepID)
+	if step.Kind != StepKindInitial || step.Status != StepDone || step.Prompt != userInput {
+		t.Fatalf("重试后首步内容不符: %+v", step.StepSpec)
+	}
+	calls := runner.snapshotCalls()
+	if len(calls) != 1 || calls[0].ID != res2.StepID || calls[0].Prompt != userInput {
+		t.Fatalf("重试后 Runner 应恰被调用一次并收到原始 prompt: calls=%d", len(calls))
+	}
+	msgs := readFeedProduction(t, st, runID)
+	if len(msgs) != 2 || msgs[0].Author != AuthorUser || msgs[0].Body != userInput {
+		t.Fatalf("重试后 feed 首条应为用户原文: %v", feedMessageIDs(msgs))
+	}
+	feedAssertRefFirst(t, msgs[0], res2.StepID)
+	if msgs[1].ID != "feed-result-"+res2.StepID || msgs[1].Body != replyText {
+		t.Fatalf("重试后首步结果消息不符: %+v", msgs[1])
+	}
+	feedAssertRefFirst(t, msgs[1], res2.StepID)
+}
+
+// TestStartSessionRejectsExistingRunIDWithoutTouchingIt 验证 runID 冲突（内存已有 run 或磁盘已有 run 目录）
+// 时 session.start 直接拒绝，既不覆盖/删除既有数据，也不在投影中留下新 session。
+func TestStartSessionRejectsExistingRunIDWithoutTouchingIt(t *testing.T) {
+	const runID = "run-start-shared"
+
+	t.Run("existing_in_memory_run", func(t *testing.T) {
+		const (
+			sid1 = "sess-start-runid-owner"
+			sid2 = "sess-start-runid-intruder"
+		)
+		runner := &scriptedRunner{}
+		e, st := newStartInputTestEngine(t, runner)
+		workDir := t.TempDir()
+		fr, bindings := defaultTestRoles(t, "coder.c1")
+		first, err := submitStartInput(t, e, "start-runid-owner", sid1, StartSessionPayload{
+			RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "reviewer", GroupName: "g-runid-owner",
+			WorkMerge: "manual", FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings}, Bindings: bindings,
+		})
+		if err != nil || !first.Accepted {
+			t.Fatalf("首会话 start 应成功: res=%+v err=%v", first, err)
+		}
+		beforeVersion := e.Projection().Version
+		beforeTree := snapshotStoreTree(t, st.Root())
+
+		res, err := submitStartInput(t, e, "start-runid-intruder", sid2, StartSessionPayload{
+			RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "reviewer", GroupName: "g-runid-intruder",
+			WorkMerge: "manual", FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings}, Bindings: bindings,
+			UserInput: "  不应写入的首条输入\n",
+		})
+		if err == nil || !errors.Is(err, ErrBadCommand) {
+			t.Fatalf("runID 冲突必须返回 ErrBadCommand: res=%+v err=%v", res, err)
+		}
+		if res.Accepted || !strings.Contains(err.Error(), "runID") {
+			t.Fatalf("runID 冲突拒绝结果不符: res=%+v err=%v", res, err)
+		}
+		proj := e.Projection()
+		if _, ok := proj.Sessions[sid2]; ok {
+			t.Fatalf("runID 冲突拒绝不得在投影留下新 session %s", sid2)
+		}
+		if _, ok := proj.Sessions[sid1]; !ok {
+			t.Fatal("runID 冲突拒绝不得删除既有 session")
+		}
+		runProj, ok := proj.Runs[runID]
+		if !ok || runProj.SessionID != sid1 {
+			t.Fatalf("runID 冲突拒绝不得改动既有 run: %+v", runProj)
+		}
+		if len(runProj.Steps) != 0 {
+			t.Fatalf("冲突拒绝不得向既有 run 写入首步: %+v", runProj.Steps)
+		}
+		if proj.Version != beforeVersion {
+			t.Fatalf("runID 冲突拒绝不得推进版本: got=%d want=%d", proj.Version, beforeVersion)
+		}
+		if calls := runner.snapshotCalls(); len(calls) != 0 {
+			t.Fatalf("runID 冲突拒绝不得调用 Runner，实际 %d 次", len(calls))
+		}
+		if afterTree := snapshotStoreTree(t, st.Root()); !reflect.DeepEqual(beforeTree, afterTree) {
+			t.Fatalf("runID 冲突拒绝不得改动既有磁盘数据:\nbefore=%v\nafter=%v", beforeTree, afterTree)
+		}
+	})
+
+	t.Run("existing_disk_only_run_dir", func(t *testing.T) {
+		const sid = "sess-start-runid-disk"
+		runner := &scriptedRunner{}
+		e, st := newStartInputTestEngine(t, runner)
+		workDir := t.TempDir()
+		fr, bindings := defaultTestRoles(t, "coder.c1")
+		diskRunDir := st.RunDir(runID)
+		if err := os.MkdirAll(diskRunDir, 0o700); err != nil {
+			t.Fatalf("预建磁盘 run 目录失败: %v", err)
+		}
+		marker := filepath.Join(diskRunDir, "existing.txt")
+		if err := os.WriteFile(marker, []byte("既有数据"), 0o600); err != nil {
+			t.Fatalf("预建既有数据失败: %v", err)
+		}
+		beforeVersion := e.Projection().Version
+		beforeTree := snapshotStoreTree(t, st.Root())
+		res, err := submitStartInput(t, e, "start-runid-disk", sid, StartSessionPayload{
+			RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "reviewer", GroupName: "g-runid-disk",
+			WorkMerge: "manual", FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings}, Bindings: bindings,
+			UserInput: "  不应覆盖既有 run 目录\n",
+		})
+		if err == nil || !errors.Is(err, ErrBadCommand) {
+			t.Fatalf("磁盘 run 目录冲突必须返回 ErrBadCommand: res=%+v err=%v", res, err)
+		}
+		if res.Accepted || !strings.Contains(err.Error(), "run 目录") {
+			t.Fatalf("磁盘 run 目录冲突拒绝结果不符: res=%+v err=%v", res, err)
+		}
+		if proj := e.Projection(); proj.Version != beforeVersion || len(proj.Sessions) != 0 || len(proj.Runs) != 0 {
+			t.Fatalf("磁盘 run 目录冲突拒绝不得推进版本或留下投影: %+v", proj)
+		}
+		if b, rerr := os.ReadFile(marker); rerr != nil || string(b) != "既有数据" {
+			t.Fatalf("既有 run 目录数据不得被改动/删除: %q err=%v", b, rerr)
+		}
+		if afterTree := snapshotStoreTree(t, st.Root()); !reflect.DeepEqual(beforeTree, afterTree) {
+			t.Fatalf("磁盘 run 目录冲突拒绝不得改动既有磁盘数据:\nbefore=%v\nafter=%v", beforeTree, afterTree)
+		}
+		if calls := runner.snapshotCalls(); len(calls) != 0 {
+			t.Fatalf("磁盘 run 目录冲突拒绝不得调用 Runner，实际 %d 次", len(calls))
+		}
+	})
 }

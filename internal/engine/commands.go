@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -171,22 +172,10 @@ func frozenRulesBytes(fr agent.FrozenRules) []byte {
 	return b
 }
 
-func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
+func (e *Engine) cmdSessionStart(cmd Command) (res CommandResult, err error) {
 	var p StartSessionPayload
 	if err := decodePayload(cmd, &p); err != nil {
 		return CommandResult{Accepted: false}, err
-	}
-	if cmd.SessionID != "" {
-		if existing, ok := e.sessions[cmd.SessionID]; ok {
-			// 已冻结会话绝不因外部模板或重复 start 改变规则或自动重建
-			res := CommandResult{
-				Accepted: false, Duplicate: true, Status: "already-frozen",
-				SessionID: existing.ID, RunID: existing.CurrentRunID,
-				RulesDigest: existing.RulesDigest, FrozenRules: existing.FrozenRules,
-				Reason: "会话已冻结，沿用原 FrozenRules，不重建会话",
-			}
-			return res, nil
-		}
 	}
 	sid := cmd.SessionID
 	if sid == "" {
@@ -194,6 +183,16 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 	}
 	if sid == "" {
 		sid = fmt.Sprintf("sess-%d", nowUTC().UnixNano())
+	}
+	// 已冻结会话绝不因外部模板或重复 start 改变规则或自动重建；按最终解析出的 sid 判断，
+	// 也避免 cmd.SessionID 为空时 GroupName 撞上已有会话而覆盖内存状态。
+	if existing, ok := e.sessions[sid]; ok {
+		return CommandResult{
+			Accepted: false, Duplicate: true, Status: "already-frozen",
+			SessionID: existing.ID, RunID: existing.CurrentRunID,
+			RulesDigest: existing.RulesDigest, FrozenRules: existing.FrozenRules,
+			Reason: "会话已冻结，沿用原 FrozenRules，不重建会话",
+		}, nil
 	}
 	if p.FrozenRules.ID == "" {
 		p.FrozenRules.ID = sid
@@ -266,18 +265,41 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 	firstPrompt := firstNonEmpty(p.Prompt, p.UserInput)
 	var input resolvedFirstInput
 	if firstPrompt != "" {
-		var err error
 		input, err = resolveFirstInput(sess, p)
 		if err != nil {
 			return CommandResult{Accepted: false}, err
 		}
 	}
-	e.sessions[sid] = sess
-
 	runID := p.RunID
 	if runID == "" {
 		runID = sid + "-run-1"
 	}
+	// 命令前已存在的 run/会话文件一律拒绝：既不覆盖既有数据，也保证失败回滚只删本次新建的路径。
+	if existing, ok := e.runs[runID]; ok {
+		reason := fmt.Sprintf("runID %s 已存在（会话 %s），session.start 拒绝复用既有 run", runID, existing.SessionID)
+		return CommandResult{Accepted: false, Reason: reason}, fmt.Errorf("%w: %s", ErrBadCommand, reason)
+	}
+	if _, serr := os.Stat(e.st.RunDir(runID)); serr == nil {
+		reason := fmt.Sprintf("run 目录 runs/%s 已存在，session.start 拒绝覆盖既有数据", runID)
+		return CommandResult{Accepted: false, Reason: reason}, fmt.Errorf("%w: %s", ErrBadCommand, reason)
+	}
+	if _, serr := os.Stat(filepath.Join(e.st.Root(), "sessions", sid+".json")); serr == nil {
+		reason := fmt.Sprintf("会话文件 sessions/%s.json 已存在，session.start 拒绝覆盖既有数据", sid)
+		return CommandResult{Accepted: false, Reason: reason}, fmt.Errorf("%w: %s", ErrBadCommand, reason)
+	}
+	// 从这里起本次新建的会话/run/step/队列/磁盘状态在命令未成功完成时全部由 defer 回滚，
+	// 避免留下遮蔽工作台草稿的同 ID“僵尸冻结会话”；feed 写失败按约定保留 needs-human 状态（见下）。
+	rb := e.beginStartRollback(sess, runID, firstNonEmpty(p.Repo, e.repo), firstNonEmpty(p.MissionRef, e.missionRef))
+	defer func() {
+		if rb.committed {
+			return
+		}
+		if rerr := rb.rollback(); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("回滚未完成的 session.start: %w", rerr))
+		}
+	}()
+	e.sessions[sid] = sess
+
 	// 先写正式 store 冻结快照（run 创建时 Frozen=false，由 Freeze 原子提交 meta 作为唯一提交点），
 	// 避免 createRun 提前写 meta.json 后再 Freeze 的并发窗口导致 ErrSnapshotImmutable。
 	st, err := e.prepareRun(sess, runID, firstNonEmpty(p.Repo, e.repo), p.MissionRef, workMerge, maxRounds)
@@ -369,6 +391,9 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 				st.NeedsHuman = true
 				st.Reason = feedErr.Error()
 				_ = e.persistSession(sess)
+				// 与 session.continue 对等：feed 写失败保留已冻结的 needs-human 会话/run/step，
+				// 属于约定的降级提交结果，不触发回滚（Runner 因 step 未入队而不会启动）。
+				rb.commit()
 				if perr := e.persistRun(st.ID); perr != nil {
 					return CommandResult{Accepted: false, Status: "feed-write-failed", RunID: runID, StepID: step.ID, Reason: feedErr.Error()}, errors.Join(feedErr, perr)
 				}
@@ -380,11 +405,13 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 		if err := e.persistRun(st.ID); err != nil {
 			return CommandResult{Accepted: false}, err
 		}
+		rb.commit()
 		return CommandResult{
 			Accepted: true, SessionID: sid, RunID: runID, StepID: step.ID,
 			RulesDigest: sess.RulesDigest, FrozenRules: sess.FrozenRules, Status: "running",
 		}, nil
 	}
+	rb.commit()
 	return CommandResult{
 		Accepted: true, SessionID: sid, RunID: runID, RulesDigest: sess.RulesDigest,
 		FrozenRules: sess.FrozenRules, Status: "started",
