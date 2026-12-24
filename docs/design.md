@@ -731,6 +731,13 @@ runs/<run-id>/
 - Troupe：<https://github.com/hitianqi/troupe>
 - mygo-antdesign：<https://github.com/lishuangquan1987/mygo-antdesign>
 
+## 21. P2 落地记录（2026-12-25）
+
+- **Engine 首条输入原子建步**：`session.start` 的 `StartSessionPayload` 新增 `UserInput`、`Prompt`、`MemberID`、`ActionPlan`。`UserInput` 或 `Prompt` 非空时，同一命令内建立冻结会话、首个 run 与首个 `initial` step（`Prompt` 缺省取 `UserInput`，`UserInput` 原文进群聊 feed）；只读默认成员沿用 `session.continue` 的空写计划，写成员必须显式传入受信 `ActionPlan`，否则在任何落盘/登记/启动 Runner 前拒绝。首步经既有 `SealPrompt`/launch/调度路径执行。校验通过后的普通失败（CreateRun/Freeze/handoff/packages/persist 等）回滚本次新建的会话、run、队列、目录与 mission 分支/worktree；feed 写失败保留既有 needs-human 语义但不启动 Runner。空输入保持旧行为。
+- **workbench 控制面与命令桥（opt-in 准备，尚未接入 cmd）**：本地内存草稿/工作区/最近目录/角色模板（`roles.LoadAll`，用户目录+工作区覆盖）合并进 `ui.Projection`，不写 Engine；`submit-input`/`start` 对草稿发 `session.start`（只读默认角色），对空闲冻结会话发 `session.continue`（运行中拒绝、不排队）；`cancel` 对指定 run 的 queued/running/cancelling 真实 step 逐个发 `step.cancel`，未证实停止不伪造；`retry`/`rework`/`set-rules` 等仍未接线返回 `ErrCommandNotWired`。失败草稿保留可改；Engine ledger 缓存的失败结果由 workbench 换新 attempt ID 重试一次（成功命令保持原 ID 幂等）。Detail claims 仅对真实 running step 开放取消。草稿/工作区/最近目录仅内存，重开不保留。
+- **M3 会话列表与本地切换**：`M3View.Sessions` 展示草稿/冻结/关闭/run 状态，`SelectSession` 纯本地切换并清理旧群聊/详情/本地提示，未知或消失目标仅给 notice 不改状态。
+- **边界不变**：`cmd/coagents` 与 `coagents-cli` 默认仍走 LocalEngine；真实 Runner/驱动装配（P3，见 `docs/superpowers/p3-runner-plan.md`）、卡片/人工动作（P4，见 `docs/superpowers/p4-cards-plan.md`）、CLI 切 Engine（P5）未做。真实模型/窗口/安装产品门仍为 BLOCKED。
+
 ---
 
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
