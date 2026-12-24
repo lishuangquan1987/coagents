@@ -109,15 +109,32 @@ func writeFixturePrompt(t *testing.T, globalDir, runID, prompt string) {
 
 func readFixtureArchive(t *testing.T, globalDir, runID string) fixtureArchive {
 	t.Helper()
+	// Windows 上写方以 rename 替换 run.json 时，读者的 os.ReadFile 可能瞬时遇到共享冲突；
+	// 生产写方已有 rename 重试，测试读取也做有限重试，避免把正常替换判成归档损坏。
+	var lastErr error
+	for attempt := 0; attempt < 25; attempt++ {
+		a, err := tryReadFixtureArchive(globalDir, runID)
+		if err == nil {
+			return a
+		}
+		lastErr = err
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("读取/解析 run %s 归档失败: %v", runID, lastErr)
+	return fixtureArchive{}
+}
+
+// tryReadFixtureArchive 读取归档但不触发 Fatal，供写方仍在落盘的轮询路径重试使用。
+func tryReadFixtureArchive(globalDir, runID string) (fixtureArchive, error) {
 	b, err := os.ReadFile(filepath.Join(globalDir, "runs", runID, "run.json"))
 	if err != nil {
-		t.Fatalf("读取 run %s 归档失败: %v", runID, err)
+		return fixtureArchive{}, err
 	}
 	var a fixtureArchive
 	if err := json.Unmarshal(b, &a); err != nil {
-		t.Fatalf("解析 run %s 归档失败: %v", runID, err)
+		return fixtureArchive{}, err
 	}
-	return a
+	return a, nil
 }
 
 // fixtureArchiveEvent 按 events.jsonl 行契约解析事件追加日志（独立于实现结构体）。
@@ -2827,12 +2844,13 @@ func TestRunArchiveACPCancelGoroutinePersists(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	var a1 fixtureArchive
 	for {
-		a1 = readFixtureArchive(t, globalDir, runID)
-		if a1.Seq >= a0.Seq+2 {
+		got, rerr := tryReadFixtureArchive(globalDir, runID)
+		if rerr == nil && got.Seq >= a0.Seq+2 {
+			a1 = got
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("等待 ACP 取消协程回写落盘超时：a0.Seq=%d current.Seq=%d", a0.Seq, a1.Seq)
+			t.Fatalf("等待 ACP 取消协程回写落盘超时：a0.Seq=%d current.Seq=%d err=%v", a0.Seq, got.Seq, rerr)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
