@@ -10,7 +10,7 @@ type LayoutParams struct {
 	InputPlaceholder string
 }
 
-const queuedPlaceholder = "任务进行中，新消息将排队发送，不会实时插话"
+const queuedPlaceholder = "任务进行中，暂不支持追加排队；请等本轮结束后发送"
 const idlePlaceholder = "输入下一轮指令或补充说明（Enter 发送）"
 
 // ComputeLayout 根据窗口宽度与运行状态计算布局参数与输入框提示文案。

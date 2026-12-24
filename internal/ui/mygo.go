@@ -758,7 +758,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 						promptSig.Set(v.DraftInput)
 					}
 					if len(v.QueuedInputs) > 0 {
-						ant.Paragraph(fmt.Sprintf("已排队 %d 条消息（任务进行中不会实时插话）", len(v.QueuedInputs)), ant.TextSecondary())
+						ant.Paragraph(fmt.Sprintf("待发送 %d 条消息（运行中追加尚未接线，不会自动发送）", len(v.QueuedInputs)), ant.TextSecondary())
 					}
 					if v.Layout.InputPlaceholder != "" {
 						ant.Paragraph(v.Layout.InputPlaceholder, ant.TextSecondary())

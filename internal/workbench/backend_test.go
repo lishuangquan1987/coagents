@@ -318,11 +318,12 @@ func TestBackendDetailMatchesDetailReaderForMember(t *testing.T) {
 }
 
 // TestBackendM3ControllerReadsPersistedDetail 验证真实 M3Controller 只读消费 Backend：
-// 打开成员详情能看到真实 Engine 持久事件、全部动作 disabled 并带原因；读取与点击禁用动作都不改 Engine。
+// 群聊只展示真实 Engine 生产 feed 的消息；打开成员详情能看到真实 Engine 持久事件与 step prompt 能力；
+// 写动作仍 disabled 并带原因；读取与点击禁用动作都不改 Engine。
 func TestBackendM3ControllerReadsPersistedDetail(t *testing.T) {
 	f := newFixture(t)
 	f.start()
-	f.completeTwoPackages()
+	stepC1, _ := f.completeTwoPackages()
 	wantC1 := f.directDetail(f.runID, "coder.c1")
 	before := f.eng.Projection()
 
@@ -333,8 +334,15 @@ func TestBackendM3ControllerReadsPersistedDetail(t *testing.T) {
 	if v0.ActiveSessionID != f.sessionID || !v0.Frozen || v0.Running {
 		t.Fatalf("M3 View 应绑定真实活动会话与 run：active=%q frozen=%v running=%v", v0.ActiveSessionID, v0.Frozen, v0.Running)
 	}
-	if len(v0.Bubbles) != 0 || len(v0.Members) != 0 {
-		t.Fatalf("P1a 无 feed，不应伪造群聊内容：bubbles=%d members=%d", len(v0.Bubbles), len(v0.Members))
+	// 真实 Engine 写侧已把两个工作包步骤的成员结果写入 feed.jsonl：M3 只展示这些生产消息，
+	// 不展示任何本地回显或合成的单值 Final。
+	if len(v0.Bubbles) != 2 || len(v0.Members) != 2 {
+		t.Fatalf("M3 View 应只展示真实 Engine 生产 feed 的 2 条结果与 2 个成员：bubbles=%d members=%d", len(v0.Bubbles), len(v0.Members))
+	}
+	for _, b := range v0.Bubbles {
+		if b.Message.Kind != engine.KindCoderFact || !strings.HasPrefix(b.Message.ID, "feed-result-step-pkg-") || strings.HasPrefix(b.Message.ID, "engine-run-") {
+			t.Fatalf("M3 群聊内容必须来自真实 feed，不得合成 Final/本地回显：%+v", b.Message)
+		}
 	}
 
 	c.OpenMember("coder.c1")
@@ -342,14 +350,25 @@ func TestBackendM3ControllerReadsPersistedDetail(t *testing.T) {
 	if !vd.DetailOpen || vd.ChatRunID != f.runID {
 		t.Fatalf("OpenMember 应打开成员详情并保持 chat run 绑定：open=%v chat=%q", vd.DetailOpen, vd.ChatRunID)
 	}
-	if vd.DetailView.RunID != f.runID || vd.DetailView.MemberID != "coder.c1" || vd.DetailView.StepID != f.runID+":coder.c1" {
-		t.Fatalf("详情路由应为真实 run/member 与成员范围 StepID：%+v", vd.DetailView)
+	// feed 结果消息的 Refs 以真实 stepID 开头，OpenMember 据此直接进入真实 step 详情。
+	if vd.DetailView.RunID != f.runID || vd.DetailView.MemberID != "coder.c1" || vd.DetailView.StepID != stepC1 {
+		t.Fatalf("详情路由应为真实 run/member 与 feed refs 的真实 stepID：%+v", vd.DetailView)
 	}
 	wantDetailItemsEqual(t, "M3 OpenMember 详情", vd.DetailView.Items, wantC1.Items)
 	if vd.DetailView.Total != len(wantC1.Items) || vd.DetailView.HasMore || vd.DetailView.Filter != "all" {
 		t.Fatalf("M3 详情分页元信息应与真实事件一致：total=%d want=%d hasMore=%v filter=%q", vd.DetailView.Total, len(wantC1.Items), vd.DetailView.HasMore, vd.DetailView.Filter)
 	}
-	assertNoEnabledDetailActions(t, "M3 OpenMember 详情", vd.DetailView.Actions)
+	// 真实 step 的 prompt 已由 Engine 在 launch 前 seal：只读复制可用；取消/重试/打回仍只读禁用。
+	copyBtn, ok := findP1bActionButton(vd.DetailView.Actions, ui.DetailActionCopyPrompt)
+	if !ok || copyBtn.Disabled {
+		t.Fatalf("真实 step prompt 已 seal，复制按钮应 enabled：%+v", copyBtn)
+	}
+	for _, id := range []string{ui.DetailActionCancel, ui.DetailActionRetry, ui.DetailActionRework} {
+		b, ok := findP1bActionButton(vd.DetailView.Actions, id)
+		if !ok || !b.Disabled || strings.TrimSpace(b.Reason) == "" {
+			t.Fatalf("只读适配下 %s 必须 disabled 并带原因：%+v", id, b)
+		}
+	}
 	if vd.DetailView.Stop.Stopped || vd.DetailView.Stop.SafeCancelled || !vd.DetailView.Stop.ConflictBlocked || vd.DetailView.Stop.Severity == "ok" {
 		t.Fatalf("P1a 未证实停止，Stop 标签不得显示已停止/安全取消：%+v", vd.DetailView.Stop)
 	}
@@ -615,6 +634,26 @@ func TestBackendAbandonmentIsolatedPerRunSameStepID(t *testing.T) {
 	wantDetailItemsEqual(t, "run2 详情与 DetailReader", items2, f.directDetail(run2, "coder.c1").Items)
 	if len(items2) < 2 || items2[len(items2)-1].Kind != "step.completed" {
 		t.Fatalf("run2 应有真实完成的 step.completed 事件：%+v", items2)
+	}
+
+	// M3StepDetail 的真实 step 路由只认该 step 自己的放弃事实：run1 的 shared-step 为 abandoned，
+	// run2 的同名 step 不受影响；与 M3SessionDetail 的成员级映射保持一致。
+	ls1, cs1, _, _, _ := f.backend.M3StepDetail(f.runID, "coder.c1", "shared-step", engine.DetailFilterAll, 1, 50)
+	if ls1.RunID != f.runID || ls1.StepID != "shared-step" || ls1.Status != "abandoned" || !ls1.Abandoned || ls1.CancelRequested {
+		t.Fatalf("run1 真实 step 详情应映射 abandoned/Abandoned=true：%+v", ls1)
+	}
+	if cs1.AllowCancel || cs1.AllowRetry || cs1.AllowRework || cs1.PauseSupported || cs1.Caps != (agent.Caps{}) {
+		t.Fatalf("run1 真实 step 详情仍只读：%+v", cs1)
+	}
+	ls2, cs2, itemsStep2, _, _ := f.backend.M3StepDetail(run2, "coder.c1", "shared-step", engine.DetailFilterAll, 1, 50)
+	if ls2.RunID != run2 || ls2.StepID != "shared-step" || ls2.Status != "completed" || ls2.Abandoned {
+		t.Fatalf("run2 同成员同 StepID 的真实 step 详情不得继承 run1 的放弃状态：%+v", ls2)
+	}
+	if cs2.AllowCancel || cs2.AllowRetry || cs2.AllowRework || cs2.PauseSupported || cs2.Caps != (agent.Caps{}) {
+		t.Fatalf("run2 真实 step 详情仍只读：%+v", cs2)
+	}
+	if len(itemsStep2) < 2 || itemsStep2[len(itemsStep2)-1].Kind != "step.completed" {
+		t.Fatalf("run2 真实 step 详情应有真实完成的 step.completed 事件：%+v", itemsStep2)
 	}
 
 	// run 级状态同样按 run 隔离：run2 仍 idle，不被 run1 的 abandon 污染。

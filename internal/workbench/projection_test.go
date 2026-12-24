@@ -120,15 +120,16 @@ func TestBackendProjectionMapsRealEngineSession(t *testing.T) {
 		t.Fatalf("Run.Err 应映射真实 run.Reason=%q，实际 %q", epRun.Reason, s.Run.Err)
 	}
 
-	// P1a 未实现可选能力：不得被 M3 误认为能提供群聊 feed、prompt 原文或 step 动作。
+	// 只读边界：不实现 legacy 的 M3FeedMessages/M3RunPrompt 与任何 step 动作能力；
+	// P1b 读侧通过新的权威 M3SessionFeed/M3StepPrompt/M3StepDetail 提供只读能力（见 p1b_test.go）。
 	if _, ok := any(f.backend).(interface{ M3FeedMessages(string) []ui.Message }); ok {
-		t.Fatal("P1a 不应实现群聊 feed 提供者")
+		t.Fatal("不应实现 legacy 历史 feed 提供者 M3FeedMessages")
 	}
 	if _, ok := any(f.backend).(interface{ M3RunPrompt(string) (string, bool) }); ok {
-		t.Fatal("P1a 不应实现 prompt 原文提供者")
+		t.Fatal("不应实现 run 级 prompt 提供者 M3RunPrompt")
 	}
 	if _, ok := any(f.backend).(interface{ SubmitDetailAction(ui.DetailCommand) error }); ok {
-		t.Fatal("P1a 不应实现 step 动作能力")
+		t.Fatal("只读适配不应实现 step 动作能力")
 	}
 
 	// M1 控制器只读消费：冻结会话、Run 存在、停止未证实、无可用动作。
@@ -146,15 +147,21 @@ func TestBackendProjectionMapsRealEngineSession(t *testing.T) {
 		t.Fatalf("P1a 不应伪造通知，实际 %q", cv.Notice)
 	}
 
-	// M3 控制器只读消费：冻结事实可见，但不产生群聊消息/成员徽标，也不给出 enabled 动作。
+	// M3 控制器只读消费：冻结事实可见；群聊只展示真实 Engine 生产 feed 的两条成员结果与成员徽标
+	// （不得出现本地回显或合成 Final），运行页按钮仍全部 disabled 并带原因。
 	// 不依赖 M3Controller 构造时是否初始化 ChatRunID（HEAD 与恢复归档任务版本不同）；
 	// 路由后的 ChatRunID 断言见 TestBackendM3ControllerReadsPersistedDetail 的 OpenMember 路径。
 	mv := ui.NewM3Controller(f.backend).View()
 	if mv.ActiveSessionID != f.sessionID || !mv.Frozen || mv.Running {
 		t.Fatalf("M3 View 应反映冻结会话与非运行 run：active=%q frozen=%v running=%v", mv.ActiveSessionID, mv.Frozen, mv.Running)
 	}
-	if len(mv.Bubbles) != 0 || len(mv.Members) != 0 {
-		t.Fatalf("P1a 没有 feed，不应产生群聊气泡或成员徽标：bubbles=%d members=%d", len(mv.Bubbles), len(mv.Members))
+	if len(mv.Bubbles) != 2 || len(mv.Members) != 2 {
+		t.Fatalf("M3 View 应只展示真实 Engine 生产 feed 的 2 条结果与 2 个成员：bubbles=%d members=%d", len(mv.Bubbles), len(mv.Members))
+	}
+	for _, b := range mv.Bubbles {
+		if b.Message.Kind != engine.KindCoderFact || !strings.HasPrefix(b.Message.ID, "feed-result-step-pkg-") || strings.HasPrefix(b.Message.ID, "engine-run-") {
+			t.Fatalf("群聊内容必须来自真实 feed，不得合成 Final/本地回显：%+v", b.Message)
+		}
 	}
 	for _, b := range mv.Buttons {
 		if !b.Disabled || b.Reason == "" {

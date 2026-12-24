@@ -15,6 +15,9 @@ const (
 	DetailPresentationPage   = "page"
 )
 
+// m3DetailPageSize 是 M3 详情每页条数的默认值（与 BuildDetailView 的初始 PageSize 一致）。
+const m3DetailPageSize = 50
+
 // MemberBadge 是群聊顶部头像条中的一个成员标识。
 type MemberBadge struct {
 	MemberID string
@@ -55,8 +58,10 @@ type M3View struct {
 	MemberScopedEvents string // 详情面板当前过滤的成员/事件范围说明
 }
 
-// M3Controller 协调 M1 会话命令、群聊本地展示状态（折叠/草稿/排队）与成员详情导航。
+// M3Controller 协调 M1 会话命令、群聊展示状态（折叠/草稿/排队）与成员详情导航。
 // 所有业务规则与冻结状态仍只由 M1Engine 决定；本类型不 import mygo 或 internal/engine。
+// 引擎可选择实现 M3SessionFeedProvider（权威 feed）、M3StepDetailProvider（真实 step 详情）、
+// M3StepPromptSource（sealed step prompt）与既有 M3StepActionEngine；未实现时沿用 legacy 路径。
 type M3Controller struct {
 	mu                sync.Mutex
 	eng               M1Engine
@@ -71,8 +76,10 @@ type M3Controller struct {
 	detailItems       []DetailItemView
 	detailFilterField string
 	detailPageField   int
-	chatRunID         string
-	notice            string
+	// feedNotice 记录最近一次权威 feed 读取失败的真实错误提示；读取成功/回退 legacy 时清空。
+	feedNotice string
+	chatRunID  string
+	notice     string
 	// clipboard 由桌面装配注入系统剪贴板；测试注入内存写入器，普通测试不会触碰真实剪贴板。
 	clipboard func(string) error
 	// lastCopiedRunID/lastCopiedPrompt 只记录最近一次真实成功写入剪贴板的原文，失败不更新。
@@ -172,10 +179,52 @@ func firstDetailRef(refs []string) string {
 	return ""
 }
 
-// visibleMessages 返回当前群聊可见的全部消息：当前活动会话的历史（仅当该会话是恢复会话时）
-// 前置于外部注入的 c.messages，再加上当前活动会话的引擎输出气泡。
+// sessionFeed 读取引擎可选实现的权威会话 feed。authoritative=true 时返回的副本是该会话群聊唯一真相：
+// 调用方只能展示它，不能再叠加 c.messages 回显或合成的 Final 气泡。err 非空时返回包装错误且
+// authoritative 为 false；调用方必须先看 err，不得据此回退到合成消息。authoritative=false 且 err==nil
+// 表示引擎没有声明权威性，沿用 legacy 历史/本地消息路径。
+func (c *M3Controller) sessionFeed(sessionID string) ([]Message, bool, error) {
+	provider, ok := c.eng.(M3SessionFeedProvider)
+	if !ok {
+		return nil, false, nil
+	}
+	raw, authoritative, err := provider.M3SessionFeed(sessionID)
+	if err != nil {
+		return nil, false, fmt.Errorf("读取会话 %q 的群聊 feed 失败: %w", sessionID, err)
+	}
+	if !authoritative {
+		return nil, false, nil
+	}
+	out := make([]Message, 0, len(raw))
+	for _, m := range raw {
+		cp := m
+		cp.Refs = append([]string(nil), m.Refs...)
+		out = append(out, cp)
+	}
+	return out, true, nil
+}
+
+// visibleMessages 返回当前群聊可见的全部消息：
+//   - 引擎实现权威 feed（authoritative=true）时只返回 feed 消息（保持顺序/ID/Refs），不混入本地回显或合成气泡；
+//     feed 读取失败时记录真实错误提示并返回空，不退回合成；
+//   - 否则沿用 legacy 路径：当前活动会话的恢复历史（仅当该会话是恢复会话时）前置于外部注入的 c.messages，
+//     再加上当前活动会话的引擎输出气泡。
+//
 // 引擎气泡只存在于投影/View 中，OpenBubble/OpenMessageDetail 必须能解析它们，否则点击成员/气泡无反应。
 func (c *M3Controller) visibleMessages(p Projection, activeSessionID string) []Message {
+	feed, authoritative, feedErr := c.sessionFeed(activeSessionID)
+	if feedErr != nil {
+		c.mu.Lock()
+		c.feedNotice = feedErr.Error()
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Lock()
+	c.feedNotice = ""
+	c.mu.Unlock()
+	if authoritative {
+		return feed
+	}
 	history := c.historyMessages(activeSessionID)
 	c.mu.Lock()
 	local := make([]Message, len(c.messages))
@@ -274,7 +323,7 @@ func (c *M3Controller) OpenMessageDetail(messageID string, live DetailLiveState,
 		runID = live.RunID
 	}
 	memberID := target.Author
-	if memberID == "" || memberID == "system" || memberID == "user" {
+	if m3NonMemberAuthor(memberID) {
 		c.mu.Lock()
 		c.notice = "该消息非成员发言，无成员详情"
 		c.mu.Unlock()
@@ -283,9 +332,22 @@ func (c *M3Controller) OpenMessageDetail(messageID string, live DetailLiveState,
 	c.OpenMemberDetail(memberID, stepID, runID, live, claims)
 }
 
-// OpenMember 供头像点击直接调用：优先解析当前活动会话的最新 run（以及该 run 的引擎气泡），
-// 再按 Engine 可选的只读快照解析实时状态与 claims 后打开该成员详情。
+// m3NonMemberAuthor 判断作者/成员标识是否不是可打开成员详情的成员：空、system、user 都不是群成员。
+// OpenMessageDetail/OpenMember/OpenBubble 统一据此拒绝，避免为 system/user 打开 ghost 详情。
+func m3NonMemberAuthor(author string) bool {
+	return author == "" || author == "system" || author == "user"
+}
+
+// OpenMember 供头像点击直接调用：先校验成员标识（system/user/空不是成员，只记录提示不打开详情），
+// 再优先解析当前活动会话的最新 run（以及该 run 的可见消息）；若当前 run 没有该成员的消息，
+// 则从全部可见 feed 消息中取该成员最近的一条（例如续聊 run2 后点击 run1 的 coder 头像）作为
+// 详情路由 run/step；仍找不到时回退当前 run + 空 step。最后按 Engine 可选的只读快照解析实时状态与
+// claims 后打开成员详情。
 func (c *M3Controller) OpenMember(memberID string) {
+	if m3NonMemberAuthor(memberID) {
+		c.recordNotice(errors.New("该消息非成员发言，无成员详情"))
+		return
+	}
 	p := c.eng.Projection()
 	m1v := c.m1.View()
 	msgs := c.visibleMessages(p, m1v.ActiveSessionID)
@@ -299,6 +361,7 @@ func (c *M3Controller) OpenMember(memberID string) {
 	}
 	c.mu.Unlock()
 	stepID := ""
+	found := false
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
 		if m.Author != memberID || m.RunID == "" {
@@ -309,7 +372,21 @@ func (c *M3Controller) OpenMember(memberID string) {
 		}
 		runID = m.RunID
 		stepID = firstDetailRef(m.Refs)
+		found = true
 		break
+	}
+	if !found {
+		// 当前 run 没有该成员发言（例如延续 run2 只有 analyst）：在全部可见消息里从后往前找该成员
+		// 最近一条带 run 的消息，用它的 run/refs 打开历史 run 的真实 step 详情。
+		for i := len(msgs) - 1; i >= 0; i-- {
+			m := msgs[i]
+			if m.Author != memberID || m.RunID == "" {
+				continue
+			}
+			runID = m.RunID
+			stepID = firstDetailRef(m.Refs)
+			break
+		}
 	}
 	live, claims := c.resolveMemberLive(memberID, runID, stepID)
 	if stepID == "" {
@@ -328,6 +405,10 @@ func (c *M3Controller) OpenBubble(messageID string) {
 	if !ok {
 		return
 	}
+	if m3NonMemberAuthor(target.Author) {
+		c.recordNotice(errors.New("该消息非成员发言，无成员详情"))
+		return
+	}
 	stepID := firstDetailRef(target.Refs)
 	live, claims := c.resolveMemberLive(target.Author, target.RunID, stepID)
 	if stepID == "" {
@@ -341,7 +422,25 @@ func (c *M3Controller) OpenBubble(messageID string) {
 }
 
 func (c *M3Controller) resolveMemberLive(memberID, runID, stepID string) (DetailLiveState, DetailClaims) {
-	if provider, ok := c.eng.(m3LiveDetailProvider); ok {
+	// 优先使用按真实 step/filter/page 查询的详情提供者；它返回的 items 是当前页，后续打开详情时
+	// View 会按路由与当前过滤/页码重新查询。
+	if provider, ok := c.eng.(M3StepDetailProvider); ok {
+		live, claims, items, _, _ := provider.M3StepDetail(runID, memberID, stepID, "all", 1, m3DetailPageSize)
+		if live.RunID != "" {
+			live.RunID, live.MemberID = runID, memberID
+			if stepID != "" {
+				live.StepID = stepID
+			}
+			live, claims = c.normalizeDetailProjection(live, claims)
+			c.mu.Lock()
+			c.detailItems = append([]DetailItemView(nil), items...)
+			c.mu.Unlock()
+			return live, claims
+		}
+		c.mu.Lock()
+		c.detailItems = nil
+		c.mu.Unlock()
+	} else if provider, ok := c.eng.(m3LiveDetailProvider); ok {
 		live, claims, items := provider.M3SessionDetail(runID, memberID)
 		if live.RunID != "" {
 			if stepID != "" {
@@ -349,7 +448,7 @@ func (c *M3Controller) resolveMemberLive(memberID, runID, stepID string) (Detail
 			}
 			live, claims = c.normalizeDetailProjection(live, claims)
 			c.mu.Lock()
-			c.detailItems = items
+			c.detailItems = append([]DetailItemView(nil), items...)
 			c.mu.Unlock()
 			return live, claims
 		}
@@ -368,7 +467,9 @@ func (c *M3Controller) resolveMemberLive(memberID, runID, stepID string) (Detail
 
 // normalizeDetailProjection 把 live/claims 与控制器实际可用的可选能力对齐：
 // 引擎未实现 M3StepActionEngine 时 retry/rework 一律不可用并补齐能力原因（无论原 claims 真假）；
-// 引擎未实现 M3PromptSource 时 copy 一律不可用并补齐原因。
+// 引擎既未实现 M3PromptSource 也未实现 M3StepPromptSource 时 copy 一律不可用并补齐原因。
+// 仅实现 M3StepPromptSource（没有 run 级 prompt 回退）时，空 step 或 runID:memberID 合成成员范围路由
+// 不能按 step 读取 sealed prompt，因此 copy 也一律不可用；即便 live 误置 PromptStored 也不得乐观放行。
 // 所有公开入口（OpenMemberDetail/OpenMessageDetail/OpenMember/OpenBubble 与 View 刷新）都经过这里，
 // 无能力引擎绝不会在任何公开路径显示 enabled 的 copy/retry/rework；AvailableDetailActions 仍是纯投影函数。
 func (c *M3Controller) normalizeDetailProjection(live DetailLiveState, claims DetailClaims) (DetailLiveState, DetailClaims) {
@@ -382,15 +483,46 @@ func (c *M3Controller) normalizeDetailProjection(live DetailLiveState, claims De
 			claims.ReworkReason = "当前引擎未提供可用的 step 打回能力"
 		}
 	}
-	if _, ok := c.eng.(M3PromptSource); !ok {
+	_, hasRunPrompt := c.eng.(M3PromptSource)
+	_, hasStepPrompt := c.eng.(M3StepPromptSource)
+	if !hasRunPrompt && !hasStepPrompt {
 		claims.AllowViewPrompt = false
 		if claims.PromptReason == "" {
 			claims.PromptReason = "当前引擎未提供可用的 prompt 原文读取能力"
 		}
 		live.PromptStored = false
 		live.HasPromptRef = false
+	} else if hasStepPrompt && !hasRunPrompt && !m3RealStepRoute(live.RunID, live.MemberID, live.StepID) {
+		claims.AllowViewPrompt = false
+		if claims.PromptReason == "" {
+			claims.PromptReason = "当前详情路由不是真实 step，无法按 step 读取 sealed prompt 原文"
+		}
+		live.PromptStored = false
+		live.HasPromptRef = false
 	}
 	return live, claims
+}
+
+// m3RealStepRoute 判断详情路由是否指向真实 step：空 stepID 或 runID:memberID 合成成员范围标记都不是真实 step。
+// 合成标记由 P1a 的成员范围详情使用，绝不能当成真实 step 去读 step prompt 或事件。
+func m3RealStepRoute(runID, memberID, stepID string) bool {
+	if stepID == "" {
+		return false
+	}
+	if runID != "" && memberID != "" && stepID == runID+":"+memberID {
+		return false
+	}
+	return true
+}
+
+// detailNoFactsClaims 是详情路由没有任何可信运行事实时使用的保守 claims：所有动作禁用并说明原因。
+func detailNoFactsClaims() DetailClaims {
+	return DetailClaims{
+		PromptReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能复制 prompt",
+		CancelReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能取消",
+		RetryReason:  "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能重试",
+		ReworkReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能打回",
+	}
 }
 
 // CloseDetail 关闭详情面板回到原群聊会话；不清空输入草稿。
@@ -429,6 +561,8 @@ func (c *M3Controller) HandleNavAction(a NavAction) {
 }
 
 // SetDetailFilter 切换详情过滤类型（all/tool/text/error），切回第 1 页。
+// 引擎实现 M3StepDetailProvider 时只更新查询状态，下一次 View 才按新过滤条件重新查询后端；
+// legacy 引擎仍立即本地过滤已缓存的条目。
 func (c *M3Controller) SetDetailFilter(filter string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -437,10 +571,13 @@ func (c *M3Controller) SetDetailFilter(filter string) {
 	}
 	c.detailFilterField = filter
 	c.detailPageField = 1
-	c.rebuildDetailLocked()
+	if _, ok := c.eng.(M3StepDetailProvider); !ok {
+		c.rebuildDetailLocked()
+	}
 }
 
 // SetDetailPage 设置详情当前页码（从 1 开始）。
+// 引擎实现 M3StepDetailProvider 时只更新查询状态，下一次 View 才按新页码重新查询后端。
 func (c *M3Controller) SetDetailPage(page int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -448,7 +585,9 @@ func (c *M3Controller) SetDetailPage(page int) {
 		page = 1
 	}
 	c.detailPageField = page
-	c.rebuildDetailLocked()
+	if _, ok := c.eng.(M3StepDetailProvider); !ok {
+		c.rebuildDetailLocked()
+	}
 }
 
 // SetDetailItems 设置当前成员/step 的原始事件条目（来自 events.jsonl 只读投影），
@@ -481,8 +620,11 @@ func (c *M3Controller) ToggleFold(messageID string) {
 	c.inbox.ToggleFold(messageID)
 }
 
-// SubmitInput 在会话空闲时向 Engine 提交本轮输入；运行中遵循 ChatInbox 排队语义，
-// 把输入放入本地排队队列（不冒充实时插话，也不因排队就清空 Engine 冻结规则）。
+// SubmitInput 在会话空闲时向 Engine 提交本轮输入。运行中（running/cancelling）不本地接收：
+// 运行中追加/排队投递尚未接线到 Engine，本地排队永不送达，因此直接返回明确错误并保留草稿与现有
+// 队列/路由状态，不调用 Engine.Submit、不追加 Queued、不清空草稿、不修改 chatRunID/inbox.RunID。
+// 引擎以权威 feed 为群聊唯一真相时，提交成功后不在本地追加用户气泡，等待 feed 轮询体现；
+// 权威 feed 读取失败时同样不伪造本地用户气泡，只显示真实错误提示。
 func (c *M3Controller) SubmitInput(text string) error {
 	p := c.eng.Projection()
 	m1v := c.m1.View()
@@ -500,16 +642,8 @@ func (c *M3Controller) SubmitInput(text string) error {
 	}
 	c.mu.Lock()
 	if running {
-		c.inbox.Queued = append(c.inbox.Queued, QueuedInput{
-			ID: fmt.Sprintf("queued-%d", time.Now().UTC().UnixNano()), Text: text,
-			QueuedAt: time.Now().UTC(), Status: "queued",
-		})
 		c.mu.Unlock()
-		c.m1.SetDraftInput("")
-		c.mu.Lock()
-		c.notice = "任务进行中：消息已加入排队队列，不会实时插话"
-		c.mu.Unlock()
-		return nil
+		return c.recordNotice(errors.New("任务仍在运行，运行中追加/排队投递尚未接线，未提交；草稿已保留，请等本轮结束后发送"))
 	}
 	c.mu.Unlock()
 
@@ -523,11 +657,19 @@ func (c *M3Controller) SubmitInput(text string) error {
 	if sess, ok := findSessionProjection(c.eng.Projection(), m1vAfter.ActiveSessionID); ok && sess.Run != nil && sess.Run.RunID != "" {
 		latestRunID = sess.Run.RunID
 	}
+	_, feedAuthoritative, feedErr := c.sessionFeed(m1vAfter.ActiveSessionID)
 	c.mu.Lock()
-	c.messages = append(c.messages, Message{
-		ID: fmt.Sprintf("local-user-%d", time.Now().UTC().UnixNano()), RunID: latestRunID,
-		Author: "user", Kind: "user-input", Body: text, At: time.Now().UTC(),
-	})
+	if feedErr != nil {
+		c.feedNotice = feedErr.Error()
+	} else {
+		c.feedNotice = ""
+		if !feedAuthoritative {
+			c.messages = append(c.messages, Message{
+				ID: fmt.Sprintf("local-user-%d", time.Now().UTC().UnixNano()), RunID: latestRunID,
+				Author: "user", Kind: "user-input", Body: text, At: time.Now().UTC(),
+			})
+		}
+	}
 	if latestRunID != "" {
 		c.chatRunID = latestRunID
 		c.inbox.RunID = latestRunID
@@ -578,7 +720,8 @@ func (c *M3Controller) CopiedPrompt(runID string) (string, bool) {
 
 // DetailAction 是详情面板动作按钮的统一入口：始终按最新 View().DetailView.Actions 重新校验，
 // 未知或已禁用按钮只记录提示并返回错误，不发送任何命令；通过校验后按动作分派到真实能力：
-//   - copy-prompt：经 M3PromptSource 读取 prompt 原文并原样写入注入的剪贴板；
+//   - copy-prompt：真实 step 路由优先经 M3StepPromptSource 读取 sealed prompt 原文；没有该来源或
+//     读取失败时回退 M3PromptSource；仍不可用则拒绝。成功时原样写入注入的剪贴板；
 //   - cancel：只针对详情路由 run 所属会话提交真实 cancel 命令，不碰其它 run；
 //   - retry/rework：仅在按钮 enabled 时经 M3StepActionEngine 转发真实 DetailCommand。
 func (c *M3Controller) DetailAction(actionID string) error {
@@ -640,13 +783,34 @@ func detailActionButton(btns []ActionButton, id string) (ActionButton, bool) {
 }
 
 func (c *M3Controller) copyDetailPrompt(cmd DetailCommand) error {
-	src, ok := c.eng.(M3PromptSource)
-	if !ok {
+	stepSrc, hasStep := c.eng.(M3StepPromptSource)
+	runSrc, hasRun := c.eng.(M3PromptSource)
+	if !hasStep && !hasRun {
 		return c.recordNotice(errors.New("当前引擎未提供可用的 prompt 原文读取能力，未复制"))
 	}
-	prompt, ok := src.M3RunPrompt(cmd.RunID)
-	if !ok {
-		return c.recordNotice(fmt.Errorf("读取 run %s 的 prompt 原文失败，未复制", cmd.RunID))
+	var prompt string
+	readOK := false
+	var lastErr error
+	if hasStep && m3RealStepRoute(cmd.RunID, cmd.MemberID, cmd.StepID) {
+		if p, ok := stepSrc.M3StepPrompt(cmd.RunID, cmd.StepID); ok {
+			prompt, readOK = p, true
+		} else {
+			lastErr = fmt.Errorf("读取 run %s step %s 的 sealed prompt 原文失败", cmd.RunID, cmd.StepID)
+		}
+	}
+	if !readOK && hasRun {
+		if p, ok := runSrc.M3RunPrompt(cmd.RunID); ok {
+			prompt, readOK = p, true
+		} else {
+			lastErr = fmt.Errorf("读取 run %s 的 prompt 原文失败", cmd.RunID)
+		}
+	}
+	if !readOK {
+		if lastErr != nil {
+			return c.recordNotice(fmt.Errorf("%w，未复制", lastErr))
+		}
+		// 只有 step 源且当前路由不是真实 step，没有可回退的 run 级 prompt 来源。
+		return c.recordNotice(fmt.Errorf("当前详情路由无法读取 run %s step %s 的 sealed prompt 原文，未复制", cmd.RunID, cmd.StepID))
 	}
 	c.mu.Lock()
 	write := c.clipboard
@@ -735,6 +899,7 @@ func (c *M3Controller) resetSessionViewLocked() {
 	c.detailItems = nil
 	c.detailFilterField = "all"
 	c.detailPageField = 1
+	c.feedNotice = ""
 	c.chatRunID = ""
 	c.inbox = NewChatInbox("")
 	c.messages = nil
@@ -793,6 +958,12 @@ func detailModeForWidth(w int) string {
 }
 
 func (c *M3Controller) rebuildDetailLocked() {
+	// 实现 M3StepDetailProvider 的引擎按真实 step/filter/page 在 View 中重新查询，本地不缓存
+	// 完整事件集、也不做二次过滤/切片；这里只同步路由、模式与当前过滤/页码状态。
+	if _, ok := c.eng.(M3StepDetailProvider); ok {
+		c.rebuildProviderDetailRouteLocked()
+		return
+	}
 	mode := detailModeForWidth(c.width)
 	runID := c.nav.Route.RunID
 	if runID == "" {
@@ -844,6 +1015,44 @@ func (c *M3Controller) rebuildDetailLocked() {
 	c.nav = nav
 }
 
+// rebuildProviderDetailRouteLocked 为 M3StepDetailProvider 引擎重建详情导航骨架：路由/模式/实时
+// live 由当前状态生成，过滤与页码保留查询状态；items/total/hasMore 留给下一次 View 的 provider 结果填写。
+func (c *M3Controller) rebuildProviderDetailRouteLocked() {
+	mode := detailModeForWidth(c.width)
+	runID := c.nav.Route.RunID
+	if runID == "" {
+		runID = c.chatRunID
+	}
+	memberID := c.nav.Route.MemberID
+	if memberID == "" {
+		memberID = c.detailLive.MemberID
+	}
+	stepID := c.nav.Route.StepID
+	if stepID == "" {
+		stepID = c.detailLive.StepID
+	}
+	live := c.detailLive
+	if live.RunID != "" {
+		live.RunID, live.MemberID, live.StepID = runID, memberID, stepID
+	}
+	c.detailLive = live
+	nav := OpenDetailNav(c.width, runID, memberID, stepID, live, c.detailClaims)
+	nav.Page.Filter = c.detailFilterField
+	if nav.Page.Filter == "" {
+		nav.Page.Filter = "all"
+	}
+	nav.Page.Page = c.detailPageField
+	if nav.Page.Page < 1 {
+		nav.Page.Page = 1
+	}
+	nav.Page.PageSize = m3DetailPageSize
+	nav.Mode = mode
+	nav.Page.Mode = mode
+	nav.ChatRunID = c.chatRunID
+	nav.Width = c.width
+	c.nav = nav
+}
+
 func filterDetailItems(items []DetailItemView, filter string) []DetailItemView {
 	if filter == "" || filter == "all" {
 		return append([]DetailItemView(nil), items...)
@@ -874,10 +1083,19 @@ func filterDetailItems(items []DetailItemView, filter string) []DetailItemView {
 func (c *M3Controller) View() M3View {
 	p := c.eng.Projection()
 	m1v := c.m1.View()
-	history := c.historyMessages(m1v.ActiveSessionID)
+	feedMsgs, feedAuthoritative, feedErr := c.sessionFeed(m1v.ActiveSessionID)
+	var history []Message
+	if feedErr == nil && !feedAuthoritative {
+		history = c.historyMessages(m1v.ActiveSessionID)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if feedErr != nil {
+		c.feedNotice = feedErr.Error()
+	} else {
+		c.feedNotice = ""
+	}
 
 	width := c.width
 	if width <= 0 {
@@ -893,9 +1111,18 @@ func (c *M3Controller) View() M3View {
 	layout.DetailMode = mode
 	layout.Narrow = mode == DetailPresentationPage
 
-	// 群聊气泡：本次构造时恢复的历史在前（旧），本进程 c.messages 在后（新），ID 重复只保留历史；
+	// 群聊气泡：权威 feed 引擎只展示 provider 返回的消息，不混入本地 c.messages，也不合成 Final 气泡；
+	// 读取权威 feed 失败时同样返回空群聊并保留真实错误提示，不退回合成消息。
+	// legacy 引擎：本次构造时恢复的历史在前（旧），本进程 c.messages 在后（新），ID 重复只保留历史；
 	// lead/analyst 保留全文，coder/reviewer 只展示摘要行 + refs。
-	localMsgs := mergeReopenFeed(history, c.messages)
+	var localMsgs, engineMsgs []Message
+	if feedErr == nil && feedAuthoritative {
+		localMsgs = feedMsgs
+	} else if feedErr == nil {
+		localMsgs = mergeReopenFeed(history, c.messages)
+		// 把本地 Engine 真实运行输出合并成群聊气泡（不覆盖外部 SetMessages 注入的消息）。
+		engineMsgs = engineRunMessages(p, m1v.ActiveSessionID)
+	}
 	bubbles := c.inbox.Bubbles(localMsgs)
 	for i := range bubbles {
 		b := &bubbles[i]
@@ -927,8 +1154,6 @@ func (c *M3Controller) View() M3View {
 		}
 	}
 
-	// 把本地 Engine 真实运行输出合并成群聊气泡（不覆盖外部 SetMessages 注入的消息）。
-	engineMsgs := engineRunMessages(p, m1v.ActiveSessionID)
 	for _, em := range engineMsgs {
 		exists := false
 		for _, b := range bubbles {
@@ -947,11 +1172,79 @@ func (c *M3Controller) View() M3View {
 		bubbles = append(bubbles, eb)
 	}
 
-	// 若详情已打开且 Engine 暴露只读成员运行快照，则按最新 live/claims 重算按钮与停止标签（保留过滤与页码）。
+	// 若详情已打开且 Engine 暴露只读运行快照/step 详情，则按最新 live/claims/items 重算详情视图。
+	// 实现 M3StepDetailProvider 时传入当前路由 stepID、过滤、页码与页大小，直接采用后端返回的
+	// items/total/hasMore，不在本地二次过滤或切片；否则走 legacy M3SessionDetail + 本地过滤/分页。
 	// 路由 run 已不在引擎投影中（或 member 不属于该 run）时同样覆盖旧 live/claims，并给出明确的不可用原因，
 	// 避免沿用过期能力或把 ghost 路由显示成可操作。
+	// provider 查询保持在 c.mu 内，使路由/过滤/页码与返回结果的校验和应用原子一致；workbench 读侧缓存
+	// 命中时单次成本已降到低毫秒级，未将查询拆到锁外（避免并发切换路由时的快照失效重查复杂度）。
 	if c.detailOpen {
-		if provider, ok := c.eng.(m3LiveDetailProvider); ok {
+		runID := c.nav.Route.RunID
+		if runID == "" {
+			runID = c.chatRunID
+		}
+		memberID := c.nav.Route.MemberID
+		stepID := c.nav.Route.StepID
+		if stepID == "" {
+			stepID = c.detailLive.StepID
+		}
+		if provider, ok := c.eng.(M3StepDetailProvider); ok {
+			filter := c.detailFilterField
+			if filter == "" {
+				filter = "all"
+			}
+			page := c.detailPageField
+			if page < 1 {
+				page = 1
+			}
+			pageSize := c.nav.Page.PageSize
+			if pageSize <= 0 {
+				pageSize = m3DetailPageSize
+			}
+			live, claims, items, total, hasMore := provider.M3StepDetail(runID, memberID, stepID, filter, page, pageSize)
+			// 越界页（后端返回空页）不当作正常空页展示：按 provider 的真实 total/pageSize 夹回末页后重查一次。
+			// 仅在空页时触发，不改变正常分页（含 provider 自报 hasMore/items 的情形）。
+			if page > 1 && len(items) == 0 {
+				maxPage := 1
+				if total > 0 {
+					maxPage = (total + pageSize - 1) / pageSize
+					if maxPage < 1 {
+						maxPage = 1
+					}
+				}
+				if page > maxPage {
+					page = maxPage
+					live, claims, items, total, hasMore = provider.M3StepDetail(runID, memberID, stepID, filter, page, pageSize)
+					c.detailPageField = page
+				}
+			}
+			if live.RunID == "" {
+				live = DetailLiveState{}
+				claims = detailNoFactsClaims()
+				items = nil
+				total = 0
+				hasMore = false
+			} else {
+				live.RunID, live.MemberID = runID, memberID
+				if stepID != "" {
+					live.StepID = stepID
+				} else if live.StepID != "" {
+					// 路由 stepID 为空时，实现可为成员范围返回稳定的合成路由标记；据此固定后续路由。
+					stepID = live.StepID
+				}
+			}
+			live, claims = c.normalizeDetailProjection(live, claims)
+			c.detailLive, c.detailClaims = live, claims
+			c.detailItems = append([]DetailItemView(nil), items...)
+			c.rebuildProviderDetailRouteLocked()
+			c.nav.Page.Filter = filter
+			c.nav.Page.Page = page
+			c.nav.Page.PageSize = pageSize
+			c.nav.Page.Total = total
+			c.nav.Page.HasMore = hasMore
+			c.nav.Page.Items = append([]DetailItemView(nil), items...)
+		} else if provider, ok := c.eng.(m3LiveDetailProvider); ok {
 			live, claims, items := provider.M3SessionDetail(c.nav.Route.RunID, c.nav.Route.MemberID)
 			if live.RunID != "" {
 				live.RunID, live.MemberID = c.nav.Route.RunID, c.nav.Route.MemberID
@@ -961,12 +1254,7 @@ func (c *M3Controller) View() M3View {
 				}
 			} else {
 				live = DetailLiveState{}
-				claims = DetailClaims{
-					PromptReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能复制 prompt",
-					CancelReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能取消",
-					RetryReason:  "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能重试",
-					ReworkReason: "当前详情路由没有可用的运行事实（run 不存在或成员不属于该 run），不能打回",
-				}
+				claims = detailNoFactsClaims()
 				items = nil
 			}
 			live, claims = c.normalizeDetailProjection(live, claims)
@@ -1055,9 +1343,14 @@ func (c *M3Controller) View() M3View {
 		}
 	}
 
-	if c.notice != "" {
+	switch {
+	case c.notice != "" && c.feedNotice != "":
+		v.Notice = c.notice + "；" + c.feedNotice
+	case c.notice != "":
 		v.Notice = c.notice
-	} else {
+	case c.feedNotice != "":
+		v.Notice = c.feedNotice
+	default:
 		v.Notice = m1v.Notice
 	}
 	return v
@@ -1080,8 +1373,40 @@ type M3FeedProvider interface {
 
 // M3PromptSource 由持久化运行 prompt 原文的引擎可选实现；复制动作据此逐字节读取原文，
 // 不裁剪、不重新拼接上下文。未实现该接口的引擎不会得到可用的复制按钮。
+// 实现 M3StepPromptSource 的引擎优先按 step 读取 sealed prompt 原文，失败时才回退本接口。
 type M3PromptSource interface {
 	M3RunPrompt(runID string) (string, bool)
+}
+
+// M3SessionFeedProvider 由以持久 feed 为会话群聊唯一真相的引擎可选实现（如真实 Engine 的 workbench 读侧）。
+// M3SessionFeed 返回该会话按展示顺序排列的全部消息（旧在前，保持 ID/Refs/At 等原值）与权威标志：
+//   - authoritative=true 且 err==nil：这份 feed 是该会话群聊唯一真相，M3Controller 只展示它，
+//     不再叠加本地 c.messages 回显或合成的 engineRunMessages Final 气泡；
+//   - authoritative=false 且 err==nil：引擎未声明权威，控制器沿用 legacy 恢复历史/本地消息/合成气泡路径；
+//   - err!=nil：读取失败或 feed 不可用。控制器必须先看 err，展示真实错误提示并返回空群聊，
+//     绝不据此回退到合成假消息。错误应保留原始错误（可用 %w 包装）。
+//
+// 未知 sessionID 或无 feed 消息时返回空切片、true、nil（UI 显示空，不伪造）。
+type M3SessionFeedProvider interface {
+	M3SessionFeed(sessionID string) (messages []Message, authoritative bool, err error)
+}
+
+// M3StepDetailProvider 由能按真实 step/filter/page 读取持久化详情的引擎可选实现。
+// M3StepDetail 按 runID/memberID/stepID 与当前 filter 查询第 page 页（pageSize 条），返回该页的
+// live/claims、items、匹配总数 total 与是否还有更后页 hasMore。M3Controller.View 在详情打开时
+// 直接采用这些结果更新详情视图，不在本地再次过滤或切片（否则 total/页码会与后端错位）。
+// 未知 run/member/step 应返回零值 live/claims、空 items、total=0、hasMore=false，不伪造事件或能力。
+// stepID 为空或等于 runID:memberID 的合成成员范围标记时表示成员范围（实现按该成员全部 step 读取）。
+type M3StepDetailProvider interface {
+	M3StepDetail(runID, memberID, stepID, filter string, page, pageSize int) (live DetailLiveState, claims DetailClaims, items []DetailItemView, total int, hasMore bool)
+}
+
+// M3StepPromptSource 由能按 step 读取 sealed prompt 原件的引擎可选实现（如 workbench 读侧）。
+// M3StepPrompt 返回该 run 指定真实 step 持久化的 prompt 完整原始字节（不裁剪、不重新拼接），
+// 不存在或不可读时返回 false。M3Controller 复制时只在真实 step 路由下优先调用它；读取失败且
+// 没有 M3PromptSource 可回退时拒绝复制并给出原因，绝不虚构原文。
+type M3StepPromptSource interface {
+	M3StepPrompt(runID, stepID string) (string, bool)
 }
 
 // M3StepActionEngine 由真实支持 step 级重试/打回的引擎可选实现。
