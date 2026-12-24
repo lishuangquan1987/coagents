@@ -95,6 +95,7 @@
 
 **P1b 后验证（2026-12-25 凌晨，HEAD 含 `5e0a920`/`5040a7c`/`66188ff`/`76e333b`）**：
 - `go vet ./...` 0；`go build ./...` 0；改动/新增 29 个 Go 文件 `gofmt -l` 空。
+- `CGO_ENABLED=0` 三端（windows/darwin/linux，amd64）交叉构建 `./cmd/coagents ./cmd/coagents-cli` 全部 exit 0；`scripts/acceptance-check -stage m1|m2|m3 -os windows` 仍如实 `BLOCKED`（JSON exitCode 1/2/1，其中 m2 无独立实机 CaseID），未伪造 PASS。
 - **非 engine 全包串行包 `go test <除 internal/engine 外全部包> -count=1 -timeout 1200s -p 1`：全 PASS**（worktree 463.0s、workbench 113.6s、ui 23.0s、dsh 18.4s、acp 13.9s、cli 9.0s、store 5.6s、其余小包均 PASS）。
 - **Engine 全包**经历多次尝试，均被共享机器的外部负载/Windows 环境噪声打断，**未取得一次无失败的整包记录**：
   - 第 1 次（默认并行 + 外部多个 Go/git 进程，2:08–2:38）：1800s 上限超时；5 条既有 auto-merge 测试的 10s 正向等待超时（`TestAutoMergeDependentPackageUsesCandidateMergeBase`、`TestAutoMergeConflictMarksNeedsHumanAndKeepsWork`、`TestAutoMergeRequiresReadOnlyReviewerAndCommitSHA/non-read-only_reviewer`、`TestAutoMergeRejectsExternalMerge`、`TestAutoMergeRequiredACConsistency/config_AC_outside_pkg_ACs`）。隔离重跑这 5 条：4 条 PASS（106s），`RequiredACConsistency` 单测再跑 PASS 18.8s。随后把 `auto_merge_test.go` 的 10s 正向等待放宽到 30s（`76e333b`，未改任何断言）。
