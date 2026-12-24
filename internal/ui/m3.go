@@ -82,7 +82,7 @@ type M3Controller struct {
 
 // NewM3Controller 创建绑定 M1Engine 的 M3 桌面控制器。
 func NewM3Controller(eng M1Engine) *M3Controller {
-	return &M3Controller{
+	c := &M3Controller{
 		eng:               eng,
 		m1:                NewController(eng),
 		inbox:             NewChatInbox(""),
@@ -90,6 +90,14 @@ func NewM3Controller(eng M1Engine) *M3Controller {
 		detailFilterField: "all",
 		detailPageField:   1,
 	}
+	// 重开/恢复后活动会话已有最新 run 时，让聊天路由初始即指向它（不触发任何引擎动作）。
+	if p := eng.Projection(); p.ActiveSessionID != "" {
+		if sess, ok := findSessionProjection(p, p.ActiveSessionID); ok && sess.Run != nil && sess.Run.RunID != "" {
+			c.chatRunID = sess.Run.RunID
+			c.inbox.RunID = sess.Run.RunID
+		}
+	}
+	return c
 }
 
 // Engine 返回注入的 M1Engine。
@@ -164,15 +172,19 @@ func firstDetailRef(refs []string) string {
 	return ""
 }
 
-// visibleMessages 返回当前群聊可见的全部消息：外部注入的 c.messages 加上当前活动会话的引擎输出气泡。
+// visibleMessages 返回当前群聊可见的全部消息：当前活动会话的历史（仅当该会话是恢复会话时）
+// 前置于外部注入的 c.messages，再加上当前活动会话的引擎输出气泡。
 // 引擎气泡只存在于投影/View 中，OpenBubble/OpenMessageDetail 必须能解析它们，否则点击成员/气泡无反应。
 func (c *M3Controller) visibleMessages(p Projection, activeSessionID string) []Message {
+	history := c.historyMessages(activeSessionID)
 	c.mu.Lock()
-	out := append([]Message(nil), c.messages...)
-	for i := range out {
-		out[i].Refs = append([]string(nil), c.messages[i].Refs...)
+	local := make([]Message, len(c.messages))
+	for i, m := range c.messages {
+		local[i] = m
+		local[i].Refs = append([]string(nil), m.Refs...)
 	}
 	c.mu.Unlock()
+	out := mergeReopenFeed(history, local)
 	for _, em := range engineRunMessages(p, activeSessionID) {
 		exists := false
 		for _, m := range out {
@@ -184,6 +196,50 @@ func (c *M3Controller) visibleMessages(p Projection, activeSessionID string) []M
 		if !exists {
 			out = append(out, em)
 		}
+	}
+	return out
+}
+
+// historyMessages 取引擎在某会话下恢复的群聊历史（只读副本），供当前活动会话使用：
+// 传空会话、非恢复会话（如 NewSession/OpenWorkspace 新建的会话）或引擎未实现 M3FeedProvider 时返回 nil，
+// 绝不把旧恢复会话的历史带入新会话。
+func (c *M3Controller) historyMessages(sessionID string) []Message {
+	if sessionID == "" {
+		return nil
+	}
+	provider, ok := c.eng.(M3FeedProvider)
+	if !ok {
+		return nil
+	}
+	raw := provider.M3FeedMessages(sessionID)
+	out := make([]Message, 0, len(raw))
+	for _, m := range raw {
+		cp := m
+		cp.Refs = append([]string(nil), m.Refs...)
+		out = append(out, cp)
+	}
+	return out
+}
+
+// mergeReopenFeed 把恢复历史前置于本进程消息：与历史 ID 相同的本地消息不重复追加（历史优先），
+// 其余消息保持各自原有顺序。不改写传入切片。
+func mergeReopenFeed(history, local []Message) []Message {
+	out := make([]Message, 0, len(history)+len(local))
+	seen := make(map[string]bool, len(history)+len(local))
+	appendUnique := func(m Message) {
+		if m.ID != "" {
+			if seen[m.ID] {
+				return
+			}
+			seen[m.ID] = true
+		}
+		out = append(out, m)
+	}
+	for _, m := range history {
+		appendUnique(m)
+	}
+	for _, m := range local {
+		appendUnique(m)
 	}
 	return out
 }
@@ -818,6 +874,7 @@ func filterDetailItems(items []DetailItemView, filter string) []DetailItemView {
 func (c *M3Controller) View() M3View {
 	p := c.eng.Projection()
 	m1v := c.m1.View()
+	history := c.historyMessages(m1v.ActiveSessionID)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -836,8 +893,10 @@ func (c *M3Controller) View() M3View {
 	layout.DetailMode = mode
 	layout.Narrow = mode == DetailPresentationPage
 
-	// 群聊气泡：lead 保留全文，coder/reviewer 只展示摘要行 + refs。
-	bubbles := c.inbox.Bubbles(c.messages)
+	// 群聊气泡：本次构造时恢复的历史在前（旧），本进程 c.messages 在后（新），ID 重复只保留历史；
+	// lead/analyst 保留全文，coder/reviewer 只展示摘要行 + refs。
+	localMsgs := mergeReopenFeed(history, c.messages)
+	bubbles := c.inbox.Bubbles(localMsgs)
 	for i := range bubbles {
 		b := &bubbles[i]
 		m := b.Message
@@ -916,7 +975,7 @@ func (c *M3Controller) View() M3View {
 		}
 	}
 
-	members := buildMemberBadges(append(append([]Message(nil), c.messages...), engineMsgs...))
+	members := buildMemberBadges(append(append([]Message(nil), localMsgs...), engineMsgs...))
 
 	v := M3View{
 		Width:              width,
@@ -987,7 +1046,9 @@ func (c *M3Controller) View() M3View {
 				buildRunTakeoverButton(DetailActionRework, "打回", r, stopProven),
 			}
 		}
-		if !stopProven && r.Present && (r.CancelRequested || strings.Contains(r.StatusText, "未证实") || r.Status == "cancelling" || hasClosedOutputsUnproven(activeSess)) {
+		if !stopProven && r.Present && r.Status == "interrupted" {
+			v.StopBanner = "上次运行在应用重启时中断，停止未证实，不会自动重跑"
+		} else if !stopProven && r.Present && (r.CancelRequested || strings.Contains(r.StatusText, "未证实") || r.Status == "cancelling" || hasClosedOutputsUnproven(activeSess)) {
 			v.StopBanner = "停止未证实：输出关闭/取消请求不代表进程树、工具或外部副作用已停止"
 		} else if !stopProven && r.Present && hasClosedOutputsUnproven(activeSess) {
 			v.StopBanner = "停止未证实：输出已关闭，但工具/副作用证据未闭合"
@@ -1005,6 +1066,16 @@ func (c *M3Controller) View() M3View {
 // m3LiveDetailProvider 由暴露真实成员运行详情的 Engine（如 LocalEngine）可选实现。
 type m3LiveDetailProvider interface {
 	M3SessionDetail(runID, memberID string) (DetailLiveState, DetailClaims, []DetailItemView)
+}
+
+// M3FeedProvider 由能从持久归档恢复群聊历史的引擎（如 LocalEngine）可选实现。
+// M3FeedMessages 按会话返回本次构造时从磁盘恢复的历史消息（按时间顺序，旧在前；不匹配/未恢复的会话返回 nil）：
+// 每个恢复 run 一条用户原文与一条结果（有 Final 时为成员结果，无 Final 的中断/失败 run 为诚实摘要或系统说明）。
+// 它只包含构造前已存在的内容，本进程新产生的 run（含 NewSession/OpenWorkspace 新建会话）由 M3Controller 的
+// c.messages/engineRunMessages 提供；M3Controller 只对当前活动会话取历史，按消息 ID 去重（历史优先）
+// 并保持「历史在前、当前在后」的顺序。
+type M3FeedProvider interface {
+	M3FeedMessages(sessionID string) []Message
 }
 
 // M3PromptSource 由持久化运行 prompt 原文的引擎可选实现；复制动作据此逐字节读取原文，

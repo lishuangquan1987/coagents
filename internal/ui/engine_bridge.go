@@ -28,6 +28,7 @@ var (
 	_ M1Engine             = (*LocalEngine)(nil)
 	_ m3LiveDetailProvider = (*LocalEngine)(nil)
 	_ M3PromptSource       = (*LocalEngine)(nil)
+	_ M3FeedProvider       = (*LocalEngine)(nil)
 )
 
 // LocalEngineOptions 配置桌面与 CLI 共用的本地 M1 服务适配层。
@@ -78,6 +79,8 @@ type scanBatch struct {
 // LocalEngine 是桌面与 CLI 共用的轻量 M1Engine 适配层。
 // 职责边界：会话冻结快照、驱动实例引用、运行事件/退出码/停止事实只在这里发生；
 // 上层 Controller 只提交 Command 并读取 Projection()，绝不自行改状态。
+// 归档多进程约束：同一 GlobalDir 假定只由单一进程写入，进程间无锁/租约（多进程并发共用会互相覆盖
+// run/session 归档）；需由调用方保证单实例或后续另行引入跨进程协调。
 type LocalEngine struct {
 	mu         sync.Mutex
 	opts       LocalEngineOptions
@@ -92,6 +95,33 @@ type LocalEngine struct {
 	// gate 是每次真实驱动轮次前注入 Request 的写域准入门；nil 时 startRun fail-closed 拒绝启动。
 	gate    agent.AdmitGate
 	gateErr error
+	// 归档持久化状态：archiveSeq/runClocks/eventLogAppends 由 e.mu 保护；archiveWritten 由 archiveMu 保护。
+	archiveMu       sync.Mutex
+	archiveSeq      map[string]uint64
+	archiveWritten  map[string]uint64
+	runClocks       map[string]runArchiveClock
+	eventLogAppends map[string]int
+	archiveDoneMu   sync.Mutex
+	archiveDone     map[string]*archiveCompletion
+	// eventLogMu 保护 events.jsonl 的追加句柄缓存：同一 run 复用同一 O_APPEND 句柄，避免每条事件重复打开/关闭；
+	// 终态落盘后（或 runLoop 退出时）关闭并移除句柄。
+	eventLogMu sync.Mutex
+	eventLogs  map[string]*os.File
+	// writeRunArchiveFile/writeRunPromptFile 是原子写入的可选替身（测试注入写入失败或慢写用）；nil 时使用 writeFileAtomic。
+	writeRunArchiveFile func(path string, data []byte) error
+	writeRunPromptFile  func(path string, data []byte) error
+	// 瞬时告警跟踪（e.mu 保护）：首次失败保存此前 Notice；对应 run 后续成功归档/追加清除该告警，
+	// 两类告警都清除后还原此前 Notice（期间出现其它告警则不覆盖）。
+	archiveErrNotice  string
+	archiveErrRunID   string
+	eventLogErrNotice string
+	eventLogErrRunID  string
+	trackedBaseNotice string
+	trackedBaseSaved  bool
+	// restoredRuns 与 reopenFeeds 只在构造时从归档填充，构造完成后只读，供重开详情/群聊使用；
+	// reopenFeeds 按会话 ID 索引，新会话查不到历史（不会把旧恢复会话历史带入新会话）。
+	restoredRuns map[string]restoredRun
+	reopenFeeds  map[string][]Message
 }
 
 // NewLocalEngine 构造共享的本地 M1 服务；在 Start() 后按 AutoScan 后台执行首次只读扫描。
@@ -117,12 +147,20 @@ func NewLocalEngine(opts LocalEngineOptions) *LocalEngine {
 	}
 
 	e := &LocalEngine{
-		opts:       opts,
-		globalDir:  globalDir,
-		driverRoot: driverRoot,
-		sessions:   map[string]*localSession{},
-		acpDrivers: map[string]*acp.Driver{},
-		certs:      loadCalibrationManifests(opts.Manifests, opts.ManifestDir, globalDir),
+		opts:            opts,
+		globalDir:       globalDir,
+		driverRoot:      driverRoot,
+		sessions:        map[string]*localSession{},
+		acpDrivers:      map[string]*acp.Driver{},
+		certs:           loadCalibrationManifests(opts.Manifests, opts.ManifestDir, globalDir),
+		archiveSeq:      map[string]uint64{},
+		archiveWritten:  map[string]uint64{},
+		runClocks:       map[string]runArchiveClock{},
+		eventLogAppends: map[string]int{},
+		archiveDone:     map[string]*archiveCompletion{},
+		eventLogs:       map[string]*os.File{},
+		restoredRuns:    map[string]restoredRun{},
+		reopenFeeds:     map[string][]Message{},
 	}
 	// I4：为本地引擎构建写域准入门。默认与 cmd 两个二进制共用同一构造点；
 	// 打开 ScopeManager 失败时不静默放行，保留 gate=nil 由 startRun fail-closed 并如实上报原因。
@@ -140,6 +178,8 @@ func NewLocalEngine(opts LocalEngineOptions) *LocalEngine {
 		}
 	}
 	e.loadRecentLocked()
+	// 重开只读 <GlobalDir>/runs 下的持久归档恢复会话/群聊/详情；不探测驱动、不调用模型、不自动重跑。
+	e.loadRunsLocked()
 
 	sc := e.newScannerLocked(nil)
 	if cf, err := sc.LoadCache(); err == nil {
@@ -687,6 +727,8 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	runID := fmt.Sprintf("run-%s-%d", sid, time.Now().UnixNano())
 	// prompt 归档先于驱动对象构造/缓存：归档失败时本次运行不启动，也不留下驱动缓存等副作用。
 	if err := e.writeRunPrompt(runID, rawPrompt); err != nil {
+		// writeFileAtomic 可能已经建出本次 run 目录（prompt 写失败时为空目录），清理掉，避免重开时被当成损坏归档。
+		_ = os.RemoveAll(filepath.Join(e.globalDir, "runs", runID))
 		e.mu.Unlock()
 		return fmt.Errorf("持久化 prompt 原文失败，未启动运行: %w", err)
 	}
@@ -695,6 +737,7 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	var drv agent.Agent
 	var dshDrv *dsh.Driver
 	var acpDrv *acp.Driver
+	prevACP, prevDriverID := s.acp, s.driverID
 	if driverID == dsh.Name {
 		cert := e.certForDriverLocked(dsh.Name, driverPath)
 		pm := e.dshPermissionModesLocked(cert)
@@ -709,18 +752,34 @@ func (e *LocalEngine) startRun(cmd Command) error {
 		drv = acpDrv
 	}
 
-	s.proj.DefaultRole = roleID
+	nextProj := s.proj
+	nextProj.DefaultRole = roleID
 	if firstFreeze {
-		s.proj.Model = model
-		s.proj.DriverID = driverID
-		s.proj.Frozen = true
-		s.proj.FrozenSummary = fmt.Sprintf("默认角色 %s · 驱动 %s · 模型 %s（启动后规则只读冻结）", roleID, driverID, modelLabel(model))
+		nextProj.Model = model
+		nextProj.DriverID = driverID
+		nextProj.Frozen = true
+		nextProj.FrozenSummary = fmt.Sprintf("默认角色 %s · 驱动 %s · 模型 %s（启动后规则只读冻结）", roleID, driverID, modelLabel(model))
 	}
-	s.proj.Run = &RunProjection{
+	nextProj.Run = &RunProjection{
 		RunID: runID, Status: "running", Model: modelLabel(model), Driver: driverID, DriverID: driverID,
 		Caps: caps,
 	}
-	s.proj.BackendSessID = "" // 若本轮不可续跑/非 resume，旧会话绑定不沿用；结束后由真实回执写入
+	nextProj.BackendSessID = "" // 若本轮不可续跑/非 resume，旧会话绑定不沿用；结束后由真实回执写入
+	// 初始归档先于提交内存投影/启动驱动写入：写失败时本次运行不启动，会话保持原投影（未冻结、无 run），
+	// 并清理本次已建的 prompt 目录，避免留下看似已启动的归档或半启动状态。
+	initialSnap, _ := e.snapshotRunLocked(&localSession{proj: nextProj}, runID)
+	if err := e.writeRunArchiveSnapshot(initialSnap); err != nil {
+		delete(e.runClocks, runID)
+		delete(e.archiveSeq, runID)
+		s.acp, s.driverID = prevACP, prevDriverID
+		_ = os.RemoveAll(filepath.Join(e.globalDir, "runs", runID))
+		e.proj.Notice = archiveFailureNotice(runID, err)
+		e.mu.Unlock()
+		return fmt.Errorf("归档运行状态失败，未启动运行: %w", err)
+	}
+	// 终态归档完成信号必须在启动 runLoop 前注册，RunTurn 据此等待终态快照真正落盘（而非仅内存终态）。
+	e.registerRunArchiveCompletion(runID)
+	s.proj = nextProj
 	e.writeSessionToListLocked(s)
 
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -785,6 +844,8 @@ func (e *LocalEngine) cachedACPDriverLocked(key, driverID string, argv []string)
 
 // RunTurn 同步执行一轮运行直到驱动返回真实终态与 StopFacts（供 CLI `run` 与后台任务调用）。
 // 会话冻结规则与 startRun 完全相同：只有收到有效输入并准备启动时才冻结。
+// 返回前等待 runLoop 的终态持久化完成信号（run.json 终态快照，含完整 Events/Final/停止事实，含重试后的落盘）：
+// 终态归档写入失败时返回包装错误（内存终态投影仍保留并已写 Notice），绝不把尚未持久化的终态当作已保存返回。
 func (e *LocalEngine) RunTurn(cmd Command) (RunProjection, error) {
 	if err := e.startRun(cmd); err != nil {
 		return RunProjection{}, err
@@ -793,13 +854,26 @@ func (e *LocalEngine) RunTurn(cmd Command) (RunProjection, error) {
 	if sid == "" {
 		sid = e.Projection().ActiveSessionID
 	}
-	for {
-		p := e.Projection()
-		if s, ok := findSessionProjection(p, sid); ok && s.Run != nil && s.Run.Status != "running" {
-			return *s.Run, nil
-		}
-		time.Sleep(100 * time.Millisecond)
+	p0 := e.Projection()
+	s0, ok := findSessionProjection(p0, sid)
+	if !ok || s0.Run == nil || s0.Run.RunID == "" {
+		return RunProjection{}, errors.New("启动运行后缺少 run 投影")
 	}
+	runID := s0.Run.RunID
+	// 完成信号只在 runLoop 写完终态归档（成功或失败）后发出；收到后内存投影必已是终态。
+	persistErr := e.waitRunArchiveFinal(runID)
+	p := e.Projection()
+	s, ok := findSessionProjection(p, sid)
+	if ok && s.Run != nil && s.Run.RunID == runID {
+		if persistErr != nil {
+			return *s.Run, fmt.Errorf("运行终态归档未成功落盘: %w", persistErr)
+		}
+		return *s.Run, nil
+	}
+	if persistErr != nil {
+		return RunProjection{}, fmt.Errorf("运行终态归档未成功落盘: %w", persistErr)
+	}
+	return RunProjection{}, fmt.Errorf("run %s 结束后缺少终态投影", runID)
 }
 
 func modelLabel(model string) string {
@@ -878,7 +952,11 @@ type localRunOutcome struct {
 }
 
 func (e *LocalEngine) runLoop(sid, runID string, ctx context.Context, cancel context.CancelFunc, drv agent.Agent, req agent.Request, dshDrv *dsh.Driver, acpDrv *acp.Driver) {
+	// 无论终态归档写入成功与否都要发出完成信号，RunTurn 才能区分「已落盘」与「写入失败」而不会永久等待。
+	var finalPersistErr error
+	defer func() { e.signalRunArchiveFinal(runID, finalPersistErr) }()
 	defer cancel()
+	defer e.closeRunEventLog(runID)
 	evCh := make(chan agent.Event, 128)
 	doneCh := make(chan localRunOutcome, 1)
 	go func() {
@@ -911,9 +989,10 @@ func (e *LocalEngine) runLoop(sid, runID string, ctx context.Context, cancel con
 	}
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	s, ok := e.sessions[sid]
 	if !ok || s.proj.Run == nil || s.proj.Run.RunID != runID {
+		e.mu.Unlock()
+		finalPersistErr = fmt.Errorf("run %s 已不在当前会话投影中，未能写入终态归档", runID)
 		return
 	}
 	s.cancel = nil
@@ -941,13 +1020,21 @@ func (e *LocalEngine) runLoop(sid, runID string, ctx context.Context, cancel con
 		r.Err = out.res.Err.Error()
 	}
 	e.writeSessionToListLocked(s)
+	snap, hasSnap := e.snapshotRunLocked(s, runID)
+	e.mu.Unlock()
+	if !hasSnap {
+		finalPersistErr = fmt.Errorf("run %s 缺少终态归档快照", runID)
+		return
+	}
+	// 终态快照（含完整 Events、Final 与停止事实）同步写入后才由 defer 发出完成信号；写失败也会携带错误发出。
+	finalPersistErr = e.persistRunSnapshot(snap)
 }
 
 func (e *LocalEngine) appendEvent(sid, runID string, ev agent.Event) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	s, ok := e.sessions[sid]
 	if !ok || s.proj.Run == nil || s.proj.Run.RunID != runID {
+		e.mu.Unlock()
 		return
 	}
 	r := s.proj.Run
@@ -955,11 +1042,30 @@ func (e *LocalEngine) appendEvent(sid, runID string, ev agent.Event) {
 	if ev.Tool != "" {
 		text = "[" + ev.Tool + "] " + text
 	}
-	r.Events = append(r.Events, EventSummary{Seq: ev.Seq, Kind: string(ev.Kind), Text: text, Tool: ev.Tool, Truncated: ev.Truncated})
+	summary := EventSummary{Seq: ev.Seq, Kind: string(ev.Kind), Text: text, Tool: ev.Tool, Truncated: ev.Truncated}
+	r.Events = append(r.Events, summary)
 	if ev.Kind == agent.EventText && text != "" {
 		r.Final += text
 	}
 	e.writeSessionToListLocked(s)
+	if e.eventLogAppends == nil {
+		e.eventLogAppends = map[string]int{}
+	}
+	e.eventLogAppends[runID]++
+	syncNow := e.eventLogAppends[runID]%eventLogSyncEvery == 0
+	e.mu.Unlock()
+
+	// 事件只追加到 events.jsonl（O(1)，不重写整个 run.json）；终态 run.json 仍含完整 Events 作为最终权威。
+	// 追加失败不丢已接受的内存事件，但必须写可读 Notice；后续同 run 追加成功时清除该瞬时告警。
+	if err := e.appendRunEventLog(runID, summary, time.Now().UTC(), syncNow); err != nil {
+		e.mu.Lock()
+		e.setEventLogFailureNoticeLocked(runID, err)
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Lock()
+	e.clearEventLogFailureNoticeLocked(runID)
+	e.mu.Unlock()
 }
 
 func (e *LocalEngine) writeSessionToListLocked(s *localSession) {
@@ -1011,6 +1117,7 @@ func (e *LocalEngine) cancelRun(cmd Command) error {
 	r.Status = "cancelling"
 	r.StopEvidence = "cancel-request-sent"
 	e.writeSessionToListLocked(s)
+	snap, hasSnap := e.snapshotRunLocked(s, runID)
 	acpDrv := s.acp
 	e.mu.Unlock()
 
@@ -1018,16 +1125,26 @@ func (e *LocalEngine) cancelRun(cmd Command) error {
 	if cancel != nil {
 		cancel()
 	}
+	if hasSnap {
+		e.persistRunSnapshot(snap)
+	}
 	if acpDrv != nil {
 		go func() {
 			cctx, cc := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cc()
 			facts, _ := acpDrv.Cancel(cctx, backendID)
 			e.mu.Lock()
-			defer e.mu.Unlock()
+			var update runArchive
+			var updated bool
 			if s.proj.Run != nil && s.proj.Run.RunID == runID {
 				s.proj.Run.ProcessTreeReaped = s.proj.Run.ProcessTreeReaped || facts.ProcessTreeReaped
 				s.proj.Run.OutputsClosed = s.proj.Run.OutputsClosed || facts.ClosedOutputs
+				e.writeSessionToListLocked(s)
+				update, updated = e.snapshotRunLocked(s, runID)
+			}
+			e.mu.Unlock()
+			if updated {
+				e.persistRunSnapshot(update)
 			}
 		}()
 	}
@@ -1351,55 +1468,42 @@ func (e *LocalEngine) writeRunPrompt(runID, prompt string) error {
 	if !ok {
 		return fmt.Errorf("非法的 runID %q", runID)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("创建 prompt 归档目录: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".prompt-*.tmp")
-	if err != nil {
-		return fmt.Errorf("创建 prompt 临时文件: %w", err)
-	}
-	tmpName := tmp.Name()
-	removeTmp := true
-	defer func() {
-		if removeTmp {
-			_ = os.Remove(tmpName)
+	if e.writeRunPromptFile != nil {
+		if err := e.writeRunPromptFile(path, []byte(prompt)); err != nil {
+			return fmt.Errorf("写入 prompt 归档: %w", err)
 		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("设置 prompt 文件权限: %w", err)
+		return nil
 	}
-	if _, err := tmp.WriteString(prompt); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("写入 prompt 原文: %w", err)
+	if err := writeFileAtomic(filepath.Dir(path), ".prompt-*.tmp", path, []byte(prompt), 0o600); err != nil {
+		return fmt.Errorf("写入 prompt 归档: %w", err)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("同步 prompt 文件: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("关闭 prompt 文件: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("落盘 prompt 原文: %w", err)
-	}
-	removeTmp = false
 	return nil
 }
 
 // M3RunPrompt 逐字节读取该 run 启动时持久化的 prompt 原文（不裁剪、不重新拼接上下文），供 M3 复制动作使用。
-// 归档不存在、不可读或 runID 非法时返回 ("", false)。
+// 有效运行的 prompt 必非空（空白输入不会启动运行），因此归档不存在、为空、不可读或 runID 非法时返回 ("", false)。
 func (e *LocalEngine) M3RunPrompt(runID string) (string, bool) {
-	path, ok := e.promptPath(runID)
-	if !ok {
+	prompt, err := e.readPromptArchive(runID)
+	if err != nil || prompt == "" {
 		return "", false
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
+	return prompt, true
+}
+
+// M3FeedMessages 实现 M3FeedProvider：按会话 ID 返回本次构造时从磁盘归档恢复的该会话历史群聊消息
+// （按时间顺序，旧在前）；会话未恢复、为空或不匹配时返回 nil，绝不返回其它会话的历史。
+// 每个恢复 run 一条用户原文（prompt.txt）与一条结果（有 Final 时为成员结果）或诚实系统状态说明；
+// 只读构造时恢复的快照，不探测/不调用模型，也不包含本进程新产生的 run（那些由 M3Controller 的
+// c.messages/engineRunMessages 提供，并按 ID 去重）。
+func (e *LocalEngine) M3FeedMessages(sessionID string) []Message {
+	feed := e.reopenFeeds[sessionID]
+	out := make([]Message, 0, len(feed))
+	for _, m := range feed {
+		cp := m
+		cp.Refs = append([]string(nil), m.Refs...)
+		out = append(out, cp)
 	}
-	return string(b), true
+	return out
 }
 
 // localRunHasMember 校验 memberID 是否属于该本地 run：LocalEngine 单成员轮次的成员即会话冻结角色 role，
@@ -1418,27 +1522,38 @@ func localRunHasMember(sess SessionProjection, memberID string) bool {
 func (e *LocalEngine) M3SessionDetail(runID, memberID string) (DetailLiveState, DetailClaims, []DetailItemView) {
 	p := e.Projection()
 	var sess SessionProjection
-	ok := false
+	var r *RunProjection
 	if runID != "" {
 		for _, s := range p.Sessions {
 			if s.Run != nil && s.Run.RunID == runID {
-				sess, ok = s, true
+				sess = s
+				r = s.Run
 				break
 			}
 		}
-		if !ok {
+		if r == nil {
+			// 非该会话最新的历史 run 不在 SessionProjection 中：改读构造时恢复的归档快照，
+			// 不依赖内存事件、不改变会话当前 run，也不触发重跑。
+			if rr, ok := e.restoredRuns[runID]; ok {
+				rc := cloneRunProjection(rr.run)
+				sess = SessionProjection{ID: rr.sessionID, Dir: rr.dir, Frozen: true, DefaultRole: rr.role}
+				r = &rc
+			}
+		}
+		if r == nil {
 			return DetailLiveState{}, DetailClaims{}, nil
 		}
 	} else {
+		var ok bool
 		sess, ok = findSessionProjection(p, p.ActiveSessionID)
-		if !ok {
+		if !ok || sess.Run == nil {
 			return DetailLiveState{}, DetailClaims{}, nil
 		}
+		r = sess.Run
 	}
-	if sess.Run == nil || !localRunHasMember(sess, memberID) {
+	if !localRunHasMember(sess, memberID) {
 		return DetailLiveState{}, DetailClaims{}, nil
 	}
-	r := sess.Run
 	_, promptStored := e.M3RunPrompt(r.RunID)
 	live := DetailLiveState{
 		RunID: r.RunID, MemberID: memberID, StepID: r.RunID + ":" + memberID, StepMemberID: memberID,

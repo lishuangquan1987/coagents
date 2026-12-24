@@ -501,6 +501,8 @@ func statusLabel(status string) string {
 		return "本轮已完成"
 	case "failed":
 		return "运行失败"
+	case "interrupted":
+		return "上次运行中断（停止未证实，不会自动重跑）"
 	case "idle", "":
 		return "空闲"
 	default:
