@@ -40,7 +40,12 @@ func helperProcess() {
 			os.Exit(3)
 		}
 	case "tree-member":
-		select {}
+		// 不能用 select{}：测试二进制里全部 goroutine 阻塞会触发 Go 死锁检测器
+		// 直接崩溃进程，使「孙进程存活」断言与进程退出竞速。定时器让运行时
+		// 保持存活，进程只在被显式回收（Job Object/kill）时退出。
+		for {
+			time.Sleep(time.Hour)
+		}
 	case "unknown-side-effect":
 		release := os.Getenv("COAGENTS_RELEASE")
 		record(release, "started")
