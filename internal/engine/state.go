@@ -71,6 +71,7 @@ func (f RunnerFunc) Run(ctx context.Context, spec StepSpec, emit func(StepEvent)
 // SessionID 是工作会话 ID；BackendSessionID 是对应 CLI/驱动的后端会话 ID（空表示新建）。
 type StepSpec struct {
 	ID                         string
+	ScopeIntentID              string // 非空时沿用已有写域预留（冷启动承接原步骤的 IntentID）
 	RunID                      string
 	SessionID                  string
 	MemberID                   agent.MemberID
@@ -125,6 +126,7 @@ type Step struct {
 	ExitCode        int
 	Artifacts       []ArtifactRecord
 	ResultSessionID string
+	StopFacts       *agent.StopFacts `json:"stopFacts,omitempty"`
 	CreatedAt       time.Time
 	StartedAt       time.Time
 	FinishedAt      time.Time
@@ -279,11 +281,12 @@ type (
 
 	// ContinuePayload 在完成当前 run 后按同一冻结规则发起新一轮对话。
 	ContinuePayload struct {
-		RunID     string
-		UserInput string
-		MemberID  agent.MemberID
-		Prompt    string
-		Handoff   map[string][]byte
+		RunID      string
+		UserInput  string
+		MemberID   agent.MemberID
+		Prompt     string
+		Handoff    map[string][]byte
+		ActionPlan agent.ActionPlan // 受信只读计划；缺省仅只读角色可启动
 	}
 
 	// FinishRunPayload 完成当前 run 交付但不关闭工作会话。
@@ -400,6 +403,7 @@ type MemberBinding struct {
 	Cwd              string            `json:"cwd"`
 	Worktree         string            `json:"worktree"`
 	Locked           bool              `json:"locked"`
+	LockedStepID     string            `json:"lockedStepId,omitempty"`
 	LockReason       string            `json:"lockReason"`
 	PriorSessionIDs  []string          `json:"priorSessionIds,omitempty"`
 }

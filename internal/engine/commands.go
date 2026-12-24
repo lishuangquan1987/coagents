@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"coagents/internal/agent"
@@ -376,6 +377,35 @@ func (e *Engine) cmdContinue(cmd Command) (CommandResult, error) {
 	if !sess.Frozen {
 		return CommandResult{Accepted: false}, errors.New("会话尚未冻结")
 	}
+	member := p.MemberID
+	if member == "" && p.ActionPlan.MemberID != "" {
+		member = agent.MemberID(p.ActionPlan.MemberID)
+	}
+	if member == "" {
+		member = defaultMainMember(sess)
+	}
+	mb, fr, err := frozenMember(sess, member)
+	if err != nil {
+		return CommandResult{Accepted: false}, err
+	}
+	actionPlan := p.ActionPlan
+	if actionPlanSpecified(actionPlan) {
+		if actionPlan.MemberID != "" && agent.MemberID(actionPlan.MemberID) != member {
+			return CommandResult{Accepted: false}, fmt.Errorf("%w: Continue.ActionPlan.MemberID=%s 与成员 %s 不一致", ErrBadCommand, actionPlan.MemberID, member)
+		}
+		if !actionPlan.WriteKeys.Complete || len(actionPlan.WriteKeys.Keys) > 0 {
+			return CommandResult{Accepted: false}, fmt.Errorf("%w: session.continue 仅接受无写键且 Complete=true 的受信 ActionPlan；写任务请走工作包", ErrBadCommand)
+		}
+	} else if isReadOnlyMember(sess, member) {
+		// 只读角色的沙箱禁止写入，因此空写集是其真实能力；读域仍未知。
+		actionPlan = agent.ActionPlan{WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "read-only-role"}}
+	} else {
+		return CommandResult{Accepted: false}, fmt.Errorf("%w: 非只读成员的 session.continue 缺少受信 ActionPlan，拒绝以 Unknown 写域启动", ErrBadCommand)
+	}
+	if actionPlan.ID == "" {
+		actionPlan.ID = fmt.Sprintf("ap-continue-%d", e.seq+1)
+	}
+	actionPlan.MemberID = string(member)
 	runID := fmt.Sprintf("%s-run-%d", sess.ID, len(sess.RunIDs)+1)
 	st, err := e.createRun(sess, runID, sess.Repo, e.missionRef, sess.Merge, sess.MaxRounds)
 	if err != nil {
@@ -386,14 +416,8 @@ func (e *Engine) cmdContinue(cmd Command) (CommandResult, error) {
 			return CommandResult{Accepted: false}, err
 		}
 	}
-	member := p.MemberID
-	if member == "" {
-		member = defaultMainMember(sess)
-	}
-	mb := sess.Bindings[string(member)]
 	e.seq++
 	prompt := firstNonEmpty(p.Prompt, p.UserInput)
-	fr := roleFrozenFor(sess, member)
 	spec := StepSpec{
 		ID: fmt.Sprintf("step-%s-%d", runID, e.seq), RunID: runID, SessionID: sess.ID,
 		MemberID: member, RoleID: fr.RoleID,
@@ -403,12 +427,7 @@ func (e *Engine) cmdContinue(cmd Command) (CommandResult, error) {
 		Kind: StepKindContinue, Origin: originForSession(mb.BackendSessionID),
 		ReadOnly:   isReadOnlyMember(sess, member),
 		RolePrompt: fr.Prompt, Approval: string(fr.Approval), RoleOwns: append([]string(nil), fr.Owns...),
-		ActionPlan: agent.ActionPlan{
-			ID: fmt.Sprintf("ap-continue-%d", e.seq), MemberID: string(member),
-			// Continue 未声明工具 ActionPlan/Owns，不虚构仓库路径写键；按会话主对话请求模型推理。
-			// 若存在未释放的 Unknown/取消 tombstone，canAdmit 的 tombstone 检查仍会阻断。
-			WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "unscoped-conversation-turn"},
-		},
+		ActionPlan:        actionPlan,
 		FrozenRulesDigest: sess.RulesDigest,
 		HandoffInput:      p.Handoff,
 	}
@@ -431,8 +450,18 @@ func defaultMainMember(sess *SessionState) agent.MemberID {
 	if m := sess.DefaultRole + "." + sess.DefaultRole; sess.Bindings[m].MemberID != "" {
 		return agent.MemberID(m)
 	}
+	ids := make([]string, 0, len(sess.Bindings))
 	for id := range sess.Bindings {
-		return agent.MemberID(id)
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if role, ok := sess.Roles[id]; ok && role.RoleID == sess.DefaultRole {
+			return agent.MemberID(id)
+		}
+	}
+	if len(ids) > 0 {
+		return agent.MemberID(ids[0])
 	}
 	return ""
 }
@@ -448,8 +477,8 @@ func (e *Engine) cmdFinishRun(cmd Command) (CommandResult, error) {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: run %s", ErrNotFound, runID)
 	}
 	for _, s := range st.Steps {
-		if s.Status == StepRunning || s.Status == StepCancelling {
-			return CommandResult{Accepted: false, Reason: "仍有在飞步骤，不能结束 run"}, errors.New("cannot finish run with in-flight steps")
+		if s.Status == StepQueued || s.Status == StepRunning || s.Status == StepCancelling {
+			return CommandResult{Accepted: false, Reason: "仍有排队或在飞步骤，不能结束 run"}, errors.New("cannot finish run with queued or in-flight steps")
 		}
 	}
 	st.Finished = true
@@ -508,6 +537,9 @@ func (e *Engine) registerPackages(
 		if assignee == "" {
 			assignee = defaultCoderMember(sess)
 		}
+		if _, _, err := frozenMember(sess, assignee); err != nil {
+			return fmt.Errorf("工作包 %s 的 assignee 无效: %w", wp.ID, err)
+		}
 		ps := &PackageState{
 			ID: wp.ID, Goal: wp.Goal, Owns: append([]string(nil), wp.Owns...),
 			Depends: append([]string(nil), wp.Depends...), ACs: append([]string(nil), wp.ACs...),
@@ -561,8 +593,8 @@ func defaultActionPlan(st *RunState, member agent.MemberID, owns []string, seq i
 	}
 	return agent.ActionPlan{
 		ID: fmt.Sprintf("ap-default-%d", seq), MemberID: string(member),
-		EntryProfile: "manifest", Operation: "write",
-		WriteKeys: agent.DomainSet{Complete: true, Keys: keys, EvidenceRef: "declared-plan-owns"},
+		EntryProfile: "package-owns", Operation: "write",
+		WriteKeys: agent.DomainSet{Complete: true, Keys: keys, EvidenceRef: "declared-package-owns"},
 	}
 }
 
@@ -577,6 +609,18 @@ func roleFrozenFor(sess *SessionState, m agent.MemberID) agent.FrozenRole {
 		}
 	}
 	return agent.FrozenRole{}
+}
+
+func frozenMember(sess *SessionState, m agent.MemberID) (MemberBinding, agent.FrozenRole, error) {
+	if sess == nil || m == "" {
+		return MemberBinding{}, agent.FrozenRole{}, fmt.Errorf("%w: 冻结会话缺少有效成员 %q", ErrBadCommand, m)
+	}
+	mb, hasBinding := sess.Bindings[string(m)]
+	role, hasRole := sess.Roles[string(m)]
+	if !hasBinding || mb.MemberID == "" || !hasRole || role.Member == "" {
+		return MemberBinding{}, agent.FrozenRole{}, fmt.Errorf("%w: 成员 %s 不在冻结会话的组绑定与角色规则中", ErrBadCommand, m)
+	}
+	return mb, role, nil
 }
 
 func isWorkManual(mergeStr string) bool {
@@ -686,15 +730,19 @@ func (e *Engine) cmdSubmitStep(cmd Command) (CommandResult, error) {
 		member = st.Packages[p.WorkPackageID].Assignee
 	}
 	sess := e.sessions[st.SessionID]
-	mb := sess.Bindings[string(member)]
+	mb, _, err := frozenMember(sess, member)
+	if err != nil {
+		return CommandResult{Accepted: false}, err
+	}
 	wt := firstNonEmpty(p.Worktree, mb.Worktree, p.Cwd, st.Cwd)
 	cwd := firstNonEmpty(p.Cwd, wt, mb.Cwd, st.Cwd)
 	ap := p.ActionPlan
-	kind := firstNonEmpty(p.Kind, StepKindInitial)
-	backend := p.BackendSessionID
-	if backend == "" && kind != StepKindInitial {
-		backend = mb.BackendSessionID
+	if ap.MemberID != "" && agent.MemberID(ap.MemberID) != member {
+		return CommandResult{Accepted: false}, fmt.Errorf("%w: ActionPlan.MemberID=%s 与步骤成员 %s 不一致", ErrBadCommand, ap.MemberID, member)
 	}
+	kind := firstNonEmpty(p.Kind, StepKindInitial)
+	// 同一冻结会话的步骤默认接着成员已经取得的会话；只有冷启动才显式清空后端会话。
+	backend := firstNonEmpty(p.BackendSessionID, mb.BackendSessionID)
 	e.seq++
 	if !actionPlanSpecified(ap) {
 		if len(p.Owns) > 0 {
@@ -708,12 +756,20 @@ func (e *Engine) cmdSubmitStep(cmd Command) (CommandResult, error) {
 	}
 	// EntryVersion 记录执行时的实际请求版本，同时与冻结绑定比较用于限定冷启动
 	entryVer := firstNonEmpty(p.EntryVersion, mb.EntryVersion)
+	origin := originForSession(backend)
+	priorSession := ""
+	coldStarted := kind == StepKindColdStart
+	if coldStarted {
+		priorSession = mb.BackendSessionID
+		backend = ""
+		origin = "cold-start"
+	}
 	spec := StepSpec{
 		ID: firstNonEmpty(p.StepID, fmt.Sprintf("step-%d", e.seq)), RunID: st.ID, SessionID: st.SessionID,
 		MemberID: member, RoleID: roleIDForMember(sess, member), Cwd: cwd, Worktree: wt,
 		WorkPackageID: p.WorkPackageID, AgentID: mb.AgentID, Driver: mb.Driver,
 		Entry: firstNonEmpty(p.Entry, mb.Entry), EntryVersion: entryVer, BackendSessionID: backend,
-		Prompt: p.Prompt, Kind: kind, Origin: originForSession(backend),
+		Prompt: p.Prompt, Kind: kind, Origin: origin, ColdStarted: coldStarted, PriorSessionID: priorSession,
 		RequestedCwdCheck: cwd, RequestedEntryCheck: firstNonEmpty(p.Entry, mb.Entry), RequestedEntryVersionCheck: entryVer,
 		ActionPlan: ap, Owns: p.Owns, Depends: p.Depends,
 		FrozenRulesDigest: sess.RulesDigest, ReadOnly: p.ReadOnly || isReadOnlyMember(sess, member),
@@ -754,18 +810,26 @@ func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
 	if step.Status != StepRunning && step.Status != StepQueued && step.Status != StepCancelling {
 		return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
 	}
-	step.CancelRequested = true
 	intentID := scopeIntentID(step)
 	if step.Status == StepQueued {
+		// 排队步骤从未启动，不持有任何副作用或预留；取消它不应生成无法解除的墓碑。
+		step.CancelRequested = true
 		step.Status = StepCancelled
 		step.WriteState = WriteNone
-	} else {
-		step.Status = StepCancelling
-		// 先持久化 tombstone（store 正式 meta + BarrierStore），再请求取消
-		if err := e.reserveScopeTombstone(st, step); err != nil {
-			return CommandResult{Accepted: false, Reason: "预留取消 tombstone 失败: " + err.Error()},
-				fmt.Errorf("reserve scope tombstone before cancel: %w", err)
+		if err := e.persistRun(st.ID); err != nil {
+			return CommandResult{Accepted: false}, err
 		}
+		return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
+	}
+	// 先持久化 tombstone（store 正式 meta + BarrierStore），再请求取消；全部成功后才改内存状态。
+	if err := e.reserveScopeTombstone(st, step); err != nil {
+		return CommandResult{Accepted: false, Reason: "预留取消 tombstone 失败: " + err.Error()},
+			fmt.Errorf("reserve scope tombstone before cancel: %w", err)
+	}
+	// 只读步骤没有写域预留；仍记录并下发取消，只是没有可进入 Cancelling 的 ScopeManager 墓碑。
+	if _, hasScope, err := e.scopes.Tombstone(intentID); err != nil {
+		return CommandResult{Accepted: false, Reason: "读取取消预留失败: " + err.Error()}, err
+	} else if hasScope {
 		if _, err := e.scopes.RequestCancel(intentID); err != nil {
 			return CommandResult{Accepted: false, Reason: "持久化取消请求失败: " + err.Error()},
 				fmt.Errorf("persist cancel request: %w", err)
@@ -780,7 +844,7 @@ func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
 			return CommandResult{Accepted: false}, fmt.Errorf("persist run cancel tombstone: %w", err)
 		}
 	}
-	if len(step.ActionPlan.WriteKeys.Keys) == 0 || !step.ActionPlan.WriteKeys.Complete {
+	if !step.ActionPlan.WriteKeys.Complete {
 		if err := e.st.AddTombstone(st.ID, store.Tombstone{
 			ID: intentID, DomainKind: "unknown", Identity: st.Repo, Resource: "*",
 			Reason: tsReason, OwnerRunID: st.ID,
@@ -788,13 +852,10 @@ func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
 			return CommandResult{Accepted: false}, fmt.Errorf("persist run unknown tombstone: %w", err)
 		}
 	}
-	if step.Status == StepQueued {
-		// StepQueued 路径把预留 tombstone（若有）标记为取消请求
-		if _, hasT, terr := e.scopes.Tombstone(intentID); terr == nil && hasT {
-			if _, err := e.scopes.RequestCancel(intentID); err != nil {
-				return CommandResult{Accepted: false}, fmt.Errorf("persist cancel request: %w", err)
-			}
-		}
+	step.CancelRequested = true
+	step.Status = StepCancelling
+	if step.StopFacts != nil {
+		step.StopFacts.Requested = true
 	}
 	if att := e.attempts[step.ID]; att != nil && att.cancel != nil {
 		att.cancel()
@@ -834,7 +895,11 @@ func (e *Engine) cmdResumeStep(cmd Command) (CommandResult, error) {
 	sess := e.sessions[st.SessionID]
 	spec := old.StepSpec
 	spec.ID = fmt.Sprintf("%s-resume-%d", old.ID, nowUTC().UnixNano())
+	spec.ScopeIntentID = ""
 	spec.Kind = StepKindResume
+	if spec.BackendSessionID == "" {
+		spec.BackendSessionID = sess.Bindings[string(spec.MemberID)].BackendSessionID
+	}
 	spec.Origin = originForSession(spec.BackendSessionID)
 	spec.ColdStarted = false
 	spec.HandoffInput = mustLoadAuthorityHandoff(e.st.RunDir(st.ID))
@@ -895,6 +960,9 @@ func (e *Engine) cmdSubmitReview(cmd Command) (CommandResult, error) {
 	}
 	if revMember == "" {
 		revMember = agent.MemberID("reviewer")
+	}
+	if _, _, err := frozenMember(e.sessions[st.SessionID], revMember); err != nil {
+		return CommandResult{Accepted: false}, fmt.Errorf("审查成员无效: %w", err)
 	}
 	pkg.ReviewMember = revMember
 	if p.CommitSHA != "" {
@@ -1088,7 +1156,12 @@ func mustLoadStoreTombstones(st *store.Store, runID string) []store.Tombstone {
 	return m.Tombstones
 }
 
-func scopeIntentID(s *Step) string { return "scope-" + s.ID }
+func scopeIntentID(s *Step) string {
+	if s.ScopeIntentID != "" {
+		return s.ScopeIntentID
+	}
+	return "scope-" + s.ID
+}
 
 func scopeIntentForStep(st *RunState, s *Step) ScopeIntent {
 	identity := canonicalRepoIdentity(st)
@@ -1112,7 +1185,12 @@ func (e *Engine) reserveScopeTombstone(st *RunState, s *Step) error {
 		return nil
 	}
 	in := scopeIntentForStep(st, s)
-	if _, ok, err := e.scopes.Tombstone(in.IntentID); err == nil && ok {
+	if ts, ok, err := e.scopes.Tombstone(in.IntentID); err != nil {
+		return err
+	} else if ok {
+		if ts.Phase == ScopePhaseSettled || ts.Phase == ScopePhaseAbandoned || ts.Phase == ScopePhaseCancelling || allTombstoneKeysReleased(ts) {
+			return fmt.Errorf("写域预留 %s 已处于 %s 或已全部释放，拒绝复用旧 IntentID", in.IntentID, ts.Phase)
+		}
 		return nil
 	}
 	if _, err := e.scopes.Reserve(in); err != nil {
@@ -1131,9 +1209,14 @@ func (e *Engine) StartSession(sessionID string, p StartSessionPayload) (CommandR
 
 // Continue 在当前工作会话上以同一冻结规则开启新一轮 run。
 func (e *Engine) Continue(sessionID, userInput, actionID string) (CommandResult, error) {
+	return e.ContinueWithPlan(sessionID, userInput, actionID, agent.ActionPlan{})
+}
+
+// ContinueWithPlan 用调用方提供的受信只读 ActionPlan 在当前工作会话开启新一轮 run。
+func (e *Engine) ContinueWithPlan(sessionID, userInput, actionID string, plan agent.ActionPlan) (CommandResult, error) {
 	return e.Submit(Command{
 		ID: actionID, SessionID: sessionID, Kind: CmdContinue,
-		Payload: mustJSON(ContinuePayload{UserInput: userInput}),
+		Payload: mustJSON(ContinuePayload{UserInput: userInput, ActionPlan: plan}),
 	})
 }
 

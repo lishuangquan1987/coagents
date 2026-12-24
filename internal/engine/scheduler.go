@@ -46,6 +46,9 @@ func (e *Engine) scheduleAfterChange() {
 				step.Err = err.Error()
 				st.NeedsHuman = true
 				st.Reason = err.Error()
+				if perr := e.persistRun(st.ID); perr != nil {
+					step.Err += "; persist launch failure: " + perr.Error()
+				}
 			} else {
 				progress = true
 			}
@@ -58,6 +61,9 @@ func (e *Engine) scheduleAfterChange() {
 
 // canAdmit 判断一个步骤当前是否可准入执行（成员互斥、写域/Unknown 互斥、tombstone、依赖已发布）。
 func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
+	if st.Finished {
+		return false, "run 已结束，禁止再启动排队步骤"
+	}
 	if st.NeedsHuman && step.Status == StepQueued && step.Kind == StepKindRework {
 		return false, "run 处于 needs-human，禁止自动派写者"
 	}
@@ -127,8 +133,7 @@ func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
 			if ok, why := ScopeDomainsDisjoint(step.ActionPlan.WriteKeys, other.ActionPlan.WriteKeys); !ok {
 				return false, fmt.Sprintf("与在飞步骤 %s 写域重叠: %s", other.ID, why)
 			}
-			// ReadKeys 互斥：本步 ReadKeys 不完整或对方 ReadKeys 不完整时，存在在飞写者（含写键）则保守阻止并行；
-			// 双方 ReadKeys 都 Complete=true 时按实际交集判断。
+			// 读域未知时，只要任一方声明了写键，就不能证明它不会读到在飞写者正在改的文件。
 			if !step.ActionPlan.ReadKeys.Complete || !other.ActionPlan.ReadKeys.Complete {
 				otherHasWrites := len(other.ActionPlan.WriteKeys.Keys) > 0
 				stepHasWrites := len(step.ActionPlan.WriteKeys.Keys) > 0
@@ -175,15 +180,16 @@ func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
 				}
 				continue
 			}
-			// 正常完成步骤的预留：同成员下一写者继承（成员互斥已保证串行），跨成员按路径冲突检查
+			if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+				return false, "存在 Unknown 写域 tombstone，阻断新写入: " + ts.IntentID
+			}
+			// 正常完成步骤的有限写域预留：同成员下一写者继承（成员互斥已保证串行），跨成员按路径冲突检查。
+			// Unknown 已在上面先阻断，不能被“同成员某步完成”提前豁免。
 			if ts.Member == string(step.MemberID) && e.tombstoneFromDoneStep(ts.IntentID) {
 				continue
 			}
 			if ts.Member != "" && ts.Member == string(step.MemberID) && !step.ReadOnly {
 				return false, "成员存在未解除的写域 tombstone: " + ts.IntentID
-			}
-			if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
-				return false, "存在 Unknown 写域 tombstone，阻断新写入: " + ts.IntentID
 			}
 			cand := step.ActionPlan.WriteKeys
 			if !cand.Complete {
@@ -252,10 +258,11 @@ func (e *Engine) storeTombstoneResolved(id string) bool {
 			}
 			if s.CancelRequested {
 				if ts, ok, err := e.scopes.Tombstone(scopeID); err == nil && ok && ts.HasStopFacts {
-					return EvaluateStopProof(ts.StopFacts).Stopped && ts.Phase != ScopePhaseAbandoned
+					if EvaluateStopProof(ts.StopFacts).Stopped && ts.Phase != ScopePhaseAbandoned {
+						return true
+					}
 				}
 			}
-			return false
 		}
 	}
 	return false
@@ -281,7 +288,9 @@ func (e *Engine) tombstoneFromDoneStep(intentID string) bool {
 	for _, st := range e.runs {
 		for _, s := range st.Steps {
 			if scopeIntentID(s) == intentID {
-				return s.Status == StepDone && !s.CancelRequested
+				if s.Status == StepDone && !s.CancelRequested {
+					return true
+				}
 			}
 		}
 	}

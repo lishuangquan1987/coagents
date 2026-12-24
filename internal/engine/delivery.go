@@ -156,6 +156,7 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	if step.BackendSessionID == "" && !step.ColdStarted && step.Kind != StepKindColdStart {
 		if mb, ok := sess.Bindings[string(step.MemberID)]; ok {
 			step.BackendSessionID = mb.BackendSessionID
+			step.Origin = originForSession(step.BackendSessionID)
 		}
 	}
 	if step.FrozenRulesDigest == "" {
@@ -362,12 +363,16 @@ func (e *Engine) handleStepEvent(ev StepEvent) {
 		return
 	case EvStopFacts:
 		if ev.StopFacts != nil {
-			_, _ = e.scopes.RecordStopFacts(scopeIntentID(step), *ev.StopFacts)
-			e.unlockMemberIfStopped(st, step, ev.StopFacts)
+			recordStepStopFacts(step, *ev.StopFacts)
+			if _, hasScope, err := e.scopes.Tombstone(scopeIntentID(step)); err == nil && hasScope {
+				_, _ = e.scopes.RecordStopFacts(scopeIntentID(step), *ev.StopFacts)
+			}
+			e.unlockMemberIfStopped(st, step, step.StopFacts)
 		}
 		st.Version++
 		e.vers++
 		_ = e.persistRun(st.ID)
+		e.scheduleAfterChange()
 		return
 	case "__step_finished":
 		e.finishStep(st, step, ev)
@@ -384,12 +389,21 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 	st.Version++
 	e.vers++
 	cancelRequested := step.CancelRequested
+	if step.StopFacts != nil {
+		step.StopFacts.Requested = cancelRequested
+	}
 	delete(e.attempts, step.ID)
 	// 若携带 StopFacts，先喂给 ScopeManager 并尝试满足停证后释放成员锁
 	if ev.StopFacts != nil {
-		_, _ = e.scopes.RecordStopFacts(scopeIntentID(step), *ev.StopFacts)
-		defer func() { e.unlockMemberIfStopped(st, step, ev.StopFacts) }()
+		recordStepStopFacts(step, *ev.StopFacts)
+		if _, hasScope, err := e.scopes.Tombstone(scopeIntentID(step)); err == nil && hasScope {
+			_, _ = e.scopes.RecordStopFacts(scopeIntentID(step), *ev.StopFacts)
+		}
 	}
+	defer func() {
+		e.unlockMemberIfStopped(st, step, step.StopFacts)
+		e.scheduleAfterChange()
+	}()
 
 	// 外部 outbox 收集错误：拒绝接纳，不交成功
 	var meta struct {
@@ -457,7 +471,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 	// 1. 取消优先：取消的步骤绝不自动重启；未证实停止则维持 tombstone 与锁。
 	if cancelRequested || step.Status == StepCancelling {
 		step.Status = StepCancelled
-		stopProven := ev.StopFacts != nil && ev.StopFacts.ProvenStopped() && step.WriteState != WriteWritten
+		stopProven := step.StopFacts != nil && step.StopFacts.ProvenStopped() && step.WriteState != WriteWritten
 		if !stopProven {
 			// 未证实停止：不释放成员锁、不释放写域 tombstone
 			e.lockMemberForUnknownStop(st, step, "取消后未证实工具/副作用已停止")
@@ -568,9 +582,23 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		sess := e.sessions[st.SessionID]
 		if sess != nil {
 			mb := sess.Bindings[string(step.MemberID)]
+			oldMB, hadOld := sess.Bindings[string(step.MemberID)]
 			mb.MemberID = step.MemberID
 			mb.BackendSessionID = ev.SessionID
 			sess.Bindings[string(step.MemberID)] = mb
+			if err := e.persistSession(sess); err != nil {
+				if hadOld {
+					sess.Bindings[string(step.MemberID)] = oldMB
+				} else {
+					delete(sess.Bindings, string(step.MemberID))
+				}
+				step.Status = StepNeedsHuman
+				step.Err = "持久化新后端会话绑定失败: " + err.Error()
+				st.NeedsHuman = true
+				st.Reason = step.Err
+				_ = e.persistRun(st.ID)
+				return
+			}
 		}
 	}
 	// 写者正常完成后仍保留写域预留直到发布/审查闭合；只读步骤或「确认零代码写入」的失败/未写打回
@@ -745,9 +773,64 @@ func (e *Engine) lockMemberForUnknownStop(st *RunState, step *Step, reason strin
 	mb := sess.Bindings[string(step.MemberID)]
 	mb.MemberID = step.MemberID
 	mb.Locked = true
+	mb.LockedStepID = step.ID
 	mb.LockReason = reason
 	sess.Bindings[string(step.MemberID)] = mb
 	_ = e.persistSession(sess)
+}
+
+func recordStepStopFacts(step *Step, facts agent.StopFacts) {
+	prev := step.StopFacts
+	merged := agent.StopFacts{
+		Requested:         step.CancelRequested,
+		DeliveryReceipt:   facts.DeliveryReceipt,
+		ProcessTreeReaped: facts.ProcessTreeReaped,
+		ClosedOutputs:     facts.ClosedOutputs,
+		ToolEvidence:      mergeEvidenceList(nil, facts.ToolEvidence),
+		EffectEvidence:    mergeEvidenceList(nil, facts.EffectEvidence),
+		UnknownTools:      mergeStringUnion(nil, facts.UnknownTools),
+		UnknownEffects:    mergeStringUnion(nil, facts.UnknownEffects),
+		UnknownScopes:     mergeStringUnion(nil, facts.UnknownScopes),
+		ObservedAt:        facts.ObservedAt,
+	}
+	if prev != nil {
+		merged.DeliveryReceipt = prev.DeliveryReceipt || merged.DeliveryReceipt
+		merged.ProcessTreeReaped = prev.ProcessTreeReaped || merged.ProcessTreeReaped
+		merged.ClosedOutputs = prev.ClosedOutputs || merged.ClosedOutputs
+		merged.ToolEvidence = mergeEvidenceList(prev.ToolEvidence, merged.ToolEvidence)
+		merged.EffectEvidence = mergeEvidenceList(prev.EffectEvidence, merged.EffectEvidence)
+		merged.UnknownTools = mergeStringUnion(prev.UnknownTools, merged.UnknownTools)
+		merged.UnknownEffects = mergeStringUnion(prev.UnknownEffects, merged.UnknownEffects)
+		merged.UnknownScopes = mergeStringUnion(prev.UnknownScopes, merged.UnknownScopes)
+		if merged.ObservedAt.IsZero() {
+			merged.ObservedAt = prev.ObservedAt
+		}
+	}
+	// Requested 只能来自引擎的取消意图，驱动回报不能自行置真。
+	merged.Requested = step.CancelRequested
+	step.StopFacts = &merged
+}
+
+func (e *Engine) clearMemberStopLock(st *RunState, step *Step, body string) {
+	sess := e.sessions[st.SessionID]
+	if sess == nil {
+		return
+	}
+	mb, exists := sess.Bindings[string(step.MemberID)]
+	if !exists || !mb.Locked {
+		return
+	}
+	if mb.LockedStepID != "" && mb.LockedStepID != step.ID {
+		return
+	}
+	mb.Locked = false
+	mb.LockedStepID = ""
+	mb.LockReason = ""
+	sess.Bindings[string(step.MemberID)] = mb
+	_ = e.persistSession(sess)
+	_, _ = e.st.AppendEvent(st.ID, store.EventRecord{
+		Kind: "member-unlocked", StepID: step.ID, MemberID: string(step.MemberID), Body: body,
+	})
 }
 
 // unlockMemberIfStopped 在 StopFacts 满足完整停止证明（ProvenStopped）且相应墓碑已闭合或写键已释放时解除成员锁。
@@ -759,7 +842,15 @@ func (e *Engine) unlockMemberIfStopped(st *RunState, step *Step, facts *agent.St
 	// 驱动报告的 facts.Requested 由 RecordStopFacts 保留原请求值；用持久化后的 StopFacts 判定
 	intentID := scopeIntentID(step)
 	ts, ok, err := e.scopes.Tombstone(intentID)
-	if err != nil || !ok || !ts.HasStopFacts {
+	if err != nil {
+		return
+	}
+	if !ok || !ts.HasStopFacts {
+		// 完整空写集没有 ScopeManager 写域墓碑，但停止事实仍须能解除取消后的成员锁。
+		if !step.StartedAt.IsZero() && step.ActionPlan.WriteKeys.Complete &&
+			len(step.ActionPlan.WriteKeys.Keys) == 0 && facts.ProvenStopped() {
+			e.clearMemberStopLock(st, step, "已收到完整停止证明，解除无写域步骤的成员锁")
+		}
 		return
 	}
 	sd := EvaluateStopProof(ts.StopFacts)
@@ -784,30 +875,18 @@ func (e *Engine) unlockMemberIfStopped(st *RunState, step *Step, facts *agent.St
 			return // Abandoned 维持不自动解锁（人工决定已落盘，保持保守阻断直到明确处理）
 		}
 	}
-	sess := e.sessions[st.SessionID]
-	if sess == nil {
-		return
-	}
-	mb, exists := sess.Bindings[string(step.MemberID)]
-	if !exists || !mb.Locked {
-		return
-	}
-	mb.Locked = false
-	mb.LockReason = ""
-	sess.Bindings[string(step.MemberID)] = mb
-	_ = e.persistSession(sess)
-	_, _ = e.st.AppendEvent(st.ID, store.EventRecord{
-		Kind: "member-unlocked", StepID: step.ID, MemberID: string(step.MemberID),
-		Body: "已收到完整停止证明且写域证据闭合，解除成员锁",
-	})
+	e.clearMemberStopLock(st, step, "已收到完整停止证明且写域证据闭合，解除成员锁")
 }
 
 func (e *Engine) lockScopeTombstones(st *RunState, step *Step) {
 	intentID := scopeIntentID(step)
-	_ = e.st.AddTombstone(st.ID, store.Tombstone{
-		ID: intentID, DomainKind: "unknown", Identity: st.Repo, Resource: "*",
-		Reason: "未证实工具/副作用停止，tombstone 持续保留", OwnerRunID: st.ID,
-	})
+	// 完整写域只需保留实际写键；只有写域本身 Unknown 才扩大为通配屏障。
+	if !step.ActionPlan.WriteKeys.Complete {
+		_ = e.st.AddTombstone(st.ID, store.Tombstone{
+			ID: intentID, DomainKind: "unknown", Identity: st.Repo, Resource: "*",
+			Reason: "未证实工具/副作用停止，tombstone 持续保留", OwnerRunID: st.ID,
+		})
+	}
 	for _, k := range step.ActionPlan.WriteKeys.Keys {
 		_ = e.st.AddTombstone(st.ID, store.Tombstone{
 			ID: intentID + ":" + k.Resource, DomainKind: k.Kind, Identity: k.Identity,
@@ -912,6 +991,7 @@ func (e *Engine) buildColdStart(st *RunState, old *Step) *Step {
 	spec.ColdStarted = true
 	spec.PriorSessionID = firstNonEmpty(old.PriorSessionID, old.BackendSessionID)
 	spec.BackendSessionID = "" // 新建后端 session，不带旧会话上下文
+	spec.ScopeIntentID = scopeIntentID(old)
 	spec.FrozenRulesDigest = sess.RulesDigest
 	spec.HandoffInput = mustLoadAuthorityHandoff(e.st.RunDir(st.ID))
 	spec.Prompt = "【ColdStarted：原后端会话已明确失效，本会话为新建会话，不保留旧会话上下文；以下基于同一 FrozenRules 与权威 handoff 继续】\n" + old.Prompt
@@ -921,7 +1001,10 @@ func (e *Engine) buildColdStart(st *RunState, old *Step) *Step {
 // startReworkAttempt 派一次打回：先持久化轮次变更 intent（PendingRework），再由 launchStep 启动。
 func (e *Engine) startReworkAttempt(st *RunState, pkg *PackageState, reviewer agent.MemberID, issues []agent.Issue) (*Step, error) {
 	sess := e.sessions[st.SessionID]
-	mb := sess.Bindings[string(pkg.Assignee)]
+	mb, _, err := frozenMember(sess, pkg.Assignee)
+	if err != nil {
+		return nil, err
+	}
 	if mb.Locked {
 		return nil, errors.New("成员锁未释放，不能派打回: " + mb.LockReason)
 	}
@@ -975,6 +1058,22 @@ func (e *Engine) startReworkAttempt(st *RunState, pkg *PackageState, reviewer ag
 	}
 	fillRoleStepSpec(&spec, sess, pkg.Assignee)
 	step := &Step{StepSpec: spec, Status: StepQueued, WriteState: WriteUnknown, CreatedAt: nowUTC()}
+	intentActionID := "rework-round:" + st.ID + ":" + pkg.ID + ":" + fmt.Sprint(attemptNo) + ":" + step.ID
+	if _, _, err := e.st.Execute(context.Background(), st.ID, store.Intent{
+		ActionID: intentActionID, Kind: "round.rework.intent", StepID: step.ID,
+		Payload: mustJSON(map[string]any{
+			"packageId": pkg.ID, "round": attemptNo, "member": step.MemberID,
+			"backendSession": step.BackendSessionID, "cwd": step.Cwd,
+		}),
+	}, func(context.Context) ([]byte, error) {
+		return []byte("intent-recorded"), nil
+	}); err != nil {
+		return nil, fmt.Errorf("persist round intent: %w", err)
+	}
+	pkg.PendingRework = &RoundAttempt{
+		Number: attemptNo, StepID: step.ID, IntentID: intentActionID,
+		Delivered: false, WriteState: WriteUnknown, State: "intent_saved", StartedAt: nowUTC(),
+	}
 	st.Steps[step.ID] = step
 	st.StepOrder = append(st.StepOrder, step.ID)
 	pkg.ActiveStepID = step.ID
@@ -1078,7 +1177,10 @@ func (e *Engine) applyReview(st *RunState, pkg *PackageState, reviewer agent.Mem
 
 func (e *Engine) launchRepair(st *RunState, pkg *PackageState, reviewer agent.MemberID, badRaw []byte, schemaErr string) error {
 	sess := e.sessions[st.SessionID]
-	mb := sess.Bindings[string(reviewer)]
+	mb, _, err := frozenMember(sess, reviewer)
+	if err != nil {
+		return err
+	}
 	e.seq++
 	prompt := fmt.Sprintf(
 		"你上一条 review.json 未通过协议校验：%s。原输出：\n%s\n请只重发符合 schema 的合法 JSON 原文（verdict/summary/issues 字段齐全），不要修改任何代码文件、不要解释。",
@@ -1115,6 +1217,21 @@ func (e *Engine) applyValidatedReview(st *RunState, pkg *PackageState, reviewer 
 		st.NeedsHuman = true
 		st.Reason = pkg.Reason
 		return nil
+	}
+	if pkg.PendingRework != nil {
+		if cur := st.Steps[pkg.PendingRework.StepID]; cur != nil &&
+			(cur.Status == StepQueued || cur.Status == StepRunning || cur.Status == StepCancelling) {
+			if res.NormalizedVerdict == "pass" && cur.Status == StepQueued {
+				// 新审 pass 到达时未启动的排队打回直接作废，不能随后继续消耗轮次。
+				cur.Status = StepCancelled
+				cur.CancelRequested = true
+				cur.WriteState = WriteNone
+				cur.Reason = "新的审查已通过，撤销未启动的排队打回"
+			} else {
+				// 正在启动/执行的打回仍属于当前轮；对旧提交的重复 blocker/pass 不得再派生一次。
+				return nil
+			}
+		}
 	}
 	if res.NormalizedVerdict == "pass" {
 		// 新审 pass 即可正常闭环（即使此前已用满打回额度）；清除任何旧 PendingRework 意图，不用预生成打回。

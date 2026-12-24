@@ -140,7 +140,7 @@ func startTestEngineWithDir(t *testing.T, st *store.Store, r Runner, workDir str
 	res, err := e.Submit(Command{
 		ID: "start-" + runID, SessionID: sid, Kind: CmdSessionStart,
 		Payload: mustJSON(StartSessionPayload{
-			RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "coder", GroupName: "g-" + runID,
+			RunID: runID, Dir: workDir, Cwd: workDir, DefaultRole: "reviewer", GroupName: "g-" + runID,
 			WorkMerge: "manual", FrozenRules: agent.FrozenRules{Roles: fr, Binding: bindings},
 			Bindings: bindings,
 		}),
@@ -358,6 +358,11 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 			WriteKeys: agent.DomainSet{Complete: true, Keys: []agent.DomainKey{{Kind: "path", Identity: "repo", Resource: path}}},
 		}
 	}
+	declaredPlan := func(st *RunState, member agent.MemberID, owns []string, seq int) agent.ActionPlan {
+		ap := defaultActionPlan(st, member, owns, seq)
+		ap.ReadKeys = agent.DomainSet{Complete: true, Keys: append([]agent.DomainKey(nil), ap.WriteKeys.Keys...), EvidenceRef: "test-declared-read"}
+		return ap
+	}
 	submitStep := func(id, member, pkgID, path string, plan agent.ActionPlan) CommandResult {
 		wt := filepath.Join(workRoot, pkgID)
 		if err := os.MkdirAll(wt, 0o755); err != nil {
@@ -402,8 +407,8 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 	}
 	mu.Unlock()
 
-	submitStep("sA", "coder.c1", "WP-A", "internal/a", defaultActionPlan(&RunState{Repo: "repo"}, "coder.c1", []string{"internal/a"}, 1))
-	submitStep("sB", "coder.c2", "WP-B", "internal/b", defaultActionPlan(&RunState{Repo: "repo"}, "coder.c2", []string{"internal/b"}, 2))
+	submitStep("sA", "coder.c1", "WP-A", "internal/a", declaredPlan(&RunState{Repo: "repo"}, "coder.c1", []string{"internal/a"}, 1))
+	submitStep("sB", "coder.c2", "WP-B", "internal/b", declaredPlan(&RunState{Repo: "repo"}, "coder.c2", []string{"internal/b"}, 2))
 	// 不同成员且写域不交 -> 必须并发启动
 	waitCond(t, 2*time.Second, "WP-A 与 WP-B 并发启动", func() bool {
 		mu.Lock()
@@ -411,9 +416,9 @@ func TestOneWriterPerDomainAndMemberParallelAcrossMembers(t *testing.T) {
 		return running["sA"] && running["sB"]
 	})
 	// 同成员另一个写者（即使路径不交）-> 不得并发
-	submitStep("sD", "coder.c1", "WP-D", "internal/d", defaultActionPlan(&RunState{Repo: "repo"}, "coder.c1", []string{"internal/d"}, 4))
+	submitStep("sD", "coder.c1", "WP-D", "internal/d", declaredPlan(&RunState{Repo: "repo"}, "coder.c1", []string{"internal/d"}, 4))
 	// 不同成员但路径与 WP-A 重叠 -> 不得并发
-	apC := defaultActionPlan(&RunState{Repo: "repo"}, "coder.c3", []string{"internal/a/sub"}, 3)
+	apC := declaredPlan(&RunState{Repo: "repo"}, "coder.c3", []string{"internal/a/sub"}, 3)
 	submitStep("sC", "coder.c3", "WP-C", "internal/a/sub", apC)
 	// Unknown 写域（Complete=false）-> 不得与其它写者并行
 	apU := agent.ActionPlan{ID: "apU", MemberID: "coder.c3", WriteKeys: agent.DomainSet{Complete: false, UnknownCause: "shell 未声明写域"}}
@@ -1311,7 +1316,7 @@ func TestCancelDoesNotAutoRestartStep(t *testing.T) {
 	e, _, runID := startTestEngine(t, st, runner)
 	_, err := e.Submit(Command{
 		ID: "c-step", RunID: runID, Kind: CmdSubmitStep,
-		Payload: mustJSON(SubmitStepPayload{RunID: runID, StepID: "c1", MemberID: "coder.c1", Cwd: t.TempDir(), Prompt: "long"}),
+		Payload: mustJSON(SubmitStepPayload{RunID: runID, StepID: "c1", MemberID: "coder.c1", Cwd: t.TempDir(), Owns: []string{"internal/c1"}, Prompt: "long"}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1340,7 +1345,7 @@ func TestCancelDoesNotAutoRestartStep(t *testing.T) {
 	// 若成员因未证实停止仍锁定，显式 resume 被拒是正确安全行为；再验证未取消步骤的显式 resume 可用
 	_, _ = e.Submit(Command{
 		ID: "s2-step", RunID: runID, Kind: CmdSubmitStep,
-		Payload: mustJSON(SubmitStepPayload{RunID: runID, StepID: "s2", MemberID: "coder.c2", Cwd: t.TempDir(), Prompt: "p2"}),
+		Payload: mustJSON(SubmitStepPayload{RunID: runID, StepID: "s2", MemberID: "coder.c2", Cwd: t.TempDir(), Owns: []string{"internal/c2"}, Prompt: "p2"}),
 	})
 	// s2 快速跑完（非取消成员不受影响）
 	waitCond(t, 2*time.Second, "s2 完成", func() bool {
