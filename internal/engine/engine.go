@@ -601,12 +601,16 @@ func (e *Engine) activeRunLocked() *RunState {
 }
 
 func cloneProjection(p Projection) Projection {
-	out := p
 	b, err := json.Marshal(p)
 	if err != nil {
-		return out
+		return p
 	}
-	_ = json.Unmarshal(b, &out)
+	// 必须解码到零值结构：若直接 json.Unmarshal 到 p 的浅拷贝，非 nil map 会被复用，
+	// 等于在 Projection() 释放读锁后改写 Engine 已发布的投影 map（并发读/写 map 崩溃）。
+	var out Projection
+	if err := json.Unmarshal(b, &out); err != nil {
+		return p
+	}
 	return out
 }
 
