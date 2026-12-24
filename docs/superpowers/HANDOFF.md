@@ -1,37 +1,32 @@
-# Coagents 实现计划交接进度说明（2026-12-23 暂停时快照）
+# Coagents 实现计划交接进度说明（2026-12-25 暂停快照）
 
-> 用户于 2026-12-23 23:22 要求暂停开发，明天交给其他智能体继续。
-> 本文档只记录当前真实代码/测试/审核状态与接手步骤。**不要重新推翻已完成模块，先读本文件与现行计划 `docs/superpowers/plans/2026-12-23-implementation.md` 继续。**
+> 用户于 2026-12-25 上午要求停止开发并写详细交接（原话：“可以考虑停止工作了，写下任务的详细交接文档到 handoff.md，下次让其他对话或者其他 agent 直接读 handoff.md 就可以接着工作了。”）。本轮长期目标已暂停（goal id `goal-9580b567-fb91-4507-9288-dba002daa6de`），所有子代理均已停止，无后台任务在写文件。
+> **最新权威状态在 §0 与 §5（Round 6 交接）。** §1–§4 是更早轮次的历史记录与架构研究，保留备查；其中涉及 P2 的旧“尚未实现”描述已过期，一律以 §5 为准。
 
 ---
 
-## 0. 立即读这份「先做什么」
+## 0. 立即读这份「先做什么」（2026-12-25 交接，当前权威）
 
-1. 当前工作分支 `feat/coagents-plan`，远端 `origin/feat/coagents-plan` 已同步到 `98f0b45`。
-2. **工作树里有大量已落盘但未提交的 Engine 核心文件（Task 11/13/14）和 M3 UI 文件**（`internal/engine/*.go` 未跟踪文件 + `internal/ui/m3.go` 等），它们**没有被删除或回滚**，是明天继续开发的直接现场。所有子代理均已停止，没有后台代理在写文件。
-3. **当前编译状态**：`go vet ./internal/engine ./internal/ui` **已通过（exit 0）**，整包可以编译。
-4. **当前测试基线**（刚实跑 `go test ./internal/engine -count=1`）：
-   - 全包 100+ 测试中**仅剩 3 个失败**：
-     - `TestOneWriterPerDomainAndMemberParallelAcrossMembers`：`engine_test.go:408: 等待超时（2s）: WP-A 与 WP-B 并发启动`
-     - `TestColdStartOnlyExplicitExpiredSameFrozenContext`：`engine_test.go:1198: 等待超时（3s）: session-expired 后产生 ColdStarted 步骤`
-     - `TestCancelDoesNotAutoRestartStep`：`engine_test.go:1346: 等待超时（2s）: s2 完成`
-   - 其余测试全部 PASS（含 Task 13 的 8 条具名+3 条新增边界测试、Task 14 的 13 条具名测试、Task 12 的 9+3 条、Task 16/17 已提交、M2 E2E 2 条已提交）。
-   - UI 全量与 CLI 全量测试此前已实跑全绿：`go test ./internal/ui ./cmd/coagents ./cmd/coagents-cli` 全部 PASS（含 M3 新增 4 条测试）。非 engine 的其它包（agent/acp/calibration/discovery/dsh/proc、store、roles、verdict、driverinstall、acceptance）全部 PASS。
-
-5. **环境命令前缀（PowerShell 每次必设）**：
+1. **仓库现场干净、可直接继续**：分支 `feat/coagents-plan`；HEAD 为本次交接提交（`git log -1 --oneline` 查看），其前依次为 `6247099`（P3/P4 设计文档 + design.md P2 记录）、`95012d1`（workbench P2 控制面/命令桥）、`5c3719f`（Engine start 失败回滚）、`178a390`（M3 会话列表/切换）、`928dc83`（Engine 首条输入建步）；上述 P2 提交均已推送 `origin/feat/coagents-plan`（本交接提交也已 push）。接手先 `git status --short --branch`、`git log --oneline -8` 确认。
+2. **先读**：本文件 §5（本轮完成/验证/限制/下一步）→ `docs/superpowers/p3-runner-plan.md`（P3 真实 Runner 装配，§3 切片 P3a–P3e）与 `docs/superpowers/p4-cards-plan.md`（P4 卡片与人工动作，§3 切片 P4a–P4d）→ `docs/design.md` §21（P2 行为记录）→ 需要历史背景再看 §2.4。`docs/superpowers/plans/2026-12-23-implementation.md` 是最初总计划。
+3. **环境命令前缀（PowerShell 每次必设）**：
    ```powershell
    $env:GOTOOLCHAIN='local'; $env:CGO_ENABLED='0'; $env:GOPROXY='off'
    ```
-   - GitHub `git push` 间歇网络失败但经常能通，用 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String` 拿干净结果（PowerShell 会把 stderr 进度显示成 RemoteException）。
-   - 不要用 `git add -A`！工作区混有**用户原有的未提交文档改动**，不要提交它们：
-     - `M README.md`、`M AGENTS.md`（含用户改的 Go 1.27.3、审核流程，以及 mygo-antdesign 提 issue 规则和提交推送规则——保留别回滚，但不要代为 commit，除非用户明确同意）
-     - `D docs/superpowers/specs/2026-12-23-agent-discovery-design.md`
-     - `docs/design.md`（混有用户原有改动和 lead 在 §20 追加的接口校准小节，暂不提交）
-     - `docs/superpowers/plans/`（未跟踪计划目录）
+   - push 用 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String` 并核对 `git rev-parse HEAD origin/feat/coagents-plan`（PowerShell 会把 stderr 进度显示成 RemoteException；偶发网络失败重试）。
+   - 源码编辑只用 `edit`/`apply_patch`/`write` 工具，禁止用 PowerShell 编辑源文件（编码会坏中文）；子代理一律不做 git 写操作，主控统一精确 `git add <具体文件>`（禁止 `git add -A`）。
+4. **当前产品状态（别误以为已上线）**：
+   - **已完成** P1a/P1b/P2a：Engine 持久化事实（feed/prompt/events）、workbench 控制面 + 命令桥（仅只读默认角色 start/continue/cancel）、M3 会话列表与本地切换、Engine start 回滚。
+   - **未做**：真实 Runner/驱动装配（P3）、卡片与人工动作/真实 merge/questions（P4）、CLI 切 Engine（P5）、清理与默认后端切换（P6）。**`cmd/coagents` 与 `coagents-cli` 默认仍走 LocalEngine，未做 `-backend engine` opt-in。**
+   - 真实产品门 `m1.real-entry`/`m1.real-window`/`m1.real-install`/`m3.real-window` 客观仍 **BLOCKED**（未授权真实模型/真窗/安装；本机 dsh 证书 pending，claude/codex/reasonix 不在 PATH）。不得填 PASS/伪造证据。
+5. **下一步直接可做**：按 P3 计划先并行 **P3a（抽 `internal/driverboot`，行为不变重构）** 与 **P3b（AgentRunner 事实回流/审阅 fallback/fail-closed）**，随后 P3c（workbench 预检/StopFacts 映射，依赖本 P2a 已提交）→ P3d（`workbench.OpenEngineApp`/runlock/`cmd/coagents -backend engine` opt-in）；P4a 只读卡片可按计划与 P3 部分并行（注意 engine/ui/workbench 写集冲突，一文件一 owner，用共享任务声明写集）。**不要先把 cmd 默认切 Engine。**
+6. **优先评估两条 Engine 已知边界**（§5.3）：① `session.start` 首条输入 feed 写失败会保留冻结 needs-human 会话，但 workbench 的本地草稿仍保留，同 ID 下一次 Projection 被 Engine 会话遮蔽、重试会走 continue；未对账/未测。② `step.cancel` 在 scope RequestCancel 之后失败会留下 Cancelling，换新命令 ID 仍被 Engine 以“拒绝复用旧 IntentID”拒绝，workbench 的缓存失败重试不能修复。已登记为遗留/建议另立 Engine 任务。
+7. **验证基线**：§5.2 列出 Round 6 实跑结果与**未跑项**（Round 6 未重跑 Engine 全包、全仓 `./...`、全量 vet、三端交叉构建、acceptance-check；Round 5 基线见 §2.1.1）。接手续作时先 `go vet ./...`/`go build ./...`，按改动补定向 + 全包验证，按 AGENTS.md 完成自审→独立审核→修复复审→主控提交推送。
+8. 旧 §0（2026-12-23 未提交现场说明）已由本节替换；§1–§4 是历史记录，不反映当前工作树状态。
 
 ---
 
-## 1. 已提交并推送（origin/feat/coagents-plan 已同步）
+## 1. 历史提交基线（2026-12-24 前；origin/feat/coagents-plan 已同步）
 
 | Commit | 内容 | 审核状态 |
 | --- | --- | --- |
@@ -78,7 +73,13 @@
 | `5040a7c` | Engine P1b 写侧：`launchStep` 在启动 Runner 前 `store.SealPrompt` 封存原始 prompt（全路径经此；seal 失败→needs-human、不启动 Runner/不占写域，`failStepLaunch`）；`EvProgress` 落 `events.jsonl`（保留原 kind/脱敏 Body/Truncated/Data/Step/Member/Role/Origin，不改业务状态，写失败审计/Facts）；生产 Feed 覆盖 Continue 用户原文、step 完成/失败/取消/放弃/中断、review pass/fail、打回派发/重试/用尽/失败、人工/自动合并、needs-human 等，确定性 ID 带事实判别键、`Feed.Append` 同 ID 异内容报 `ErrFeedIDConflict`；业务已生效后的 feed 写失败 → `CommandResult.Warnings`（ledger 持久化，`Accepted=true`、真实 Status），前置 Continue 仍 `Accepted=false`；未核验 SHA 不写 `artifact:`/`merge:` 或“已合并”措辞（gated 候选/auto merge 才核验）；测试大量新增（feed_facts/flow/gated_retry/minor/prompt/progress/interrupted 等） | 独立审核 2 轮（首轮 4 Important：后置失败假 Accepted=false 永久缓存、同轮 review ID 碰撞、rework.retry/gated needs-human 漏 feed、未核验 SHA 被当事实；另多项 Minor 全部修复并复审通过；剩非阻塞 Minor 见 2.2） |
 | `66188ff` | UI/workbench P1b 读侧：`M3SessionFeedProvider`/`M3StepDetailProvider`/`M3StepPromptSource` 可选接口并接入 `M3Controller`（权威 feed 为唯一真相、不合成/不回显；错误不回退合成并 Notice；legacy LocalEngine 路径保留）；step 级详情按真实 step/filter/page 查询、页码 clamp；复制优先 sealed step prompt；运行中提交不再假排队（明确报错保留草稿）；`OpenMember` 跨 run 找成员最新真实消息；system/user 不打开 ghost 详情；`workbench` 实现三接口：feed 按会话 RunIDs 读、错误透传；step 详情校验成员/步骤归属并走 `DetailReader.Detail`；prompt 走 `CopyPrompt` 逐字节；新增 stat+`ep.Version` 校验的单值读缓存（feed/详情 warm 3.8–8.8ms，原 130ms 基准；错误不缓存、深拷贝隔离）；`Submit` 仍只读；文案同步（运行中不再承诺排队） | 独立审核 2 轮（首轮 5 Important：运行中假排队丢输入、多 run OpenMember 空详情、system ghost 详情、View 全盘读性能、坏 feed 行被吞；前 4 项修复，I5 由 `store` 5e0a920 修复并加 workbench 测试，复审通过；剩非阻塞 Minor 见 2.2） |
 
-### 2.1.1 当前验证基线（2026-12-24 晚实跑，HEAD=d698900；下方为 5fe5108/aea7947/dbed1a9/d132c0a 后的补充）
+| `928dc83` | **P2 Engine 首条输入建步**：`StartSessionPayload` 新增 `UserInput`/`Prompt`/`MemberID`/`ActionPlan`；输入非空时在同一个 `session.start` 命令内建立冻结会话 + 首个 `initial` step（`Prompt` 缺省取 `UserInput`；`UserInput` 原文进 feed；只读默认成员自动受信空写计划，写成员需显式受信 `ActionPlan`，校验失败无任何 session/run/磁盘/Version/Runner 副作用；空输入保持旧行为）。新增 `internal/engine/start_input_p2_test.go`（9 顶层/多子测） | 独立审核通过。遗留非阻塞：既有 `handleCommand` 失败后仍 schedule（后由回滚收敛）、`Packages+UserInput` 组合顺序（workbench 不传 Packages） |
+| `178a390` | **P2 UI 会话列表/切换**：`M3View.Sessions` 暴露 M1 全部会话；`M3Controller.SelectSession(id)` 纯本地切换（无效/消失 ID → notice 不切换；有效切换清旧群聊/详情/`chatRunID`/feedNotice + `M1Controller.clearLocalNotice()`；保留 drafts；同 active no-op）；`M3Actions.SelectSession` + `renderM3Root` 会话条与 `m3SessionLabel`；新增 `internal/ui/m3_sessions_test.go`（9 顶层） | 独立审核 2 轮通过（首轮 I-1 旧 M1 localNotice 残留修复；M-1 校验后目标消失按失效处理）。剩 Minor：失效目标时 `m1.selected` 未回滚（同 ID 重现极低概率）、渲染无快照测试 |
+| `5c3719f` | **Engine start 失败回滚**：校验后以最终 sid 做 already-frozen 早退；前置检查 run/session 文件冲突；`startRollback` defer 清理本次新建的 queue 项、`e.sessions`/`e.runs`、RunIDs/CurrentRunID、`e.seq`、`runs/<runID>`、`sessions/<sid>.json` 及命令前不存在的 mission 分支/worktree（新增 `internal/engine/start_rollback.go`）；回滚错误 `errors.Join` 不掩盖原错误；**feed 写失败不回滚**（保留约定 frozen needs-human、Accepted=false/feed-write-failed、不启 Runner） | 独立审核复核通过（I2 关闭）。剩 Minor：存在性 Stat fail-open、失败命令仍被 Engine ledger 缓存（重试需新 ID，由 workbench I1 用新 attempt ID 处理）、失败命令仍会改既有 run ledger 字节、空 mission 父目录小残留等 |
+| `95012d1` | **P2 workbench 控制面 + 命令桥**（9 文件 +3400/-57）：内存草稿/工作区/最近目录/角色模板并入 Projection；`submit-input`/`start` 草稿→`session.start`（只读默认角色）、空闲冻结会话→`session.continue`（运行中拒绝不排队）；`cancel`→对指定 run 真实 queued/running/cancelling step 逐个 `step.cancel`（不伪造停证）；未接线命令仍 `ErrCommandNotWired`；真实 running step claims `AllowCancel=true`；失败命令缓存重放换新 attempt ID 重试一次（`submitEngineCommand`）；本地控制面成功清 `lastWarning`；`new-session` 显式目录校验；`checkGitWorktree` 异常退出有限重试。新增 `control.go`、`p2_test.go`（11 顶层）、`p2_internal_test.go`、`p2_retry_test.go`（3 故障注入）；改 backend/projection/cache/fixture 测试 | 独立审核 2 轮通过（I1 失败命令重试被 ledger 卡死；I2 start 失败僵尸会话遮蔽草稿——根因由 `5c3719f` 修复并加集成测试；M2/M4 均修复）。剩非阻塞 Minor 见 §5.3 |
+| `6247099` | 新增 `docs/superpowers/p3-runner-plan.md`（真实 Runner/驱动装配，P3a–P3e）、`docs/superpowers/p4-cards-plan.md`（卡片与人工动作，P4a–P4d），`docs/design.md` §21 记录 P2 行为 | 只读设计研究产出，主控提交；未涉及代码 |
+
+### 2.1.1 历史验证基线（2026-12-24 晚实跑，HEAD=d698900；下方为 5fe5108/aea7947/dbed1a9/d132c0a 后的补充；**Round 6/P2 结果见 §5.2**）
 
 - `go test ./internal/engine -count=1 -timeout 1800s`（单独全包）：**PASS**（559.6s；含新增 `TestAutoMerge*` 约 30 条真实 Git/worktree 用例、`TestM2*`、`TestEngineHardening*` 等）。
 - 非 engine 全包 `go test <go list ./... 去掉 engine> -count=1 -timeout 900s`：**全 PASS**（worktree 163.3s、ui 41.4s、dsh 40.3s、store 37.0s、acp 26.4s、cli 19.9s、其余小包全过）。
@@ -112,12 +113,13 @@
 - **terminal/create 与 session/request_permission**：terminal 非 mature profile 声明域 Unknown，真实门下必然阻断（诚实语义，非有屏障才拒）；request_permission 声明为完整空域（权限协商无共享副作用），单独拒绝不升级整轮失败。
 - **M3 桌面仍是 `LocalEngine`（M1 单主对话适配层）之上的群聊/详情投影，未把 `internal/engine.Engine`（M2/M3 多角色调度、ReviewGate、自动合并、持久化 feed/detail）接入桌面/CLI 运行路径**：`engine.Engine` 目前只在包内测试与库 API 层被真实驱动（含真实 Git/worktree/状态存储）；桌面 `cmd/coagents` 与 `coagents-cli run` 通过 `ui.NewLocalEngine` 走 M1 单轮流。`M3StepActionEngine`（真实 step 重试/打回）当前没有生产引擎实现，M3 详情里 retry/rework 恒 disabled 并有原因；运行页 retry/rework 同样无能力契约恒 disabled。`M3Controller.Cancel/RunAction` 只会经 `LocalEngine` 取消单 run。若要实现「M3 桌面图形化驱动真实多角色引擎」，需要新增 Engine↔UI 适配（投影、命令、角色模板/发现、真实 Runner 装配），属后续开发缺口。
 - **LocalEngine 持久化（`5fe5108` 后）**：`<GlobalDir>/runs/<runID>/run.json` + `events.jsonl` + `prompt.txt` 归档；重启恢复会话/最新 run/事件与 M3 群聊/详情（`M3FeedProvider.M3FeedMessages(sessionID)` 仅返回构造时恢复的活动会话历史；本进程新 run 仍由 `c.messages`+`engineRunMessages` 展示）；`running/cancelling`→`interrupted`（不补停证、不自动重跑/不调模型）；损坏归档安全跳过并 Notice；`RunTurn` 等终态归档落盘后才返回。边界：`events.jsonl` 每 32 条批量 Sync（断电最多丢 ≤31 行运行中日志，终态 `run.json` 为最终权威）；同一 `GlobalDir` 假定单进程写（无跨进程锁/租约；CLI 与桌面并发可能各自生成同 `ws-N`）；事件日志瞬时失败后同 run 后续追加成功可能留「洞」，重开按快照长度拼接尾部事件（不校验 Seq 连续性；崩溃时该条不可恢复且无 Notice）；终态 `run.json` 已完整时仍会读 `events.jsonl`，其损坏会产生 Notice；归档恢复的 `restoredRuns` 只含构造时读到的 run；多进程/瞬态告警仅每类单槽。复制 prompt 仍读归档文件当前字节（无摘要防篡改 sidecar）；系统剪贴板按平台文本约定，Windows `CF_UNICODETEXT` 可能把行尾规范为 CRLF（归档/驱动输入仍是原字节），普通测试只验证注入 writer 的入参。
-- **`internal/workbench` 是 P1b 只读 Engine 适配（仍不是生产后端）**：它让真实 `engine.Engine`（真实 store/git/脚本 Runner 造的数据）映射为 `ui.Projection`，并提供 P1b 的可选读接口（`M3SessionFeed`/`M3StepDetail`/`M3StepPrompt`）与 P1a 成员详情兼容；`Submit` 仍一律拒绝（`ErrCommandNotWired`），**没有命令映射/控制面/卡片/写动作/真实 Runner 装配**。**`cmd/coagents`/`coagents-cli` 未改，仍使用 LocalEngine；默认产品路径不受影响，也未完成 `-backend engine` opt-in。** 已知边界：
+- **`internal/workbench` 已升级为 P2a 控制面 + 命令桥（仍不是生产后端，未接 cmd）**：保留 P1a/P1b 只读投影、可选读接口（`M3SessionFeed`/`M3StepDetail`/`M3StepPrompt`）与读缓存（真实 `engine.Engine` + store/git/脚本 Runner 数据）；P2a 新增内存草稿/工作区/最近目录/角色模板、`submit-input`/`start` 首条输入与续聊、`cancel` 真实 step 取消、running-step `AllowCancel` claims、缓存失败重试等（详见 §5.1/§5.3）。**`cmd/coagents`/`coagents-cli` 未改，默认仍 LocalEngine；`-backend engine` opt-in、真实 Runner 装配（P3）、卡片/人工动作（P4）均未做。** 仍有效的边界：
   - P1a 兼容的 `M3SessionDetail` 仍以 `runID+":"+memberID` 作成员范围路由标记（非真实 step ID）；`RunProjection` 无 CancelRequested/Abandoned 字段，`StepAbandoned`/未闭合取消映射 `cancelling` 是保守解释；`Finished` 仍压过未闭合取消/放弃（Engine `run.finish` 接受）；运行页取消按钮在 running 时会 enabled 但 `Submit` 拒绝（只读接口表示能力限制）；多数测试用显式非规范 `MissionRef=refs/heads/main` 避免 mission worktree 开销（另有规范 mission 冒烟测试）。
   - 读缓存为单值、签名只看 `ep.Version` + `size/mtime`（同大小同 mtime 的原地改写/仅权限变化不可检测，正常 Engine append/原子替换会变）；`View` 仍持 `c.mu` 调 provider（缓存命中 warm 3.8–8.8ms，冷未命中首次约 37ms；`mygo` 每 400ms tick 约 13 次 View 仍可能占 50–110ms/400ms；详情有进度事件持续追加时 eventsSig 每次变都会 miss）；命中缓存前仍按最新投影校验 run/member/step 归属。
   - `M3StepDetail` 签名无 error 返回：`DetailReader` 读错误/非法 filter/`JournalCorrupt` 只能表现为空 items/total=0（不伪造；`PageSize` 规范化值不回传；UI 固定 50，>500 clamp 不可达）；`M3StepPrompt` 无缓存（点击复制时真实读取并摘要校验）；越界页仅在 `page>1 && len(items)==0` 时夹回末页并重查一次。
-  - 运行中追加/排队投递仍未接线：`SubmitInput` 在 running/cancelling 明确报错并保留草稿（`ChatInbox.FlushQueued` 仍无调用方；旧排队提示文案已改为不承诺排队；`QueuedInputs` 目前不再新增）。
+  - 运行中追加/排队投递仍未接线：`SubmitInput` 在 running/cancelling 明确报错并保留草稿（`ChatInbox.FlushQueued` 仍无调用方；旧排队提示文案已改为不承诺排队；`QueuedInputs` 目前不再新增；P2a 运行中不排队）。
   - `OpenMember` 跨 run 找成员最新真实 feed 消息；若当前 run 已有该成员活跃步骤但尚无该成员 feed 消息，会回退旧 run（UX 边界）；system/user/空作者不打开成员详情。
+  - **P2a 新增边界与剩余 Minor 详见 §5.3**（草稿/工作区/最近目录仅内存、只读角色限制、取消仅当前 run、重复取消/多步 run 的 claims 与 UI 边界、失败缓存重试仅一次、角色模板缓存签名、start feed 失败对账、cancel 原子性缺口等）。
 - **P1b feed/prompt/progress 已知限制**：
   - 后置 feed 写失败走 `Accepted=true + Warnings` 且 ledger 缓存该告警，**不自动补写**；`feed.failed` 审计 + `Facts` 留痕，消息可能永久缺失。业务错误与 feed 错误同时发生时（如 rework 派生失败 + feed 不可写），feed 侧告警可能不进 Warnings（仍审计）；`feedNeedsHumanUnlessExplained` 以正文子串 `Contains(reason)` 去重，极端情况下可能跳过本应补发的不同 cause；`gate fail` 的正文无分片内容摘要（同候选/同成员/同分片但 Raw 变化时 ID 不同、正文相同）。
   - 人工发布 `MergeCommit` 仅核验为合法 OID + commit 对象 + mission 祖先，不核验其为本次合并提交（把历史祖先当 mergeCommit 会得到“已合并”措辞）；非 gated review 只有等于候选写者 worktree HEAD 的 40 位 SHA 才写 `artifact:`；不满足则不写引用/用未核验措辞。自动合并路径的 merge ref 由 PublicationManager 核验。
@@ -136,37 +138,32 @@
 
 只在测试/库层跑着的 `internal/engine` 要变成 M3 产品后端，还缺的不只是 UI 适配（P1a 已完成只读投影/详情）。研究（task-4，只读）确认的 Engine 侧缺口与建议分阶段：
 
-- **Engine 自身缺口（D1–D10）**：① Engine 生产路径**不写 `feed.jsonl`**（`Feed.Append`/`FeedProjector` 只在测试；`FeedProjector` 消息 ID 用 `time.Now().UnixNano()` 非确定性）；② Engine **不调用 `store.SealPrompt`**（`DetailReader.CopyPrompt` 依赖 `prompts/<stepID>.txt`，当前必失败）；③ 真实 Runner 过程事件（`EvProgress`）被 `handleStepEvent` 直接忽略，不落 `events.jsonl`（详情只有生命周期事件）；④ `AgentRunner` 不回流 `StopFacts`/`Delivered`/`ReviewRaw`（真实 dsh/acp 的 `RunWithFacts`/`LastStopFacts` 是额外接口），真驱动取消后会一直“停止未证实”、打回轮次证据不足；⑤ 无 plan→packages 生产链路（`verdict.ValidatePlan` 未接）、写完成不自动派审（`enqueueReviewForPackage` 无调用）；⑥ `ManualActions`/`PublishWork`/`ManualApproveWork`/`MergeMain` 未接 Engine 命令；`cmdPublishPackage` 只是状态翻转/释放写域、不做真实 Git 合并（现有测试依赖此语义，建议新增 `package.merge`/`manual.*` 命令而非改旧命令）；⑦ 问题卡无 `questions.answer` 命令/待答状态；⑧ `SessionService`（`work-sessions/`）、`RecoveryService` 与 Engine `loadFromDisk` 是三套世界，未统一；⑨ `StartSessionPayload` 无首条 `UserInput`（`cmdSessionStart` 的 packages prompt 默认取 `wp.Goal`，不等于用户原文）；⑩ `Engine.Config.MergeMode` 为死字段，生产 `NewEngine` Runner=nil 会静默用 `NoopRunner`，同一 DataRoot 无跨进程锁。
+- **Engine 自身缺口（D1–D10，研究时的快照；①–④的部分 P1b 已做、⑨ P2a 已做，见 §5）**：① Engine 生产路径**不写 `feed.jsonl`**（`Feed.Append`/`FeedProjector` 只在测试；`FeedProjector` 消息 ID 用 `time.Now().UnixNano()` 非确定性）；② Engine **不调用 `store.SealPrompt`**（`DetailReader.CopyPrompt` 依赖 `prompts/<stepID>.txt`，当前必失败）；③ 真实 Runner 过程事件（`EvProgress`）被 `handleStepEvent` 直接忽略，不落 `events.jsonl`（详情只有生命周期事件）；④ `AgentRunner` 不回流 `StopFacts`/`Delivered`/`ReviewRaw`（真实 dsh/acp 的 `RunWithFacts`/`LastStopFacts` 是额外接口），真驱动取消后会一直“停止未证实”、打回轮次证据不足；⑤ 无 plan→packages 生产链路（`verdict.ValidatePlan` 未接）、写完成不自动派审（`enqueueReviewForPackage` 无调用）；⑥ `ManualActions`/`PublishWork`/`ManualApproveWork`/`MergeMain` 未接 Engine 命令；`cmdPublishPackage` 只是状态翻转/释放写域、不做真实 Git 合并（现有测试依赖此语义，建议新增 `package.merge`/`manual.*` 命令而非改旧命令）；⑦ 问题卡无 `questions.answer` 命令/待答状态；⑧ `SessionService`（`work-sessions/`）、`RecoveryService` 与 Engine `loadFromDisk` 是三套世界，未统一；⑨ `StartSessionPayload` 无首条 `UserInput`（`cmdSessionStart` 的 packages prompt 默认取 `wp.Goal`，不等于用户原文）；⑩ `Engine.Config.MergeMode` 为死字段，生产 `NewEngine` Runner=nil 会静默用 `NoopRunner`，同一 DataRoot 无跨进程锁。
 - **UI 缺口**：`chat.go`/`cards.go` 的问题卡/审阅卡/`ChatInbox.FlushQueued` 未被 mygo 视图渲染或调用；M3 无会话列表/切换、无放弃确认/人工发布入口、无发现/角色模板/设置（在旧 M1 页面或 CLI）；`M3Controller` 的本地 `messages`/排队输入在真实 feed 接入后应改为只认 Engine feed。
 - **建议路线（选项 A：新包 `internal/workbench`，保留 LocalEngine 默认，cmd 显式切后端；不把 Engine 塞进 LocalEngine）**：
   - **P1a（已完成，`dbed1a9`）**：只读 `Engine→ui.Projection`、成员详情、Submit 全拒。
-  - **P1b（已完成，`5040a7c` + `66188ff` + `5e0a920`）**：Engine 写 `feed.jsonl`（确定性 ID + 事实判别键、同 ID 同内容幂等/异内容 `ErrFeedIDConflict`、后置写失败→`Accepted=true+Warnings`）、`launchStep` 前 `SealPrompt`、`EvProgress` 落 `events.jsonl`、`loadFromDisk` 补 interrupted feed；UI 增并接入权威 feed/step 级详情/`M3StepPromptSource` 可选接口（P1a 的 `M3SessionDetail` 保留兼容）；workbench 实现并加读缓存；`store.ReadFeed` 坏行显式报错。**`cmd/coagents -backend engine` opt-in 仍未做**（P2 再议；默认仍 LocalEngine）。
-  - **P2（下一步建议先做）**：命令映射与控制面（workbench `Catalog`：工作区/发现/角色/草稿；首条输入→`StartSession` 需给 Engine 加 `UserInput` 或等价的权威首条输入记录 + 首步；续聊→`session.continue` 受信计划；取消→`step.cancel` 按真实 stepID，run 级取消语义另定；`step.resume`/`rework.retry` 映射真实可用条件；排队投递/`ChatInbox` 接线；M3 会话列表；`cmd/coagents -backend engine` opt-in 装配）。另可做：feed 待补写消息对账、业务错误+feed 错误同时发生时把 warning 附到结果、manual merge 的 parents/tree 级核验、`feedNeedsHumanUnlessExplained` 按 cause/ID 去重、progress 批量追加优化。
-  - **P3**：真实 Runner/驱动装配：从 LocalEngine 抽出共享驱动 bootstrap（`pickDriverLocked`/`buildACPCommandLocked`/cert/permission modes 等），构造 dsh/acp agents + `AdmitGate`；把 `StopFacts`/`Delivered`/`ReviewRaw`/原始事件接回 Engine；worktree 预建（成员/任务）与 Engine `initRunMission` 对齐；启动恢复唯一入口/单实例锁。真实认证/模型/窗口仍走显式验收（未授权 BLOCKED）。
-  - **P4**：卡片与人工动作：Engine 暴露 claims/收齐进度/待发布候选（注意 ReviewGate 分片态仅内存、重启需重收）；新增 `package.merge`/`manual.approve`/`manual.rework`/`questions.answer` 等命令或统一受控服务（保持 loop 单写者/action 幂等/写域释放一致）；UI 渲染问题卡/审阅卡/放弃确认，按钮按真实 claims 禁用带原因；`ChatInbox` 接线。
+   - **P1b（已完成，`5040a7c` + `66188ff` + `5e0a920`）**：Engine 写 `feed.jsonl`（确定性 ID + 事实判别键、同 ID 同内容幂等/异内容 `ErrFeedIDConflict`、后置写失败→`Accepted=true+Warnings`）、`launchStep` 前 `SealPrompt`、`EvProgress` 落 `events.jsonl`、`loadFromDisk` 补 interrupted feed；UI 增并接入权威 feed/step 级详情/`M3StepPromptSource` 可选接口（P1a 的 `M3SessionDetail` 保留兼容）；workbench 实现并加读缓存；`store.ReadFeed` 坏行显式报错。**`cmd/coagents -backend engine` opt-in 仍未做**（改由 P3d 规划；默认仍 LocalEngine）。
+   - **P2（2026-12-25 更新：P2a 主体已完成，`928dc83`/`178a390`/`5c3719f`/`95012d1`，详见 §5）**：已完成首条输入 UserInput+首步、工作区/草稿/角色模板、续聊、取消、running-step claims、M3 会话列表/切换、start 失败回滚、失败缓存重试；**P2 剩余未做**：`cmd/coagents -backend engine` opt-in（P3d）、草稿/工作区/最近目录持久化、`packages.submit`/写工作包派发/plan→packages、详情 retry/rework、排队投递/`ChatInbox` 接线、真实 Runner（P3）、人工动作（P4）。另可做：feed 待补写消息对账、业务错误+feed 错误同时发生时把 warning 附到结果、manual merge 的 parents/tree 级核验、`feedNeedsHumanUnlessExplained` 按 cause/ID 去重、progress 批量追加优化、cancel 原子性缺口、start feed 失败对账等（§5.3）。
+   - **P3**：真实 Runner/驱动装配：从 LocalEngine 抽出共享驱动 bootstrap（`pickDriverLocked`/`buildACPCommandLocked`/cert/permission modes 等），构造 dsh/acp agents + `AdmitGate`；把 `StopFacts`/`Delivered`/`ReviewRaw`/原始事件接回 Engine；worktree 预建（成员/任务）与 Engine `initRunMission` 对齐；启动恢复唯一入口/单实例锁。真实认证/模型/窗口仍走显式验收（未授权 BLOCKED）。**详细方案：`docs/superpowers/p3-runner-plan.md`（P3a–P3e）。**
+   - **P4**：卡片与人工动作：Engine 暴露 claims/收齐进度/待发布候选（注意 ReviewGate 分片态仅内存、重启需重收）；新增 `package.merge`/`manual.approve`/`manual.rework`/`questions.answer` 等命令或统一受控服务（保持 loop 单写者/action 幂等/写域释放一致）；UI 渲染问题卡/审阅卡/放弃确认，按钮按真实 claims 禁用带原因；`ChatInbox` 接线。**详细方案：`docs/superpowers/p4-cards-plan.md`（P4a–P4d）。**
   - **P5**：CLI `run`/`sessions` 切 Engine（`scan/probe/doctor` 留控制面）；用 Publisher 等待终态/超时/信号；明确桌面+CLI 并发与数据根隔离。
   - **P6**：回归/默认后端切换/清理（`SessionService`/`RecoveryService` 统一或弃用、死路径、DTO 端口、文档）。
 - **需要产品决定的问题**：默认后端是否保持 LocalEngine、`-backend engine` opt-in（建议是）；是否允许扩展 Engine 工作流以支持首条输入/plan→packages/自动派审/人工合并命令（否则只能做只读/半自动展示）；人工合并用新命令还是改 `package.publish` 语义（建议新增命令）。
 
 ---
 
-## 3. 接续顺序（2026-12-24 更新）
+## 3. 接续顺序（2026-12-25 更新）
 
-1. 先跑 `go vet ./...` 确认现场未被外部改动（当前 0 错误）。
-2. **下一阶段开发缺口（2026-12-25 凌晨更新；详见 2.4）**：
-   - P1a（`dbed1a9`）与 **P1b（`5040a7c` Engine 写侧、`66188ff` UI/workbench 读侧、`5e0a920` store 坏行加固）已完成并推送**。下一步 **P2 命令映射与控制面**（workbench `Catalog`/首条输入 UserInput/续聊/取消/重试/排队投递/会话列表 + `-backend engine` opt-in）→ P3 真实 Runner 装配 → P4 卡片/人工动作 → P5 CLI → P6 清理/默认切换。
-   - 桌面默认仍为 LocalEngine（已持久化归档/重开恢复，`5fe5108`）；workbench 仍是只读适配，**在没有完成 P2–P4 前不要把 workbench 当作可用产品后端，也不要把它接到默认 `cmd` 路径**。Engine 现已生产写 feed/seal prompt/落过程事件，但仍无命令映射，Submit 全拒。
-   - 若暂不做 Engine 接线：其他可做小项——prompt 归档摘要校验、LocalEngine 事件日志缺口/Seq 连续校验、`ReviewGate` 分片态持久化、`main=auto` 接 Engine 命令、feed 坏行修复工具/备份恢复、progress 批量追加优化。
-3. **最终整体验证与产品门诚实检查**：
-   - `go test ./... -count=1`（Windows 本机全量；worktree 包约 70s，engine 包约 85s，总超时建议 >=300s）；`go vet ./...`；`CGO_ENABLED=0` 三端交叉 `go build ./cmd/coagents ./cmd/coagents-cli`（`-o` 到 `$env:TEMP` 并清理）。
-   - 带 `-tags=coagents_acceptance` 在 windows/darwin/linux 三平台跑 `go vet -tags=coagents_acceptance ./internal/acceptance ./scripts/acceptance-check`（当前已实测三端通过）。验收 tag 文件已就位：
-     - `internal/acceptance/real_entry_{windows,darwin,linux}_test.go`：`TestAcceptanceM1RealEntry`（子 case `dsh`/`claude`/`codex`/`reasonix`/`window`/`install`）
-     - `internal/acceptance/desktop_{windows,darwin,linux}_test.go`：`runAuthorized*` helper 与 `TestAcceptanceM3ActualWindow`（无授权采集器时 skip，台账拒 skip）
-- 运行 `go run ./scripts/acceptance-check -stage m1 -os windows`、`m3 -os windows` 确认如实非零 `BLOCKED`，核对 `docs/acceptance/{m1,m2,m3}.md` 无预填 PASS。
-4. **产品门 BLOCKED 的真实原因（不可伪造）**：
-   - 用户未授权真实模型调用、未授权开真桌面窗口、未授权联网安装第三方桥接。
-   - 本机 PATH 只有 `dsh`（`0.3.0-rc.4`，且未跑过真实模型校准证书，状态为 `pending-driver`），`claude`/`codex`/`reasonix` 不在 PATH。
-   - 因此 `m1.real-entry`、`m1.real-window`（真窗采集）、`m1.real-install`（受管安装真验通）与 `m3.real-window` 四个产品门**客观保持 BLOCKED**，只有拿到用户显式授权与对应真实环境后才能运行 `-capture` 入口采集真实证据。本地所有代码与单测/E2E 绿只能证明 `local` 层证据。
+1. **先确认现场**：`git status --short --branch` 应为 clean 且与 origin 同步；`git log --oneline -8` 应见 `928dc83`/`178a390`/`5c3719f`/`95012d1`/`6247099` 与本次交接提交。再跑 `go vet ./...`、`go build ./...` 作为起始基线（Round 6 只跑了 `go vet ./internal/workbench` 与 `go build ./...`，均为 0，见 §5.2）。
+2. **下一阶段按 P3 → P4 顺序推进**（详细切片/接口/测试/风险见两份新计划）：
+   - **P3 先做**：读 `docs/superpowers/p3-runner-plan.md`。优先并行 **P3a**（把 `ui.LocalEngine` 的 probe/证书/PermissionModes/ACP argv/cached ACP driver 等抽到无 UI 依赖的 `internal/driverboot`，行为不变重构）与 **P3b**（`AgentRunner` 回流 `StopFacts`/`Delivered`/`ReviewRaw`/审阅 outbox fallback、真实事件，fail-closed）；然后 **P3c** workbench 驱动预检/绑定校验与 StopFacts 映射（依赖 P2a 已提交）→ **P3d** `workbench.OpenEngineApp` 唯一启动入口 + `internal/runlock` 单实例锁 + `cmd/coagents -backend engine` opt-in；**P3e** 真实验收保持 BLOCKED（不实现/不伪造）。P3a 与 P3b 可并行；P3d 改动 Engine 配置建议与 P3b 串行。
+   - **P4 次做/可与 P3 部分并行**：读 `docs/superpowers/p4-cards-plan.md`。P4a 只读卡片投影 + `questions.json` 解析 + M3 渲染；P4b `questions.answer` + 放弃确认；P4c-1 正常 `package.merge`；P4c-2 人工 approve 接管；P4d 人工 rework/retry（依赖 P3 StopFacts）。卡片模型建议独立 `Projection.Cards`/M3 provider，不复用 feed `CardRef`；开放产品决定见计划 §7.2。注意 P3c 与 P4a 都会碰 workbench/engine 投影，写作用域要拆开/串行。
+   - **P5/P6**：CLI `run`/`sessions` 切 Engine（P5）、统一/清理遗留路径与默认后端切换（P6）。**在 P3d opt-in 验收前不要改 cmd 默认后端（仍 LocalEngine）**；也不要在真实认证/授权缺失时声称真实运行可用。
+3. **优先补齐/评估的 Engine 遗留**（来自本轮复审，详见 §5.3）：start 首条输入 feed 写失败与 workbench 草稿的遮蔽对账；`step.cancel` 在 scope RequestCancel 后失败留下 Cancelling 的原样重试/恢复问题；失败 ledger 缓存策略；start 回滚 Stat fail-open / mission 父目录残留等小项。
+4. **下一轮/最终整体验证**（本轮未跑，接手后按改动补跑）：
+   - `go test ./internal/engine -count=1 -timeout 1800s`（上一轮 936.899s 全 PASS，本轮 P2 改了 engine start）；`go test ./... -count=1` 全仓（参考上一轮非 engine 全包 PASS）；`go vet ./...`；`CGO_ENABLED=0` 三端（windows/darwin/linux）交叉 `go build ./cmd/coagents ./cmd/coagents-cli`；并用 `-tags=coagents_acceptance` 三端 vet `./internal/acceptance ./scripts/acceptance-check`（上一轮均通过）。
+   - `go run ./scripts/acceptance-check -stage m1|m2|m3 -os windows` 须仍如实非零 `BLOCKED`（上一轮 JSON exitCode 1/2/1）；核对 `docs/acceptance/{m1,m2,m3}.md` 无预填 PASS。
+5. **产品门 BLOCKED 的真实原因（不可伪造）**：用户未授权真实模型调用、未授权开真桌面窗口、未授权联网安装第三方桥接；本机 PATH 只有 `dsh`（`0.3.0-rc.4`，未跑过真实模型校准证书，状态 `pending-driver`），`claude`/`codex`/`reasonix` 不在 PATH。因此 `m1.real-entry`、`m1.real-window`、`m1.real-install`、`m3.real-window` 客观保持 **BLOCKED**，本地测试绿只证明 `local` 层证据。
 
 ---
 
@@ -174,3 +171,82 @@
 
 - 每个小功能完成后：自审 → 派无上下文子智能体独立审核 → 修复复审通过 → `git add <具体文件>` 提交并尝试 `git push`（子代理一律不碰 git add/commit/push，由主控统一做，避免 `.git/index.lock` 冲突和混入用户未提交文档）。
 - 简单直白不过度防御；导出符号中文 doc comment；错误用 `%w` 包装；`CGO_ENABLED=0` 纯 Go（故本机 `-race` 不可用，不要声称跑过 race 检测）。
+
+---
+
+## 5. Round 6 详细交接（2026-12-25 上午，P2a；当前权威）
+
+### 5.1 本轮提交、文件与审核
+
+分支 `feat/coagents-plan`。P2 提交顺序：
+
+| Commit | 内容 | 文件（仅列主要） | 审核 |
+| --- | --- | --- | --- |
+| `928dc83` | Engine `session.start` 支持首条输入与首步（P2 Engine 侧） | `internal/engine/{state.go,commands.go}`、新增 `start_input_p2_test.go` | 独立审核通过（2 个非阻塞 Important：既有失败命令仍 schedule——后由回滚收敛；`Packages+UserInput` 组合顺序——workbench 不传 Packages） |
+| `178a390` | M3 会话列表与本地切换 | `internal/ui/{m1.go,m3.go,mygo.go}`、新增 `m3_sessions_test.go` | 独立审核 2 轮通过（首轮 I-1 旧 M1 `localNotice` 残留已修；M-1 校验后目标消失按失效处理）；剩 Minor 见 §5.3 |
+| `5c3719f` | Engine start 失败回滚（workbench 复审 I2 的根因修复） | `internal/engine/{commands.go,start_rollback.go,start_input_p2_test.go}` | 独立审核复核通过（I2 关闭）；剩 Minor 见 §5.3 |
+| `95012d1` | workbench P2 控制面 + 命令桥 + 失败重试 + M2/M4 修复 | `internal/workbench/{backend.go,control.go,p2_test.go,p2_internal_test.go,p2_retry_test.go,backend_test.go,projection_test.go,cache_internal_test.go,fixture_test.go}` | 独立审核 2 轮通过（I1 失败缓存重试、I2 start 失败草稿遮蔽、M2 清 warning、M4 workspace 校验均修复并核实）；剩 Minor 见 §5.3 |
+| `6247099` | 新增 P3/P4 设计计划 + `design.md` §21 P2 记录 | `docs/superpowers/{p3-runner-plan.md,p4-cards-plan.md}`、`docs/design.md` | 只读架构研究产出，主控审阅提交（非代码，未逐段独立审核） |
+| 本 HANDOFF 提交 | 本交接文档重写/更新 | `docs/superpowers/HANDOFF.md` | 主控 |
+
+实现/审核/设计子代理均已停止，无未提交工作树改动；共享任务板本轮 task-9/10/11/12/13 均 completed。P3/P4 的后续切片尚未建单。
+
+### 5.2 本轮实际验证记录（全部 2026-12-25，Go 1.27.3，`CGO_ENABLED=0`）
+
+- **workbench 全包（最终修复后）**：`go test ./internal/workbench -count=1 -timeout 900s` → **PASS 728.439s**（实现方跑；机器高负载）。`TestP2` 定向 14 条顶层全 PASS（398.578s）；主控在白天空闲时单独复跑 3 条故障注入测试 **PASS 19.493s**（start 5.29s / continue 8.28s / cancel 5.55s）；审核员独立复跑同 3 条 **PASS 17.21s**。`go vet ./internal/workbench` exit 0；`gofmt -l internal/workbench` 空；`go build ./...` exit 0（主控 07:42 实跑）。
+- **UI**：实现/审核期间 `go test ./internal/ui -count=1 -timeout 600s` PASS（258.7s / 261.5s 两次）；`go test ./internal/ui -run '^TestM3' -count=1` PASS（36.2s）； `go vet ./internal/ui`、`gofmt` 通过。UI 代码自 `178a390` 提交后未再改；workbench 修复轮只改了 `internal/workbench`，未重跑 UI（仅 `go build ./...` 覆盖编译）。
+- **Engine**：回滚修复后独立审核员实跑 `go test ./internal/engine -run '^TestStartSession' -count=1` **PASS（约 285s）**；回滚复核最终结论通过。workbench 全包测试用真实 store/git/脚本 Runner 端到端覆盖了 start/continue/cancel 成功与故障注入路径。
+- **重要未跑项（下轮必须补）**：Round 6 **没有**重跑 `go test ./internal/engine` 全包、**没有**重跑全仓 `go test ./...`、全量 `go vet ./...`、三端交叉 build、acceptance-check 与 acceptance-tag vet。上一轮（P1b 后）的基线是 engine 全包 PASS 936.899s、非 engine 全包 PASS、vet/build 0、三端交叉 ok、acceptance 全 BLOCKED；但那早于 P2 改动，只能作参考不能当作本轮树的证明。
+- **环境噪声（照实记录，不是测试放宽）**：共享 Windows 负载下出现过 `git rev-parse` 以 `0xe06d7363` 异常退出但输出 `true`（workbench 一次完整包因此单测失败，隔离复跑 PASS；随后 `checkGitWorktree` 仅对**非 128 异常退出**有限重试 3 次，正常输出非 `true` 或退出码 128 仍立即判非 Git）；engine 之前多轮也有 `R6016`、正向等待超时。遇失败先隔离复跑，不要据此回滚。
+
+### 5.3 本轮实现的语义要点（接手续作必读）
+
+**Engine start（`928dc83` + `5c3719f`）**
+- `StartSessionPayload` 新字段：`UserInput string`、`Prompt string`、`MemberID agent.MemberID`、`ActionPlan agent.ActionPlan`。`UserInput=="" && Prompt==""` 完全保持旧 `session.start` 行为；否则同一命令内建立冻结 session + 首个 run + 首个 `StepKindInitial` step（prompt 优先 `Prompt`，缺省 `UserInput` 原文；仅 `UserInput` 非空时把用户原文写进 feed），返回 StepID/Status running，走既有 SealPrompt/launch/feed/审计/调度。
+- 默认成员取首个启用的 `DefaultRole`；只读默认成员自动受信空写计划（同 `session.continue`），写成员必须显式 `ActionPlan`（成员一致、Complete=true 等校验），否则在**任何**持久化/登记/Freeze/启动 Runner 前 `ErrBadCommand`；校验失败无 session/run/磁盘/Version 副作用。
+- 校验通过后的普通失败由 `startRollback` 回滚：本次 queue 项、`e.sessions`/`e.runs`、`sess.RunIDs/CurrentRunID`、`e.seq`、`runs/<runID>`、`sessions/<sid>.json`、命令前不存在的 mission 分支/worktree；回滚错误 `errors.Join` 不掩盖原错误。**feed 写失败例外**：保留既定 frozen needs-human session/run/step、`Accepted=false`/`feed-write-failed`、不启 Runner。
+
+**workbench（`95012d1`）**
+- `New(eng, storeRoot, opts...)` 兼容；新增 `WithGlobalDir(dir)`、`WithWorkspaces(paths...)`、`WithDiscovery(ui.DiscoveryProjection)`、`WithMissionRef(ref)`。本地状态（workspaces/recent/drafts/draftOrder/activeID/lastWarning）仅**内存**，不写 Engine/store/runs；重启不保留。
+- `Projection()`：engine 会话在前 + 本地草稿在后（同 ID 已冻结时跳过草稿）；Workspaces/Recent 来自本地；RoleTemplates=`roles.LoadAll(globalDir, dir)`（目录条目签名缓存）；Discovery 深拷贝；Notice=最近 accepted 结果的 Warnings（下一次 accepted 无警告清空；错误不改写）。Active 优先有效本地 active，否则 P1a 回退。
+- 本地控制面：`open-workspace`（目录存在+`git -C path rev-parse --is-inside-work-tree`，失败不改状态）→ 建 `ws-N` draft；`new-session`（显式 Workspace 也须存在+Git 工作树）；`set-default-role`/`set-model`/`set-driver` 只改未关闭草稿（Engine 冻结→`ui.ErrFrozenSession`）；`close-draft` 标 Closed；成功本地命令清 `lastWarning`。
+- `submit-input`/`start`：空白拒绝；目标是草稿 → `roles.LoadAll`→过滤 disabled→`roles.Freeze`，默认角色/首个启用只读成员，**只读默认角色才允许**（写角色/模板错误拒绝、不冻结、不调 Engine）；`session.start` 带 `UserInput=Prompt=原文`、`MemberID`、只读 `ActionPlan{ID:"ap-<target>-initial",...}`、Bindings/FrozenRules；成功后删 draft、active=res.SessionID，失败保留草稿。目标是已冻结 Engine 会话 → 仅空闲时 `session.continue`（带原文/默认成员，不传写计划）；运行中（queued/running/cancelling 或 runStatus running/cancelling）明确拒绝、不排队。不本地回显成功消息。
+- `cancel`：`Fields["runId"]` 或 active 当前 run；显式 SessionID 校验归属；对该 run 的 queued/running/cancelling 真实 step 逐个发 `step.cancel`（确定性命令 ID、不碰其它 run/session、不伪造停证；失败 `errors.Join`，部分成功 Warnings→Notice；无在飞报错）。未接线仍 `ErrCommandNotWired`：`retry/rework/set-rules/update-rules/rescan/skip-scan/add-manual/install-bridge`、未知/空 Kind。
+- 命令 ID：`wb-<kind>-<target>-v<ep.Version>-<hash16(kind NUL target NUL payload)>`（其中 NUL 是单个 0 字节分隔符）；start=`wb-session.start-...`、continue=`wb-session.continue-...`、cancel=`wb-step.cancel-<runID>-...`。正常幂等靠同 ID；**仅当** `res.Duplicate && !res.Accepted && err==nil`（Engine ledger 缓存了失败结果）时，`submitEngineCommand` 用 `baseID-retry-<纳秒>-<atomic序号>` **重提一次**（不换 Accepted 成功的 ID、不循环）。start/continue/cancel 每步都经过 helper。
+- claims：`M3StepDetail` 真实路由的 `StepRunning` → `AllowCancel=true,CancelReason=""`；其它真实 step false+真实原因；memberScope/旧接口 false。`AllowRetry/AllowRework` 仍 false（“P2 尚未接线详情重试/打回命令”）；Caps/停证/Unknown 保守零。
+
+**UI（`178a390`）**
+- `M3View.Sessions []SessionView`（来自 `m1.View().Sessions`）；`M3Controller.SelectSession(id)` 纯本地：校验当前投影存在→经 `m1.SelectSession` 切换→仅当 `after==id && after!=before` 时清旧 M3 群聊/详情/`chatRunID`/inbox/feedNotice、`c.notice=""`，并在锁外调 `m1.clearLocalNotice()` 清旧 M1 本地错误提示（不碰 Engine Projection.Notice）；草稿输入保留；同 active no-op。校验后目标消失（`after != id`）→ notice 拒绝、不 reset；未知 ID 同样拒绝。`M3Actions.SelectSession` 接线；`renderM3Root` 会话条（active 主色、`m3SessionLabel` 含草稿/冻结/关闭/run 状态）；无会话不渲染。
+
+### 5.3.1 已知限制、剩余 Minor 与待办（未阻塞 P2a 提交，必须带入下轮）
+
+- **【优先评估 Engine】start 首条输入 feed 写失败的草稿遮蔽**：Engine 为保留 needs-human 语义不回滚，同 ID 冻结会话留在 `ep.Sessions`；workbench 侧把失败当可重试并保留本地 draft，但下一次 `Projection()` engine 会话在前会遮蔽该 draft，重试 `submit-input` 走 `continueSession` 而非重新 start（原首条输入未写 feed）。需要明确产品语义并加集成测试/修复（回滚或让 workbench 标记/恢复 needs-human 草稿）。本轮没有针对此路径的 workbench 集成测试。
+- **【优先评估 Engine】`step.cancel` 的取消原子性缺口**：若失败发生在 scope `RequestCancel` 之后（例如 AddTombstone 写 meta 失败或 `persistRun` 失败），`BarrierStore` 留 `Cancelling`；原样重试即使换新命令 ID 也被 Engine 以“写域预留已处于 cancelling，拒绝复用旧 IntentID”拒绝，workbench 无法修复。本轮 I1 cancel 故障测试只注入 `BeforeWriteIntent`（Reserve 意图之前），该路径重试可成功。建议 Engine 侧做取消回滚/恢复或允许安全重放并加故障注入测试。
+- **Engine ledger 缓存失败**：非 `ErrBadCommand/Conflict/FrozenLocked` 的失败结果仍缓存并可改写既有 run ledger 字节；非 workbench 调用方重试需新 Command ID。workbench 仅用新 attempt ID 重试一次，第二次失败如实返回；`err!=nil` 首次错误保留。另有 Minor：存在性 `Stat` 判定 fail-open；`rollbackMission` 空父目录残留；`.git/info/exclude`/空 `.coagents` 目录不回收；回滚后既有 run ledger 字节可能已被改；少数失败点（如入队后 persist 失败）测试覆盖不完整。
+- **workbench P2 范围限制**：草稿/工作区/最近目录只存内存；写角色（如 coder）会被拒绝，`packages.submit`/工作包派发/plan→packages 未接；运行中不支持排队/提交；未接线命令清单见上；`cancel` 省略 runId 时只看当前 run（不扫描同会话更早 run 的在飞步骤）；`cancelling` 步骤重复取消仍会再发 `step.cancel`（M3 按钮因非 running 禁用）；多步 run 或非当前 run 中仍有 running step 时 claims 可能 `AllowCancel=true` 而 M3 `cancelDetailRun` 因 `run.Status!="running"`/只认当前 run 拒绝（P2 单步流程不可达，Minor）；角色模板缓存签名只看目录条目名/size/mtime（权限变化不失效）、`stat` 失败绕过缓存、`Projection` 每次 ReadDir+stat 开销；Notice 仅单槽最近 Warnings；`checkGitWorktree` 对缺失/权限类异常延迟约 300ms 且沿用“非 Git 工作区”文案；M3 切换清掉本地群聊状态依赖权威 feed 重新加载，切回旧会话的本地恢复/草稿保留边界未增快照测试。
+- **UI Minor**：失效目标时 `m1.selected` 未回滚（目标消失后同 ID 重现的极低概率）；会话条渲染无快照测试。
+- **P1b/历史遗留（仍待做）**：feed 待补写消息对账；业务错误+feed 错误同时发生时 warning 附结果；manual merge 的 parents/tree 级核验；`feedNeedsHumanUnlessExplained` 按 cause/ID 去重；progress 批量追加优化；`ReviewGate` 分片态内存；人工发布 MergeCommit 只做祖先核验等（见 §2.2）。
+- **未做的 P2 剩余大项**：`cmd/coagents -backend engine` opt-in（P3d）、真实 Runner/驱动装配（P3）、卡片/人工动作（P4）、队列投递、详情 retry/rework、持久化草稿/工作区。产品门仍 BLOCKED。
+
+### 5.4 两份新设计计划摘要（本轮只读研究产出，直接据其建单）
+
+**P3 `docs/superpowers/p3-runner-plan.md`（约 100KB；§3 是切片，§4 是接口/签名/代码位置，§5 测试矩阵，§6 风险）**
+- 目标：把真实 Runner/驱动接到 Engine/workbench，最后做 `cmd/coagents -backend engine` opt-in；**默认仍 LocalEngine**，真实认证/模型/窗口未授权保持 BLOCKED，绝不 `NoopRunner` 伪造。
+- 关键设计：新增无 UI 依赖的 `internal/driverboot` 承载从 `ui.LocalEngine` 抽出的 probe/证书/PermissionModes/ACP argv/受管桥接/cached ACP driver；Agents map 以 discovery 实例 ID 为 key（dsh 每实例一个 driver 跨成员共享；ACP 每实例 wrapper 按成员独立 `*acp.Driver`、Run 前 BindSession/Run 后取 `LastStopFacts`，删除单 agent 兜底）；`AgentRunner` 用可选事实接口回填已有 `StepResult.StopFacts`（只 ObservedAt 非零）、不伪造 Delivered、审阅/修复走 outbox 原始文件 fallback；workbench 在 start/continue 前做绑定解析+校验（`roles.ValidateEntryBinding`、实例/证书/argv/PermissionModes/Caps/模型/审批）；唯一启动入口 `workbench.OpenEngineApp`（runlock 文件锁 → store.Open → driverboot → AgentRunner+Gate → engine.NewEngine 一次 loadFromDisk → workbench.New；`Runner==nil` fail-closed、DisableAutoResumeQueued、共享 ScopeDir）；`cmd -backend engine` opt-in。
+- 切片：**P3a** driverboot 抽取（行为不变）→ **P3b** 事实回流/审阅 fallback/fail-closed → **P3c** workbench 预检/StopFacts 映射（依赖 P2a 已提交 + P3a）→ **P3d** 启动装配/runlock/opt-in（依赖 P3a/P3c）→ **P3e** 真实入口/模型/窗口验收（BLOCKED，不伪造）。P3a 与 P3b 可并行。
+- 现实阻塞（照实）：本机 dsh 仍 pending/无证书；`PermissionModes` 无生产来源；ACP probe 不 Handshake 永不 available 且 `Caps.Sandbox=false`；真实运行保持 BLOCKED，P3 测试用真实 store/git + 脚本/假 Agent，不靠真模型。
+- 研究额外指出的风险：`fillRoleStepSpec` 只用 `FrozenRole.Model` 而忽略 binding pick 模型；`SessionBinding` 无 Entry；ACP `Event.Tool` 是 ToolCallID 会让写状态推断失效——实现时需按计划处理/标注。
+
+**P4 `docs/superpowers/p4-cards-plan.md`（约 100KB；§3 切片，§4 数据/命令，§5 UI，§6 测试，§7 风险/开放决定）**
+- 现状缺口：`ManualActions.ManualApprove/ManualRework` 目前仅测试调用，不更新 Engine `PackageState`；ManualRework 不实际取消 Runner attempt；ManualApprove 缺 `ClosedWriteIntents`；`work=manual` 的发布不登记 PendingCandidate；`cmdPublishPackage` 不做真实 Git 合并；`QuestionAnswerPayload/ValidateQuestionAnswers` 无命令入口；ReviewGate 分片态仅内存；`FeedMessage.CardRef` 未用。
+- 建议：独立只读卡片模型 `Projection.Cards` → workbench `M3CardsProvider` → `M3View.Cards`；5 种卡 `question/review/approval/merge/abandon`（approval 与 merge 互斥），不走 feed CardRef；新命令 `questions.answer`（绑定 RequestID/Digest、blocking/选项校验、唯一 KindAnswer、同 run 续步、幂等）、`package.merge`（pending SHA/digest+Confirmed 真实合并一次、释放写域/放行依赖/崩溃对账）、`manual.approve`（只登记 ManualOnly pending，不计自动 pass、不合并）、`manual.rework`（先取消+收齐 StopFacts 再 resume，不耗自动轮次，已发布拒绝）；`stop.abandon`/`rework.retry` 复用现有命令。
+- 切片：**P4a** 只读卡片投影 + questions.json 解析 + M3 渲染；**P4b** 问题回答 + 放弃确认；**P4c-1** 正常 manual merge；**P4c-2** 人工复核接管（manual approve）；**P4d** 人工 rework/retry（依赖 P3 StopFacts）。
+- 风险/开放决定：merge 在 Engine loop 内同步最长 60s 会阻塞 loop；UI 动作用后台 goroutine + 进行中状态，不能把 ManualActions 丢进 goroutine；重启后 Gate.Known=false，人工合并可凭已持久化 pending 摘要继续；其余开放产品决定见计划 §7.2。P4a 只读部分可与 P3 部分并行，但避免与 P3c 同改 workbench 投影/引擎代码。
+
+### 5.5 下一位接手的最短路径
+
+1. `git status --short --branch`；`go vet ./...`、`go build ./...`（确认环境）；读 §0/§5 + 两份计划。
+2. 建单先修/评估两条 Engine 遗留（start feed 失败遮蔽；cancel 原子性）或至少把它们列入 P3c 前的前置任务。
+3. 按 P3 计划启动 **P3a + P3b 并行**；P3a/P3b 审核通过提交后再做 **P3c → P3d**（不切默认，仅 opt-in）。同时可评估 P4a 只读卡片能否与 P3c 拆文件并行。
+4. 每片仍按 AGENTS.md：自审→无上下文独立审核→修复复审→主控精确 `git add` 提交→push；子代理不做 git；源文件只用编辑工具；PowerShell 前缀别忘。
+5. 保持诚实：Round 6 未跑的全包/交叉/验收检查在合适时机补齐并在 HANDOFF 记录；产品门无授权不得标 PASS。
