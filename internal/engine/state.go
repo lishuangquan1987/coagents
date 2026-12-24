@@ -264,7 +264,8 @@ const (
 
 // 命令 Payload 类型。
 type (
-	// StartSessionPayload 在首次有效输入时建立冻结会话与首个 run。
+	// StartSessionPayload 在首次有效输入时建立冻结会话与首个 run；UserInput 或 Prompt 非空时
+	// 还在同一命令内建立首个 step。
 	StartSessionPayload struct {
 		RunID       string
 		Dir         string
@@ -282,6 +283,16 @@ type (
 		ReviewShards map[string][]ReviewShardSpec
 		Handoff      map[string][]byte
 		Bindings     []agent.SessionBinding
+		// UserInput 是群聊用户首条输入原文：非空时逐字节写入新 run 的 feed.jsonl（不 trim、不改换行）。
+		UserInput string
+		// Prompt 是传给 Runner 的首步原始 prompt；为空时取 UserInput（同样原样不 trim）。
+		// UserInput 与 Prompt 都为空时不建立首步，保持旧 session.start 行为。
+		Prompt string
+		// MemberID 是首步成员；缺省取默认主成员。仅首条输入非空时生效。
+		MemberID agent.MemberID
+		// ActionPlan 受信语义与 session.continue 相同：显式提供时须与成员一致、Complete=true 且无写键；
+		// 缺省只读成员自动获得空写计划，写成员缺计划则在写入任何状态前拒绝。仅首条输入非空时生效。
+		ActionPlan agent.ActionPlan
 	}
 
 	// ContinuePayload 在完成当前 run 后按同一冻结规则发起新一轮对话。

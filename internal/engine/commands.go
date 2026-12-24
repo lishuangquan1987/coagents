@@ -260,6 +260,18 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 		}
 		sess.Bindings[id] = mb
 	}
+
+	// 首条输入非空时先只在本地下构造并校验成员/受信 ActionPlan：校验通过前不入 e.sessions、
+	// 不创建 run 或写入任何磁盘状态；校验失败只返回 ErrBadCommand，不留下会话/run/快照。
+	firstPrompt := firstNonEmpty(p.Prompt, p.UserInput)
+	var input resolvedFirstInput
+	if firstPrompt != "" {
+		var err error
+		input, err = resolveFirstInput(sess, p)
+		if err != nil {
+			return CommandResult{Accepted: false}, err
+		}
+	}
 	e.sessions[sid] = sess
 
 	runID := p.RunID
@@ -322,10 +334,98 @@ func (e *Engine) cmdSessionStart(cmd Command) (CommandResult, error) {
 	if err := e.persistRun(st.ID); err != nil {
 		return CommandResult{Accepted: false}, err
 	}
+	if firstPrompt != "" {
+		// 首条输入在同一个 session.start 命令内建立首个 step：raw prompt 原样交给 launchStep 封存与 Runner。
+		e.seq++
+		if input.plan.ID == "" {
+			input.plan.ID = fmt.Sprintf("ap-start-%d", e.seq)
+		}
+		spec := StepSpec{
+			ID: fmt.Sprintf("step-%s-%d", runID, e.seq), RunID: runID, SessionID: sess.ID,
+			MemberID: input.member, RoleID: input.role.RoleID,
+			Cwd:      firstNonEmpty(input.binding.Cwd, sess.Dir),
+			Worktree: firstNonEmpty(input.binding.Worktree, input.binding.Cwd, sess.Dir),
+			AgentID:  input.binding.AgentID, Driver: input.binding.Driver,
+			Entry: input.binding.Entry, EntryVersion: input.binding.EntryVersion,
+			BackendSessionID: input.binding.BackendSessionID, Prompt: firstPrompt,
+			Kind: StepKindInitial, Origin: originForSession(input.binding.BackendSessionID),
+			ReadOnly:   isReadOnlyMember(sess, input.member),
+			RolePrompt: input.role.Prompt, Approval: string(input.role.Approval), RoleOwns: append([]string(nil), input.role.Owns...),
+			ActionPlan:        input.plan,
+			FrozenRulesDigest: sess.RulesDigest,
+			HandoffInput:      p.Handoff,
+		}
+		fillRoleStepSpec(&spec, sess, input.member)
+		step := &Step{StepSpec: spec, Status: StepQueued, WriteState: WriteUnknown, CreatedAt: nowUTC()}
+		st.Steps[step.ID] = step
+		st.StepOrder = append(st.StepOrder, step.ID)
+		// 用户原话先落 feed：写失败则命令明确失败、步骤归约为 needs-human 且绝不启动 Runner。
+		if p.UserInput != "" {
+			if feedErr := e.feedUserInput(st, step, p.UserInput); feedErr != nil {
+				step.Status = StepNeedsHuman
+				step.Err = feedErr.Error()
+				step.WriteState = WriteNone
+				step.FinishedAt = nowUTC()
+				st.NeedsHuman = true
+				st.Reason = feedErr.Error()
+				_ = e.persistSession(sess)
+				if perr := e.persistRun(st.ID); perr != nil {
+					return CommandResult{Accepted: false, Status: "feed-write-failed", RunID: runID, StepID: step.ID, Reason: feedErr.Error()}, errors.Join(feedErr, perr)
+				}
+				return CommandResult{Accepted: false, Status: "feed-write-failed", RunID: runID, StepID: step.ID, Reason: feedErr.Error()}, feedErr
+			}
+		}
+		e.enqueueStep(st, step)
+		_ = e.persistSession(sess)
+		if err := e.persistRun(st.ID); err != nil {
+			return CommandResult{Accepted: false}, err
+		}
+		return CommandResult{
+			Accepted: true, SessionID: sid, RunID: runID, StepID: step.ID,
+			RulesDigest: sess.RulesDigest, FrozenRules: sess.FrozenRules, Status: "running",
+		}, nil
+	}
 	return CommandResult{
 		Accepted: true, SessionID: sid, RunID: runID, RulesDigest: sess.RulesDigest,
 		FrozenRules: sess.FrozenRules, Status: "started",
 	}, nil
+}
+
+// resolvedFirstInput 是首条输入校验后固定的首步成员绑定、角色与受信 ActionPlan。
+type resolvedFirstInput struct {
+	member  agent.MemberID
+	binding MemberBinding
+	role    agent.FrozenRole
+	plan    agent.ActionPlan
+}
+
+// resolveFirstInput 解析并校验首条输入对应的成员与受信 ActionPlan。
+// 必须在 session/run 进入 e.sessions/e.runs 或落盘之前调用：任何失败都不得留下会话、run、快照或墓碑。
+func resolveFirstInput(sess *SessionState, p StartSessionPayload) (resolvedFirstInput, error) {
+	member := p.MemberID
+	if member == "" {
+		member = defaultMainMember(sess)
+	}
+	mb, fr, err := frozenMember(sess, member)
+	if err != nil {
+		return resolvedFirstInput{}, err
+	}
+	plan := p.ActionPlan
+	if actionPlanSpecified(plan) {
+		if plan.MemberID != "" && agent.MemberID(plan.MemberID) != member {
+			return resolvedFirstInput{}, fmt.Errorf("%w: session.start.ActionPlan.MemberID=%s 与成员 %s 不一致", ErrBadCommand, plan.MemberID, member)
+		}
+		if !plan.WriteKeys.Complete || len(plan.WriteKeys.Keys) > 0 {
+			return resolvedFirstInput{}, fmt.Errorf("%w: 首条输入仅接受无写键且 Complete=true 的受信 ActionPlan；写任务请走工作包", ErrBadCommand)
+		}
+	} else if isReadOnlyMember(sess, member) {
+		// 只读角色的沙箱禁止写入，因此空写集是其真实能力；读域仍未知。
+		plan = agent.ActionPlan{WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "read-only-role"}}
+	} else {
+		return resolvedFirstInput{}, fmt.Errorf("%w: 非只读成员的首条输入缺少受信 ActionPlan，拒绝以 Unknown 写域启动", ErrBadCommand)
+	}
+	plan.MemberID = string(member)
+	return resolvedFirstInput{member: member, binding: mb, role: fr, plan: plan}, nil
 }
 
 // prepareRun 先创建未冻结的 store run（meta.Frozen=false），由随后的 Freeze 原子提交冻结 meta。
