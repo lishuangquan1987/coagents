@@ -36,6 +36,8 @@ var (
 	ErrSnapshotImmutable = errors.New("session rules/group already frozen and immutable")
 	// ErrTxFailed 表示 ActionID 对应的历史动作已失败，重放只返回持久化失败记录而不重发 fn。
 	ErrTxFailed = errors.New("action previously failed")
+	// ErrFeedCorrupt 表示 feed.jsonl 中存在无法解码为非空 FeedMessage 的行，不能当作完整前缀静默读取。
+	ErrFeedCorrupt = errors.New("feed.jsonl corrupt")
 )
 
 // 事务与动作状态常量。
@@ -312,9 +314,14 @@ type FeedMessage struct {
 }
 
 // AppendFeed 追加一条群聊消息并 fsync，写入完整正文。
+// 若现有 feed.jsonl 含不可解码的非空行，ReadFeed 返回错误，AppendFeed 拒绝向损坏日志续写。
+// 若既有文件末尾缺少换行（例如上次写入只差换行），先补一个换行再追加，避免两条消息粘成一行。
 func (s *Store) AppendFeed(runID string, msg FeedMessage) (FeedMessage, error) {
 	if err := s.checkOpen(); err != nil {
 		return FeedMessage{}, err
+	}
+	if msg.ID == "" {
+		return FeedMessage{}, errors.New("feed message id must not be empty")
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -333,13 +340,37 @@ func (s *Store) AppendFeed(runID string, msg FeedMessage) (FeedMessage, error) {
 	if err != nil {
 		return FeedMessage{}, err
 	}
-	if err := appendLineSync(filepath.Join(s.RunDir(runID), "feed.jsonl"), append(b, '\n')); err != nil {
+	feedPath := filepath.Join(s.RunDir(runID), "feed.jsonl")
+	line := append(append([]byte(nil), b...), '\n')
+	if info, serr := os.Stat(feedPath); serr == nil && info.Size() > 0 {
+		f, oerr := os.Open(feedPath)
+		if oerr != nil {
+			return FeedMessage{}, oerr
+		}
+		var last [1]byte
+		_, rerr := f.ReadAt(last[:], info.Size()-1)
+		cerr := f.Close()
+		if rerr != nil {
+			return FeedMessage{}, rerr
+		}
+		if cerr != nil {
+			return FeedMessage{}, cerr
+		}
+		if last[0] != '\n' {
+			line = append([]byte{'\n'}, line...)
+		}
+	} else if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		return FeedMessage{}, serr
+	}
+	if err := appendLineSync(feedPath, line); err != nil {
 		return FeedMessage{}, err
 	}
 	return msg, nil
 }
 
-// ReadFeed 重放 feed.jsonl 的完整消息前缀。
+// ReadFeed 重放 feed.jsonl 的全部消息。
+// 任何非空行 JSON 解码失败都返回包装 ErrFeedCorrupt 的错误（含 run ID 与 1-based 物理行号），
+// 不再 break 返回被截断的前缀；空文件与仅空行仍返回空消息、nil。
 func (s *Store) ReadFeed(runID string) ([]FeedMessage, error) {
 	raw, err := os.ReadFile(filepath.Join(s.RunDir(runID), "feed.jsonl"))
 	if err != nil {
@@ -349,14 +380,18 @@ func (s *Store) ReadFeed(runID string) ([]FeedMessage, error) {
 		return nil, err
 	}
 	var out []FeedMessage
-	for _, line := range strings.Split(string(raw), "\n") {
+	for i, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		var m FeedMessage
 		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			break // 崩溃尾行不当作已提交消息
+			return nil, fmt.Errorf("%w: run %s feed.jsonl line %d: %w", ErrFeedCorrupt, runID, i+1, err)
+		}
+		if m.ID == "" {
+			// null/{} 等顶层 JSON 合法但不是真正的消息：不能当空消息继续混进历史。
+			return nil, fmt.Errorf("%w: run %s feed.jsonl line %d: message id is empty", ErrFeedCorrupt, runID, i+1)
 		}
 		out = append(out, m)
 	}
