@@ -30,7 +30,7 @@ func newCacheTestBackend(t *testing.T) (*Backend, *engine.Engine, *store.Store, 
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	eng, err := engine.New(st, nil)
+	eng, err := engine.New(st, engine.NoopRunner{})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}

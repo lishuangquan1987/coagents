@@ -30,8 +30,12 @@ var (
 type Config struct {
 	// Store 是正式持久化存储，必填（所有 run 状态与事件先落盘再发布投影）。
 	Store *store.Store
-	// Runner 在独立协程执行模型/工具调用；为 nil 时使用 NoopRunner（立即返回空成功）。
+	// Runner 在独立协程执行模型/工具调用；必填，nil 会被 NewEngine 拒绝（测试必须显式传 NoopRunner）。
 	Runner Runner
+	// DisableAutoResumeQueued 为 true 时，重开不会把历史 queued 步骤自动重新入队，
+	// 而是归为 interrupted/needs-human 并写确定性 system feed 交人处理；
+	// 默认 false 保持既有自动重新入队行为。
+	DisableAutoResumeQueued bool
 	// ScopeDir 是写域墓碑 BarrierStore 目录；默认使用 Store.Root()/scope-barriers。
 	// 同一 root 下的多个 Engine/会话共享该目录，保证跨会话 tombstone 互斥。
 	ScopeDir string
@@ -62,7 +66,8 @@ func WithPublisher(fn func(Projection)) Option {
 	}
 }
 
-// NoopRunner 是未配置 Runner 时的占位实现，不会执行任何外部工具。
+// NoopRunner 是仅用于显式测试的占位实现，不会执行任何外部工具，立即返回空成功。
+// 未配置 Runner 时 NewEngine 直接报错，不会静默回退到 NoopRunner。
 type NoopRunner struct{}
 
 // Run 立即返回空结果，不写任何产物。
@@ -140,6 +145,9 @@ type Engine struct {
 	ext      extRegistration
 
 	closeOnce sync.Once
+
+	// disableAutoResumeQueued 来自 Config.DisableAutoResumeQueued，仅 loadFromDisk 恢复时使用。
+	disableAutoResumeQueued bool
 }
 
 type ledgerEntry struct {
@@ -170,9 +178,8 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("engine: Config.Store must not be nil")
 	}
-	runner := cfg.Runner
-	if runner == nil {
-		runner = NoopRunner{}
+	if cfg.Runner == nil {
+		return nil, errors.New("engine: Config.Runner must not be nil (NoopRunner is only for explicit tests)")
 	}
 	maxRounds := cfg.MaxRounds
 	if maxRounds <= 0 {
@@ -189,7 +196,7 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 	e := &Engine{
 		st:           cfg.Store,
 		feed:         NewFeed(cfg.Store),
-		runner:       runner,
+		runner:       cfg.Runner,
 		maxRounds:    maxRounds,
 		repo:         cfg.Repo,
 		missionRef:   cfg.MissionRef,
@@ -206,6 +213,7 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 		reviewGates:  make(map[string]*reviewGateState),
 		handlers:     make(map[string]CommandHandlerFunc),
 	}
+	e.disableAutoResumeQueued = cfg.DisableAutoResumeQueued
 	for _, o := range opts {
 		o(&e.opts)
 	}
@@ -360,29 +368,33 @@ func (e *Engine) persistRun(runID string) error {
 	}
 	st.State = deriveRunState(st)
 	payload := persistedRun{Run: st, Ledger: e.ledgerSnapshotForRun(runID)}
+	// meta.json 同步记录状态、步骤状态与幂等命令账本（LoadMeta 每次从磁盘读取）
+	// LoadMeta 失败绝不能静默跳过：否则 engine-state.json 已更新而 meta.json 永远停在旧状态。
+	// 先读出并更新 meta，再依次写 engine-state 与 meta（写失败如实向上返回）。
+	meta, err := e.st.LoadMeta(runID)
+	if err != nil {
+		return fmt.Errorf("load run meta for persist: %w", err)
+	}
+	meta.State = st.State
+	meta.NeedsHuman = st.NeedsHuman
+	meta.StepStates = make(map[string]string, len(st.Steps))
+	for id, s := range st.Steps {
+		meta.StepStates[id] = s.Status
+	}
+	if meta.CommandIDs == nil {
+		meta.CommandIDs = map[string]store.CommandRecord{}
+	}
+	for id, entry := range payload.Ledger {
+		b, _ := json.Marshal(entry.Result)
+		meta.CommandIDs[id] = store.CommandRecord{
+			ActionID: id, CommandDigest: entry.Digest, State: "done", Result: b, UpdatedAt: nowUTC(),
+		}
+	}
 	if err := writeJSONAtomic(filepath.Join(e.st.RunDir(runID), "engine-state.json"), payload); err != nil {
 		return fmt.Errorf("persist engine state: %w", err)
 	}
-	// meta.json 同步记录状态、步骤状态与幂等命令账本（LoadMeta 每次从磁盘读取）
-	if meta, err := e.st.LoadMeta(runID); err == nil {
-		meta.State = st.State
-		meta.NeedsHuman = st.NeedsHuman
-		meta.StepStates = make(map[string]string, len(st.Steps))
-		for id, s := range st.Steps {
-			meta.StepStates[id] = s.Status
-		}
-		if meta.CommandIDs == nil {
-			meta.CommandIDs = map[string]store.CommandRecord{}
-		}
-		for id, entry := range payload.Ledger {
-			b, _ := json.Marshal(entry.Result)
-			meta.CommandIDs[id] = store.CommandRecord{
-				ActionID: id, CommandDigest: entry.Digest, State: "done", Result: b, UpdatedAt: nowUTC(),
-			}
-		}
-		if err := writeJSONAtomic(filepath.Join(e.st.RunDir(runID), "meta.json"), meta); err != nil {
-			return fmt.Errorf("persist meta state: %w", err)
-		}
+	if err := writeJSONAtomic(filepath.Join(e.st.RunDir(runID), "meta.json"), meta); err != nil {
+		return fmt.Errorf("persist meta state: %w", err)
 	}
 	return nil
 }
@@ -437,6 +449,8 @@ func (e *Engine) loadFromDisk() error {
 		}
 		return err
 	}
+	// 本次按 DisableAutoResumeQueued 把旧 queued 归为 interrupted 的 run；全部加载后再写回磁盘。
+	convertedQueued := make(map[string]bool)
 	for _, rd := range runs {
 		if !rd.IsDir() {
 			continue
@@ -451,24 +465,61 @@ func (e *Engine) loadFromDisk() error {
 			continue
 		}
 		st := pr.Run
-		// 重启后不自动重跑在飞执行：running/cancelling 标 interrupted；queued 保持 queued 待准入
+		converted := false
+		sawRunning, sawInterrupted := false, false
+		// 重启后不自动重跑在飞执行：running/cancelling 标 interrupted；queued 默认保持 queued 待准入，
+		// 仅在 DisableAutoResumeQueued=true 且 run 尚未 finished 时归为 interrupted 交人工处理。
 		for _, s := range st.Steps {
+			if s == nil {
+				continue
+			}
 			if s.Status == StepRunning || s.Status == StepCancelling {
 				prevStatus := s.Status
 				s.Status = StepInterrupted
 				st.NeedsHuman = true
-				st.Reason = "重启后存在未完成步骤，禁止自动重跑工具"
+				sawRunning = true
 				// 真实重启节点：用确定 ID 写 system 说明（已存在同 ID 时由 helper 幂等跳过）。
 				_ = e.feedInterruptedStep(st, s, prevStatus)
 			} else if s.Status == StepInterrupted {
 				// RecoveryService 可能已先把步骤持久化为 interrupted：这里同样保证有确定性 feed 说明；
 				// 若该 ID 已有消息（此前转换时写过）则跳过，不重复/不因旧正文不同而冲突。
 				st.NeedsHuman = true
-				if st.Reason == "" {
-					st.Reason = "重启/恢复后存在中断步骤，禁止自动重跑工具"
-				}
+				sawInterrupted = true
 				_ = e.feedInterruptedStep(st, s, "")
 			}
+		}
+		// finished run 没有自动准入的可能（入队整体跳过），不得把其中残留的 queued 步骤改成
+		// interrupted/needs-human：deriveRunState 先看 Finished，run 仍呈 finished，而 feed 却说人工。
+		if e.disableAutoResumeQueued && !st.Finished {
+			for _, s := range queuedStepsInOrder(st) {
+				// 禁用自动恢复时旧 queued 不再入队：归为 interrupted/needs-human 并写确定性 system feed，
+				// 保证既不自动启动、也不悄悄丢失；step.Reason 覆盖掉旧的排队原因，避免误导人工。
+				s.Status = StepInterrupted
+				s.Reason = "重启后禁用自动恢复排队步骤：原状态 queued，未自动入队并转为 interrupted；需人工处理后显式恢复"
+				st.NeedsHuman = true
+				e.markQueuedInterruptedPackage(st, s)
+				if ferr := e.feedQueuedNotResumedStep(st, s); ferr != nil {
+					return fmt.Errorf("record not-resumed queued step %s: %w", s.ID, ferr)
+				}
+				converted = true
+			}
+		}
+		// Reason 不能由 map 遍历顺序决定：既有非空原因（如合并/审阅的具体原因）保留；否则按固定优先级汇总，
+		// 混合 running/cancelling+queued 时每次重开得到同一文案。
+		if st.NeedsHuman && st.Reason == "" {
+			switch {
+			case sawRunning && converted:
+				st.Reason = "重启后存在未完成/排队步骤，已转为 interrupted 交人工处理，禁止自动重跑工具"
+			case sawRunning:
+				st.Reason = "重启后存在未完成步骤，禁止自动重跑工具"
+			case converted:
+				st.Reason = "重启后禁用自动恢复排队步骤：历史 queued 步骤已转为 interrupted 交人工处理，不自动运行"
+			case sawInterrupted:
+				st.Reason = "重启/恢复后存在中断步骤，禁止自动重跑工具"
+			}
+		}
+		if converted {
+			convertedQueued[st.ID] = true
 		}
 		if st.Version > e.vers {
 			e.vers = st.Version
@@ -514,15 +565,131 @@ func (e *Engine) loadFromDisk() error {
 			break
 		}
 	}
+	// 只有 DisableAutoResumeQueued=true 才做恢复对账/写回（默认 false 的既有恢复路径不新增磁盘写入）：
+	//   - 本次把旧 queued 转 interrupted 的 run：必须写回 engine-state.json 与 meta.json；
+	//   - 其它内存已呈 interrupted/needs-human 但 meta.json 仍是旧状态（例如上次在 engine-state 写成功、
+	//     meta 写失败后崩溃）的 run：幂等补齐，避免永远停在磁盘不一致。
+	// 写回失败（含 LoadMeta 读取/解析失败）必须让 loadFromDisk 返回错误，由 NewEngine 清理资源后失败。
+	if e.disableAutoResumeQueued {
+		ids := make([]string, 0, len(e.runs))
+		for id := range e.runs {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			st := e.runs[id]
+			mustWrite := convertedQueued[id]
+			if !mustWrite {
+				if !runNeedsRecoveryReconcile(st) {
+					continue
+				}
+				meta, merr := e.st.LoadMeta(id)
+				if merr != nil {
+					return fmt.Errorf("load meta for recovery reconcile of run %s: %w", id, merr)
+				}
+				if metaMatchesRun(meta, st) {
+					continue
+				}
+			}
+			if err := e.persistRun(id); err != nil {
+				return fmt.Errorf("persist recovered state for run %s: %w", id, err)
+			}
+		}
+	}
 	// 将恢复后仍为 queued 的步骤重新放回调度队列，由 canAdmit 把关依赖/写域/成员锁。
-	for _, st := range e.runs {
-		for _, id := range st.StepOrder {
-			if s := st.Steps[id]; s != nil && s.Status == StepQueued {
-				e.enqueueStep(st, s)
+	// DisableAutoResumeQueued=true 时上文已把 queued 转 interrupted；这里再显式跳过整个入队阶段。
+	if !e.disableAutoResumeQueued {
+		for _, st := range e.runs {
+			for _, id := range st.StepOrder {
+				if s := st.Steps[id]; s != nil && s.Status == StepQueued {
+					e.enqueueStep(st, s)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// queuedStepsInOrder 返回 run 中仍为 queued 的步骤，按 StepOrder 的确定性顺序排列；
+// StepOrder 缺失的 queued 步骤按 ID 排序补在末尾，避免 map 遍历顺序影响转换后写出的 Reason。
+func queuedStepsInOrder(st *RunState) []*Step {
+	out := make([]*Step, 0)
+	seen := make(map[string]bool, len(st.Steps))
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || seen[id] || s.Status != StepQueued {
+			continue
+		}
+		seen[id] = true
+		out = append(out, s)
+	}
+	rest := make([]string, 0)
+	for id, s := range st.Steps {
+		if s != nil && !seen[id] && s.Status == StepQueued {
+			rest = append(rest, id)
+		}
+	}
+	sort.Strings(rest)
+	for _, id := range rest {
+		out = append(out, st.Steps[id])
+	}
+	return out
+}
+
+// markQueuedInterruptedPackage 同步因 DisableAutoResumeQueued 转为 interrupted 的 queued 步骤所属工作包。
+// 该步骤从未启动（没有交付/没有代码写入），沿用 failStepLaunch/markPendingReworkNeedsHuman 的失败归约：
+// 包标 needs-human 并写明原因、ActiveStepID 保留为该步骤；打回步骤清空 PendingRework 意图且不消耗轮次。
+func (e *Engine) markQueuedInterruptedPackage(st *RunState, step *Step) {
+	if step.WorkPackageID == "" {
+		return
+	}
+	pkg := st.Packages[step.WorkPackageID]
+	if pkg == nil {
+		return
+	}
+	pkg.Status = PkgNeedsHuman
+	pkg.Reason = fmt.Sprintf("重启后禁用自动恢复排队步骤：工作包排队步骤 %s（%s，原状态 queued）未自动执行，已转 interrupted 交人工处理",
+		step.ID, step.Kind)
+	pkg.ActiveStepID = step.ID
+	if step.Kind == StepKindRework {
+		e.markPendingReworkNeedsHuman(st, step)
+		// 队列中的打回从未启动、未消耗轮次，但 run 已 needs-human，canAdmit 会阻止再自动派写者；
+		// 不标记 RetryableRework，避免 retry.rework 派出一个永远无法准入的步骤。
+		pkg.RetryableRework = false
+	}
+}
+
+// runNeedsRecoveryReconcile 报告 run 的内存状态是否已含 interrupted/needs-human 事实，需要与 meta.json 对账。
+func runNeedsRecoveryReconcile(st *RunState) bool {
+	if st.NeedsHuman || st.State == "needs-human" {
+		return true
+	}
+	for _, s := range st.Steps {
+		if s != nil && s.Status == StepInterrupted {
+			return true
+		}
+	}
+	return false
+}
+
+// metaMatchesRun 比较 meta.json 的权威摘要（State/NeedsHuman/StepStates）与内存 run 是否一致。
+// 只用于 DisableAutoResumeQueued=true 的恢复对账；不一致时由 persistRun 重写两份文件。
+func metaMatchesRun(meta store.Meta, st *RunState) bool {
+	if meta.State != deriveRunState(st) || meta.NeedsHuman != st.NeedsHuman {
+		return false
+	}
+	if len(meta.StepStates) != len(st.Steps) {
+		return false
+	}
+	for id, s := range st.Steps {
+		if s == nil {
+			continue
+		}
+		if got, ok := meta.StepStates[id]; !ok || got != s.Status {
+			return false
+		}
+	}
+	return true
 }
 
 func deriveRunState(st *RunState) string {

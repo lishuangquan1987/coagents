@@ -636,6 +636,27 @@ func (e *Engine) feedInterruptedStep(st *RunState, step *Step, prevStatus string
 	return e.feedStepStatus(st, step, 0, "interrupted", body)
 }
 
+// feedQueuedNotResumedStep 记录重启后因 DisableAutoResumeQueued 而未重新入队的原 queued 步骤：
+// 它不是在执行中被中断，而是不再自动恢复排队执行，已交人工处理。消息 ID 与 feedInterruptedStep
+// 相同，保证同一步骤后续重开（已是 interrupted）不会追加第二条措辞不同的消息。
+// 这里不能走 feedHasMessage：它把 feed 读错误当成“消息已存在”，会让损坏 feed 上的新中断说明
+// 静默丢失且以后无法补写；必须传播读错误，由 loadFromDisk 拒绝本次恢复。
+func (e *Engine) feedQueuedNotResumedStep(st *RunState, step *Step) error {
+	id := "feed-system-step-interrupted-" + step.ID
+	msgs, err := e.feed.Read(st.ID)
+	if err != nil {
+		return fmt.Errorf("read feed before recording interrupted queued step %s: %w", step.ID, err)
+	}
+	for _, m := range msgs {
+		if m.ID == id {
+			return nil
+		}
+	}
+	body := fmt.Sprintf("步骤 %s（成员 %s，类型 %s）重启后不再自动恢复排队执行（原状态 queued），已转为 interrupted 交人工处理；禁止自动重跑工具",
+		step.ID, step.MemberID, step.Kind)
+	return e.feedStepStatus(st, step, 0, "interrupted", body)
+}
+
 // feedAbandon 记录显式放弃等待这一系统事实；保留真实 tombstone 与操作者/原因。
 // Refs 不纳入每次命令新产生的审计事件序号：同一决定（step/tombstone/reason/actor 相同）重放必须
 // 语义完全一致才能幂等；不同 reason/actor 由确定 ID 的判别哈希区分成不同消息。
