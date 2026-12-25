@@ -66,6 +66,11 @@ func WithPublisher(fn func(Projection)) Option {
 	}
 }
 
+// runnerShutdownTimeout 是 Close 等待在飞 Runner goroutine 退出的上限。
+// 不合作的 Runner（不响应 ctx 取消）不能让 Close 无限期阻塞；超时会如实返回错误。
+// 设为包内变量便于测试注入较短上限。
+var runnerShutdownTimeout = 10 * time.Second
+
 // NoopRunner 是仅用于显式测试的占位实现，不会执行任何外部工具，立即返回空成功。
 // 未配置 Runner 时 NewEngine 直接报错，不会静默回退到 NoopRunner。
 type NoopRunner struct{}
@@ -145,6 +150,9 @@ type Engine struct {
 	ext      extRegistration
 
 	closeOnce sync.Once
+	closeErr  error
+	// runnerWG 跟踪 launchStep 启动的在飞 Runner goroutine；Close 停止 loop 后取消并等待它们退出。
+	runnerWG sync.WaitGroup
 
 	// disableAutoResumeQueued 来自 Config.DisableAutoResumeQueued，仅 loadFromDisk 恢复时使用。
 	disableAutoResumeQueued bool
@@ -328,16 +336,43 @@ func (e *Engine) Projection() Projection {
 	return cloneProjection(p)
 }
 
-// Close 停止串行 loop，等待退出后关闭 ScopeManager（不关闭外部传入的 Store）。
+// Close 停止串行 loop，取消并等待所有在飞 Runner goroutine 退出，再关闭 ScopeManager
+// （不关闭外部传入的 Store）。若在飞 Runner 在 runnerShutdownTimeout 内未退出，返回明确超时错误。
+// 多次调用幂等并返回同一结果。
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
+		// 1. 先停 loop 并等待其退出：此后 attempts 不再被 loop 修改，也不会再启动新的 Runner goroutine。
 		close(e.stopCh)
 		<-e.doneCh
+		// 2. 取消所有仍登记在飞步骤的 context（CancelFunc 幂等）。
+		for _, att := range e.attempts {
+			if att != nil && att.cancel != nil {
+				att.cancel()
+			}
+		}
+		// 3. 等待 Runner goroutine 真正结束：不合作 Runner 可能忽略 ctx，有限等待并如实报超时。
+		//    Runner 结束时向已停止的 loop EmitStepEvent 会走 doneCh 分支立即返回，不会阻塞等待。
+		runnersDone := make(chan struct{})
+		go func() {
+			e.runnerWG.Wait()
+			close(runnersDone)
+		}()
+		timer := time.NewTimer(runnerShutdownTimeout)
+		select {
+		case <-runnersDone:
+			timer.Stop()
+		case <-timer.C:
+			e.closeErr = errors.Join(e.closeErr,
+				fmt.Errorf("engine: close: runner goroutines did not exit within %s", runnerShutdownTimeout))
+		}
+		// 4. Runner 结束（或超时已记录）后再关闭 ScopeManager，避免正常关闭路径上还有在飞步骤访问 scope。
 		if e.scopes != nil {
-			_ = e.scopes.Close()
+			if err := e.scopes.Close(); err != nil {
+				e.closeErr = errors.Join(e.closeErr, fmt.Errorf("engine: close scope manager: %w", err))
+			}
 		}
 	})
-	return nil
+	return e.closeErr
 }
 
 func (e *Engine) loop() {

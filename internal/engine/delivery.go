@@ -295,7 +295,10 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	} else {
 		runSpec.ScopeIntentID = ""
 	}
+	// 在启动 goroutine 前登记，Close 等 loop 退出后即可安全 Wait（Add 已全部完成，不会与 Wait 竞态）。
+	e.runnerWG.Add(1)
 	go func(spec StepSpec) {
+		defer e.runnerWG.Done()
 		evSink := func(ev StepEvent) {
 			if ev.StepID == "" {
 				ev.StepID = spec.ID

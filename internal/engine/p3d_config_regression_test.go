@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -456,14 +457,17 @@ func TestDisableAutoResumeQueuedMixedInterruptedReasonIsStable(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(gate) }) }
 	started := make(chan struct{}, 1)
-	runner := &scriptedRunner{}
-	runner.fn = func(call int, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
+	runner := RunnerFunc(func(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
 		if spec.ID == runningID {
 			started <- struct{}{}
-			<-gate
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return StepResult{WriteState: WriteUnknown}, ctx.Err()
+			}
 		}
 		return StepResult{SessionID: spec.BackendSessionID, WriteState: WriteWritten, Delivered: true}, nil
-	}
+	})
 	e, _, runID := startTestEngine(t, st, runner)
 	if _, err := e.Submit(Command{
 		ID: "p3d-mix-submit-running", RunID: runID, Kind: CmdSubmitStep,
@@ -727,14 +731,17 @@ func TestDisableAutoResumeQueuedSyncsQueuedReworkPackageState(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(gate) }) }
 	started := make(chan struct{}, 1)
-	runner1 := &scriptedRunner{}
-	runner1.fn = func(call int, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
+	runner1 := RunnerFunc(func(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
 		if spec.ID == busyID {
 			started <- struct{}{}
-			<-gate
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return StepResult{WriteState: WriteUnknown}, ctx.Err()
+			}
 		}
 		return StepResult{SessionID: spec.BackendSessionID, WriteState: WriteWritten, Delivered: true}, nil
-	}
+	})
 	e1, _, runID := startTestEngine(t, st1, runner1)
 	if _, err := e1.Submit(Command{
 		ID: "p3d-rw-packages", RunID: runID, Kind: CmdSubmitPackages,
