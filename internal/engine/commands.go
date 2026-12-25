@@ -975,14 +975,25 @@ func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
 		return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
 	}
 	// 先持久化 tombstone（store 正式 meta + BarrierStore），再请求取消；全部成功后才改内存状态。
-	if err := e.reserveScopeTombstone(st, step); err != nil {
-		return CommandResult{Accepted: false, Reason: "预留取消 tombstone 失败: " + err.Error()},
-			fmt.Errorf("reserve scope tombstone before cancel: %w", err)
+	// 若同一 IntentID 的 scope 墓碑已是 Cancelling，说明上次取消已越过 RequestCancel 但随后失败；
+	// 此时允许继续完成这次取消：重发 RequestCancel、重写 run 墓碑与持久化都是幂等的，且不会授予任何写入。
+	// 其它阶段仍由 reserveScopeTombstone 按原规则严格判定（启动路径继续拒绝复用 Cancelling 旧 IntentID）。
+	existingTs, hasScope, terr := e.scopes.Tombstone(intentID)
+	if terr != nil {
+		return CommandResult{Accepted: false, Reason: "读取取消预留失败: " + terr.Error()}, terr
+	}
+	if !(hasScope && existingTs.Phase == ScopePhaseCancelling) {
+		if err := e.reserveScopeTombstone(st, step); err != nil {
+			return CommandResult{Accepted: false, Reason: "预留取消 tombstone 失败: " + err.Error()},
+				fmt.Errorf("reserve scope tombstone before cancel: %w", err)
+		}
+		// 重新读取：reserveScopeTombstone 可能刚建立 scope 预留，也可能对无写键步骤返回空操作。
+		if _, hasScope, terr = e.scopes.Tombstone(intentID); terr != nil {
+			return CommandResult{Accepted: false, Reason: "读取取消预留失败: " + terr.Error()}, terr
+		}
 	}
 	// 只读步骤没有写域预留；仍记录并下发取消，只是没有可进入 Cancelling 的 ScopeManager 墓碑。
-	if _, hasScope, err := e.scopes.Tombstone(intentID); err != nil {
-		return CommandResult{Accepted: false, Reason: "读取取消预留失败: " + err.Error()}, err
-	} else if hasScope {
+	if hasScope {
 		if _, err := e.scopes.RequestCancel(intentID); err != nil {
 			return CommandResult{Accepted: false, Reason: "持久化取消请求失败: " + err.Error()},
 				fmt.Errorf("persist cancel request: %w", err)
