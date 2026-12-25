@@ -193,16 +193,22 @@ func TestACPAgentIsPerMember(t *testing.T) {
 	if !ok {
 		t.Fatalf("agents[inst-acp] = %T, want *acpInstanceAgent", agents["inst-acp"])
 	}
-	dCoder := ag.driverFor("coder.c1")
-	dReviewer := ag.driverFor("reviewer.main")
+	dCoder, err := ag.driverFor("coder.c1")
+	if err != nil {
+		t.Fatalf("driverFor(coder.c1): %v", err)
+	}
+	dReviewer, err := ag.driverFor("reviewer.main")
+	if err != nil {
+		t.Fatalf("driverFor(reviewer.main): %v", err)
+	}
 	if dCoder == nil || dReviewer == nil {
 		t.Fatalf("driverFor must lazily create drivers")
 	}
 	if dCoder == dReviewer {
 		t.Fatalf("different members must receive different *acp.Driver pointers (runMu/active/lastCancel are single-value)")
 	}
-	if again := ag.driverFor("coder.c1"); again != dCoder {
-		t.Fatalf("same member must reuse its own driver pointer")
+	if again, err := ag.driverFor("coder.c1"); err != nil || again != dCoder {
+		t.Fatalf("same member must reuse its own driver pointer (err=%v)", err)
 	}
 	wantArgv := []string{bridge}
 	if got := dCoder.CommandLine(); !reflect.DeepEqual(got, wantArgv) {

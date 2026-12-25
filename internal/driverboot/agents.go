@@ -2,7 +2,9 @@ package driverboot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -71,6 +73,13 @@ type acpInstanceAgent struct {
 
 	mu      sync.Mutex
 	drivers map[agent.MemberID]*acp.Driver
+	// closed 由 Close 在 mu 内置 true；此后 driverFor/RunWithFacts 明确拒绝，绝不再新建或运行驱动。
+	closed bool
+
+	// closeOne 是测试接缝：nil 时直接调用 *acp.Driver.Close；仅用于观测逐成员关闭行为。
+	closeOne  func(*acp.Driver) error
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newACPInstanceAgent(inst discovery.Instance, argv []string) *acpInstanceAgent {
@@ -91,21 +100,29 @@ func (a *acpInstanceAgent) Name() string {
 
 // driverFor 为 member 懒创建独立 driver；与 LocalEngine 一致只传 Command，
 // HostPolicy/Approval/RequestApproval 保持零值，不静默扩大 ACP 权限面。
-func (a *acpInstanceAgent) driverFor(member agent.MemberID) *acp.Driver {
+// Close 之后返回明确错误且不新建 driver（closed 与 drivers 同受 mu 保护）。
+func (a *acpInstanceAgent) driverFor(member agent.MemberID) (*acp.Driver, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil, fmt.Errorf("driverboot: ACP 实例 %s（%s）已关闭，拒绝为 member %s 新建/获取驱动", a.inst.ID, a.inst.Label, member)
+	}
 	if d := a.drivers[member]; d != nil {
-		return d
+		return d, nil
 	}
 	d := acp.NewDriver(acp.Config{Command: append([]string(nil), a.argv...)})
 	a.drivers[member] = d
-	return d
+	return d, nil
 }
 
 // RunWithFacts 按成员取独立 driver：先 BindSession(req.SessionID, req.Cwd)（与
 // LocalEngine.startRun 的 resume 绑定一致），Run 后立即取该 driver 的 LastStopFacts。
+// Close 之后入口即被 driverFor 拒绝并返回错误，不创建任何 *acp.Driver、不调用旧 driver。
 func (a *acpInstanceAgent) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- agent.Event) (agent.Result, agent.StopFacts, error) {
-	d := a.driverFor(agent.MemberID(req.MemberID))
+	d, err := a.driverFor(agent.MemberID(req.MemberID))
+	if err != nil {
+		return agent.Result{}, agent.StopFacts{}, err
+	}
 	if req.SessionID != "" {
 		d.BindSession(req.SessionID, req.Cwd)
 	}
@@ -118,4 +135,79 @@ func (a *acpInstanceAgent) RunWithFacts(ctx context.Context, req agent.Request, 
 func (a *acpInstanceAgent) Run(ctx context.Context, req agent.Request, ev chan<- agent.Event) (agent.Result, error) {
 	res, _, err := a.RunWithFacts(ctx, req, ev)
 	return res, err
+}
+
+// Close 先在 mu 内置 closed=true（此后 driverFor/RunWithFacts 明确拒绝且不新建驱动），再快照并关闭
+// 该实例下所有按成员懒创建的 *acp.Driver，汇总各 driver 的错误。重复或并发调用安全且最多执行一次
+// （sync.Once 已执行后的重复 Close 直接返回首次汇总错误）；nil 接收者安全返回 nil。
+// 生产装配由 Engine.Close 取消并等待在飞 runner 退出后再调用本函数；若绕过该顺序在 Run 进行中并发
+// Close，已开始 Run 的 driver 会被 Close 拆除活动会话，而新的 Run 入口一律被 closed 拒绝。
+func (a *acpInstanceAgent) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		members := make([]agent.MemberID, 0, len(a.drivers))
+		for member, d := range a.drivers {
+			if d != nil {
+				members = append(members, member)
+			}
+		}
+		sort.Slice(members, func(i, j int) bool { return members[i] < members[j] })
+		drivers := make([]*acp.Driver, len(members))
+		for i, member := range members {
+			drivers[i] = a.drivers[member]
+		}
+		a.mu.Unlock()
+
+		var errs []error
+		for i, member := range members {
+			closeOne := a.closeOne
+			if closeOne == nil {
+				closeOne = func(d *acp.Driver) error { return d.Close() }
+			}
+			if err := closeOne(drivers[i]); err != nil {
+				errs = append(errs, fmt.Errorf("driverboot: 关闭 ACP 驱动失败（实例=%s member=%s）: %w", a.inst.ID, member, err))
+			}
+		}
+		a.closeErr = errors.Join(errs...)
+	})
+	return a.closeErr
+}
+
+// closer 是可由 CloseAgents 回收的 Agent 关闭能力；当前只有按成员持有 *acp.Driver 的
+// acpInstanceAgent 实现。dsh.Driver 等没有 Close 的 Agent 被跳过，不臆造关闭语义。
+// 外部 Agent 若实现 Close() error，须自行保证幂等/并发安全：每次 CloseAgents 调用都会调用其 Close。
+type closer interface {
+	Close() error
+}
+
+// CloseAgents 遍历 agents，对实现 Close() error 的 Agent（ACP 实例包装）关闭其所有按成员创建的
+// *acp.Driver 并汇总错误（errors.Join）；nil map/值安全。内置 acpInstanceAgent 的关闭幂等且并发安全；
+// 外部实现 Close() error 的 Agent 须自行幂等——每次调用 CloseAgents 都会调用其 Close。
+// 没有 Close 的 Agent（dsh 及普通 Agent）被跳过，不臆造关闭语义。
+// 调用方须先停止 Engine 的 loop（Engine.Close），再调用本函数，确保没有新的 Run 正在创建驱动。
+func CloseAgents(agents map[string]agent.Agent) error {
+	ids := make([]string, 0, len(agents))
+	for id := range agents {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var errs []error
+	for _, id := range ids {
+		ag := agents[id]
+		if ag == nil {
+			continue
+		}
+		c, ok := ag.(closer)
+		if !ok {
+			continue
+		}
+		if err := c.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("driverboot: 关闭 agent %s 失败: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
