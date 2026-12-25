@@ -1550,9 +1550,13 @@ func TestManualApproveRequiresEvidenceAndRecordsManualOnly(t *testing.T) {
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 		t.Fatalf("AwaitingAcceptance 后不得再发 approval 卡: %v", cardIDs(p.Cards))
 	}
-	// 如果 review 卡存在，也不能出现任何 enabled 的审批动作。
-	if len(reviewAfter.Actions) != 0 {
-		t.Fatalf("review 卡始终只读: %+v", reviewAfter.Actions)
+	// review 卡只能声明 P4d 的非危险 retry 动作；此处没有未消耗的可重试打回，必须 disabled + 真实原因，
+	// 不得出现 enabled 的审批/合并/重试动作。
+	if len(reviewAfter.Actions) != 1 || reviewAfter.Actions[0].Action != CardActionRetry ||
+		reviewAfter.Actions[0].CommandKind != CmdRetryRework || reviewAfter.Actions[0].Label != "重试打回" ||
+		reviewAfter.Actions[0].Dangerous || reviewAfter.Actions[0].Enabled ||
+		!strings.Contains(reviewAfter.Actions[0].Reason, "当前没有未消耗的可重试打回") {
+		t.Fatalf("manual.approve 后 review 卡只能保留 disabled retry 动作: %+v", reviewAfter.Actions)
 	}
 	assertCardsClaimsP4b(t, p.Cards)
 

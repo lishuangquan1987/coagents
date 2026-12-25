@@ -18,7 +18,7 @@ import (
 const (
 	// CardKindQuestion 是待回答、已回答或已过期的问题卡；P4b 起 pending 卡可声明 answer 动作。
 	CardKindQuestion = "question"
-	// CardKindReview 是审阅证据与分片进度的只读展示卡。
+	// CardKindReview 是审阅证据与分片进度的展示卡；P4d 起可声明唯一 retry 动作（rework.retry）。
 	CardKindReview = "review"
 	// CardKindApproval 是 work=manual 下待人工复核候选卡；P4c-2 起可声明唯一 approve 动作（manual.approve）。
 	CardKindApproval = "approval"
@@ -38,6 +38,9 @@ const (
 	CardActionApprove = "approve"
 	// CardActionMerge 是合并卡“确认合并”的动作名；CommandKind 为 CmdPackageMerge（危险动作）。
 	CardActionMerge = "merge"
+	// CardActionRetry 是审阅卡“重试打回”的动作名；CommandKind 为 CmdRetryRework（非危险动作），
+	// 仅当打回未发生代码写入且未消耗额度时启用，复用既有 cmdRetryRework。
+	CardActionRetry = "retry"
 )
 
 // 问题请求状态：P4a 只产生 pending；新批次到来时旧 pending 标 superseded，不删除历史。
@@ -67,7 +70,7 @@ type Card struct {
 	Merge     *MergeCardData    `json:"merge,omitempty"`
 	Abandon   *AbandonCardData  `json:"abandon,omitempty"`
 	// Actions 只声明当前切片真实有 handler 的动作：question=answer、abandon=abandon、approval=approve、
-	// merge=merge；review 仍恒为空（无 handler）。disabled 动作必须带真实 Reason，绝不放 enabled 的占位动作。
+	// merge=merge、review=retry（P4d 复用 rework.retry）。disabled 动作必须带真实 Reason，绝不放 enabled 的占位动作。
 	Actions []CardAction `json:"actions,omitempty"`
 }
 
@@ -455,9 +458,12 @@ func reviewCardVerdict(pkg *PackageState, gate GateProgress) string {
 }
 
 func buildReviewCard(st *RunState, sess *SessionState, pkg *PackageState, gate GateProgress, hasGate bool) (Card, bool) {
-	// 只有真实内存闸门/durable 结论/审阅问题/已批准候选才发 review 卡；仅有 ReviewCandidateSHA
+	// 真实内存闸门/durable 结论/审阅问题/已批准候选才发 review 卡；仅有 ReviewCandidateSHA
 	// （例如闸门初始化失败或重启后只剩候选）不是审阅结论，不得伪装成「审阅结果」卡。
-	if !hasGate && !pkg.ReviewPassed && len(pkg.LastIssues) == 0 && pkg.ApprovedSHA == "" {
+	// P4d 起，未消耗的可重试打回或排队/进行中的打回也需要 review 卡作为唯一 retry 动作的宿主；
+	// 这类「仅 retry 宿主」卡没有审阅证据时仍保守为 verdict=unknown/Gate.Known=false，不伪造 pass/进度。
+	hasReviewEvidence := pkg.ReviewPassed || len(pkg.LastIssues) > 0 || pkg.ApprovedSHA != ""
+	if !hasGate && !hasReviewEvidence && !pkg.RetryableRework && pkg.PendingRework == nil {
 		return Card{}, false
 	}
 	artifact := pkg.ApprovedSHA
@@ -467,11 +473,29 @@ func buildReviewCard(st *RunState, sess *SessionState, pkg *PackageState, gate G
 	verdict := reviewCardVerdict(pkg, gate)
 	var summary string
 	if !gate.Known {
-		// 分片裁定已丢失：pkg.Reason 只能作为上次裁定的历史文案，不能把旧分片级「未收齐/缺失」
-		// 当作当前进度；明确加前缀（无 durable 摘要时直接用 Gate 的未知原因）。
-		if pkg.Reason != "" {
+		// 分片裁定已丢失：pkg.Reason 不一定是审阅裁定（打回未写入/派生失败等轮次状态也会写它）。
+		// 只有 durable 审阅证据存在且当前不是 retry 宿主状态时，才把 pkg.Reason 当作「上次裁定」并加前缀；
+		// 无审阅证据时只用 Gate 的未知原因，不能把打回文案冒充审阅结论或伪造 pass/收齐进度。
+		switch {
+		case !hasReviewEvidence:
+			summary = gate.Reason
+			if summary == "" {
+				summary = "尚无审阅证据（分片进度未知）；仅展示打回 retry 状态，不声称审查通过或已收齐"
+			}
+		case pkg.RetryableRework || pkg.PendingRework != nil:
+			switch {
+			case pkg.ReviewPassed:
+				summary = "上次裁定（分片进度已丢失）：审查通过"
+			case len(pkg.LastIssues) > 0:
+				summary = "上次裁定（分片进度已丢失）：审查未通过（durable issues 见下）"
+			case pkg.ApprovedSHA != "":
+				summary = "已记录批准候选（分片进度已丢失）：当前不能展示收齐进度"
+			default:
+				summary = gate.Reason
+			}
+		case pkg.Reason != "":
 			summary = "上次裁定（分片进度已丢失）：" + pkg.Reason
-		} else {
+		default:
 			summary = gate.Reason
 		}
 	} else {
@@ -518,7 +542,110 @@ func buildReviewCard(st *RunState, sess *SessionState, pkg *PackageState, gate G
 	if !gate.Known {
 		card.Reason = gate.Reason
 	}
+	// 每张 review 卡都声明唯一 retry 动作：enabled 只取决于本地可重试判据，disabled 时保留并给出真实原因；
+	// 该动作非危险（不二次确认），复用既有 cmdRetryRework，不新增语义。
+	enabled, claimReason := retryReworkClaim(st, sess, pkg)
+	card.Actions = []CardAction{{
+		Action: CardActionRetry, Label: "重试打回", CommandKind: CmdRetryRework,
+		Enabled: enabled, Reason: claimReason, Dangerous: false,
+	}}
 	return card, true
+}
+
+// retryReworkRunGateReason 返回 run 级准入硬闸门的真实原因（空串表示通过）：
+// scheduler.canAdmit 对 st.Finished 恒拒所有步骤，对 st.NeedsHuman 恒拒 rework 步骤；若不先拦，
+// rework.retry 会 Accepted=true 派出一个永远无法准入的死队列步骤（run.finish/部分 needs-human 转换并不会清 RetryableRework）。
+func retryReworkRunGateReason(st *RunState) string {
+	if st == nil {
+		return "运行状态缺失，不能重试打回"
+	}
+	if st.Finished {
+		return "run 已结束（finished），不再派打回/重试"
+	}
+	if st.NeedsHuman {
+		why := strings.TrimSpace(st.Reason)
+		if why == "" {
+			why = "未记录原因"
+		}
+		return fmt.Sprintf("run 处于 needs-human（原因：%s），不能自动派写者/重试打回；请先人工处理", why)
+	}
+	return ""
+}
+
+// retryReworkPackageGateReason 返回包状态硬闸门的原因（空串表示可重试状态）：
+// P4d 唯一正常可重试点是 settlePendingReworkAfterNoWrite 设置的 PkgPending + RetryableRework=true +
+// PendingRework==nil + ReviewPassed=false；passed/awaiting-acceptance/needs-human/reviewing/awaiting-review 等
+// 状态或 durable ReviewPassed=true 都不能再派打回。PendingDigest/PendingCandidateSHA/PendingManualOnly 不参与
+// 本闸门：ManualOnly pending 后到 blocker、自动打回 WriteNone 的合法恢复路径会保留这些字段且包处 PkgPending，
+// 若禁用会误禁唯一恢复入口；retry 真实产出新 HEAD 时 invalidateReviewCandidateForNewHead 会清 pending 字段，
+// 而旧 pending 在 blocker 下本就不可 merge/approve，不构成 retry 禁忌。
+func retryReworkPackageGateReason(pkg *PackageState) string {
+	if pkg == nil {
+		return "工作包状态缺失，不能重试打回"
+	}
+	switch pkg.Status {
+	case PkgPublished:
+		return "工作包已发布（published，只读），不再提供重试打回"
+	case PkgDone:
+		return "工作包已结束（done），不再提供重试打回"
+	case PkgPending:
+	default:
+		return fmt.Sprintf("工作包当前状态 %q 不是可重试打回的 pending（仅打回未发生代码写入后结算的 pending+RetryableRework 可重试；passed/awaiting-acceptance/needs-human/reviewing/awaiting-review 等均不可）", pkg.Status)
+	}
+	if pkg.ReviewPassed {
+		return "工作包已审查通过（ReviewPassed=true），不再提供重试打回；请走审查通过后的合并/验收流程"
+	}
+	return ""
+}
+
+// retryReworkClaim 是 P4d rework.retry 卡片动作的唯一共享本地判据（卡片 claims 与 cmdRetryRework 的准入前提一致）：
+// 仅当 run 未结束/未 needs-human、仍存在未消耗的可重试打回、没有排队/进行中的打回、工作包未发布/结束且
+// 处于唯一可重试的 Pending 状态、ReviewPassed=false、打回成员绑定可解析且未锁、
+// 且未用满自动打回额度时 Enabled=true。它只读内存状态、不执行 Git，也不改变 handler 的失败归约语义
+// （例如直接 API 在成员锁下仍按既有路径失败并归约 needs-human）；disabled 时给出真实原因，绝不 enabled 后空操作。
+// 额度与 startReworkAttempt 完全同条件：下一次打回是 ReworkRounds+1，达到上限即不能再派（MaxRounds<=0 同样无额度）。
+// 优先级：run 级 Finished/NeedsHuman → Published/Done → PendingRework → !RetryableRework → 其它包状态/ReviewPassed →
+// 成员绑定/锁 → 额度。Published/Done 保持在 PendingRework/!Retryable 之前，PendingRework 保持在 !Retryable 之前
+// （既有原因稳定）；run 级硬闸门最先给出终止/需人工的真实原因。Pending* 登记字段不参与判定（见上）。
+func retryReworkClaim(st *RunState, sess *SessionState, pkg *PackageState) (bool, string) {
+	if pkg == nil {
+		return false, "工作包状态缺失，不能重试打回"
+	}
+	if st == nil {
+		return false, "运行状态缺失，不能重试打回"
+	}
+	if why := retryReworkRunGateReason(st); why != "" {
+		return false, why
+	}
+	// Published/Done 先于 PendingRework/!Retryable 返回（保持既有 published-priority 原因）。
+	if pkg.Status == PkgPublished || pkg.Status == PkgDone {
+		return false, retryReworkPackageGateReason(pkg)
+	}
+	if pkg.PendingRework != nil {
+		return false, fmt.Sprintf("打回步骤 %s 正在排队/进行中，等待当前打回结算后再重试", pkg.PendingRework.StepID)
+	}
+	if !pkg.RetryableRework {
+		return false, "当前没有未消耗的可重试打回（仅当打回未发生代码写入且未消耗额度时可重试）"
+	}
+	// !RetryableRework 之后才检查其它状态：正常 pass 等非可重试状态仍保留旧的「当前没有未消耗…」原因。
+	if why := retryReworkPackageGateReason(pkg); why != "" {
+		return false, why
+	}
+	mb, _, err := frozenMember(sess, pkg.Assignee)
+	if err != nil {
+		return false, fmt.Sprintf("无法解析打回成员 %s 的冻结绑定：%v", pkg.Assignee, err)
+	}
+	if mb.Locked {
+		lockReason := strings.TrimSpace(mb.LockReason)
+		if lockReason == "" {
+			lockReason = "成员存在未证实停止锁"
+		}
+		return false, fmt.Sprintf("打回成员 %s 已被未证实停止锁住：%s；请先处理停止证据/成员锁", pkg.Assignee, lockReason)
+	}
+	if pkg.ReworkRounds >= st.MaxRounds {
+		return false, fmt.Sprintf("已用满 %d 次自动打回额度（当前 ReworkRounds=%d，下一次打回为第 %d 次，超过上限），不能重试打回；需人工处理或调整额度", st.MaxRounds, pkg.ReworkRounds, pkg.ReworkRounds+1)
+	}
+	return true, ""
 }
 
 // reviewIssuesForCard 只展示与当前审阅状态一致的 issues：

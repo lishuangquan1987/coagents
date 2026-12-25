@@ -242,7 +242,8 @@ const (
 	CmdFinishRun = "run.finish"
 	// CmdSubmitStep 提交一个单步执行请求。
 	CmdSubmitStep = "step.submit"
-	// CmdRetryRework 在未消耗打回额度（确认未写代码）且可重试时显式重派打回。
+	// CmdRetryRework 在未消耗打回额度（确认未写代码）且可重试时显式重派打回；P4d 卡片 retry 复用本命令，
+	// Command.RunID 为权威绑定（无 active 回退），payload.RunID 可空但非空须一致。
 	CmdRetryRework = "rework.retry"
 	// CmdSubmitPackages 提交一批工作包进入调度队列。
 	CmdSubmitPackages = "packages.submit"
@@ -352,7 +353,8 @@ type (
 		Owns             []string
 	}
 
-	// ReworkRetryPayload 在确认未发生写入且未消耗轮次后显式重试打回。
+	// ReworkRetryPayload 在确认未发生写入且未消耗轮次后显式重试打回；RunID 可选但非空必须等于 Command.RunID，
+	// PackageID 必填且必须存在于该 run。无 json tag，encoding/json 对 runId/packageId 大小写不敏感匹配。
 	ReworkRetryPayload struct {
 		RunID     string
 		PackageID string

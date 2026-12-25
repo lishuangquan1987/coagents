@@ -1096,15 +1096,46 @@ func (e *Engine) cmdResumeStep(cmd Command) (CommandResult, error) {
 func (e *Engine) cmdRetryRework(cmd Command) (CommandResult, error) {
 	var p ReworkRetryPayload
 	if err := decodePayload(cmd, &p); err != nil {
-		return CommandResult{Accepted: false}, err
+		return CommandResult{Accepted: false, Status: "rejected", Reason: "rework.retry payload 解析失败: " + err.Error()}, err
 	}
-	st := e.findRun(cmd.RunID, p.RunID)
-	if st == nil || st.Packages[p.PackageID] == nil {
-		return CommandResult{Accepted: false}, fmt.Errorf("%w: package %s", ErrNotFound, p.PackageID)
+	base := CommandResult{Accepted: false, Status: "rejected"}
+	// P4d 严格绑定 Command.RunID（卡片动作以 RunID 为权威，无 active run 回退）；payload.RunID 可选，
+	// 非空必须等于 Command.RunID。参数/绑定拒绝不改变状态、不写 feed、不缓存（ErrBadCommand 不落 ledger）。
+	if strings.TrimSpace(cmd.RunID) == "" {
+		return rejectManualAction(base, nil, "rework.retry 必须携带非空 Command.RunID，拒绝回落 active run")
+	}
+	base.RunID = cmd.RunID
+	if p.RunID != "" && p.RunID != cmd.RunID {
+		return rejectManualAction(base, ErrCandidateMismatch, "payload.runId=%q 与 Command.RunID=%q 不一致：Command.RunID 才是权威绑定，拒绝", p.RunID, cmd.RunID)
+	}
+	st := e.runs[cmd.RunID]
+	if st == nil {
+		return rejectManualAction(base, ErrNotFound, "找不到 run %s，拒绝重试打回", cmd.RunID)
+	}
+	base.SessionID = st.SessionID
+	if strings.TrimSpace(p.PackageID) == "" {
+		return rejectManualAction(base, nil, "rework.retry 必须携带非空 packageId，拒绝重试打回")
+	}
+	if st.Packages[p.PackageID] == nil {
+		return rejectManualAction(base, ErrNotFound, "找不到 run %s 的工作包 %s，拒绝重试打回", st.ID, p.PackageID)
 	}
 	pkg := st.Packages[p.PackageID]
+	// 既有可重试状态检查与失败语义保持不变（失败结果按原样缓存，同 ID 重放仍 Duplicate）：
+	// 成员锁/额度等卡片 claim 只负责禁用按钮；直接 API 仍由 startReworkAttempt 失败并归约 needs-human + feed。
 	if !pkg.RetryableRework || pkg.PendingRework != nil {
 		return CommandResult{Accepted: false, Reason: "该包当前没有未消耗的打回可重试"}, errors.New("package is not in retryable unconsumed rework state")
+	}
+	// P4d-1 I-1：保留上面「非 retryable / PendingRework 非空」的既有缓存失败分支后，在调用 startReworkAttempt
+	// 或任何状态变更之前，再检查与 retryReworkClaim 相同的 run/包硬闸门。scheduler.canAdmit 对 st.Finished 恒拒、
+	// 对 st.NeedsHuman 的 rework 步骤恒拒，且 passed/awaiting-acceptance/needs-human 等非 Pending 状态或
+	// ReviewPassed=true 都不能重试；不拦会 Accepted=true 派出永不准入的死队列。命中时 rejected + ErrBadCommand
+	// （不缓存）、零状态/版本/feed/ledger 改动；成员锁/额度仍留给 startReworkAttempt 的既有失败归约。
+	// PendingDigest/PendingCandidateSHA/PendingManualOnly 不参与闸门（ManualOnly pending 后到 blocker 的合法恢复）。
+	if why := retryReworkRunGateReason(st); why != "" {
+		return rejectManualAction(base, nil, "%s", why)
+	}
+	if why := retryReworkPackageGateReason(pkg); why != "" {
+		return rejectManualAction(base, nil, "%s", why)
 	}
 	pkg.RetryableRework = false
 	step, err := e.startReworkAttempt(st, pkg, pkg.ReviewMember, pkg.LastIssues)

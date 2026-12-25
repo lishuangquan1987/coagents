@@ -36,7 +36,7 @@ type ManualApprovePayload struct {
 	Actor        string `json:"actor"`
 }
 
-// rejectManualAction 统一生成 P4c 手工人动作的确定性拒绝/needs-human 结果：Accepted=false，Reason 给出真实原因，
+// rejectManualAction 统一生成 P4c/P4d 人工动作的确定性拒绝/needs-human 结果：Accepted=false，Reason 给出真实原因，
 // 错误包装 ErrBadCommand，使 handleCommand 不把本次失败永久缓存进 ledger（阻塞/冲突/待验收状态可在修复后重试，
 // 同 ID 重试应重新校验而不是永远得到旧的拒绝结果）。
 func rejectManualAction(res CommandResult, cause error, format string, args ...any) (CommandResult, error) {

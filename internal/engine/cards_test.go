@@ -138,13 +138,15 @@ func cardIDs(cards []Card) []string {
 	return out
 }
 
-// assertCardsClaimsP4b 固化 P4b/P4c 的卡片 claims 承诺（保留函数名以最小化调用点改动）：
+// assertCardsClaimsP4b 固化 P4b/P4c/P4d 的卡片 claims 承诺（保留函数名以最小化调用点改动）：
 //   - question：只有 pending 才声明 answer 动作；可答 ⇔ CanAnswer=true 且唯一 answer 动作 enabled；
 //     pending 不可答 → CanAnswer=false + AnswerReason 非空 + 唯一 disabled answer 动作（Reason 一致）；
 //     answered/superseded → CanAnswer=false + AnswerReason 非空 + Actions 为空，绝不提供再次回答入口。
 //   - abandon：只有真实取消且墓碑仍 cancelling、未放弃、停止未证实的等待步骤才 enabled（危险动作）；
 //     其余一律 disabled + 真实 Reason；已 Abandoned/StopProven 绝不 enabled。
-//   - review 仍恒无 action（只读）；approval 唯一危险 approve（manual.approve）；merge 唯一危险 merge（package.merge）。
+//   - review：P4d 起每张 review 卡恰好声明唯一非危险 retry 动作（rework.retry/「重试打回」）；disabled 给真实 Reason，
+//     enabled 绝不能出现在已通过/完整通过的审阅上（仅未消耗打回且无排队打回、成员未锁、额度未满时由 claim 启用）。
+//   - approval 唯一危险 approve（manual.approve）；merge 唯一危险 merge（package.merge）。
 //     enabled 动作必须无 Reason，disabled 动作必须有真实 Reason；已发布/无 pending/blocker/完整通过等绝不 enabled。
 func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 	t.Helper()
@@ -173,8 +175,12 @@ func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 				if a.CommandKind != CmdPackageMerge || a.Label != "确认合并" || !a.Dangerous {
 					t.Fatalf("P4c merge 动作必须是 dangerous 的 package.merge/「确认合并」: %+v", a)
 				}
+			case CardActionRetry:
+				if a.CommandKind != CmdRetryRework || a.Label != "重试打回" || a.Dangerous {
+					t.Fatalf("P4d retry 动作必须是非危险的 rework.retry/「重试打回」: %+v", a)
+				}
 			default:
-				t.Fatalf("P4b/P4c 卡片 %s 声明了未知/未接线动作 %q: %+v", c.ID, a.Action, a)
+				t.Fatalf("P4b/P4c/P4d 卡片 %s 声明了未知/未接线动作 %q: %+v", c.ID, a.Action, a)
 			}
 			if a.CommandKind == "" || a.Label == "" {
 				t.Fatalf("P4b/P4c 卡片 %s 的动作 %q 缺少 CommandKind/Label: %+v", c.ID, a.Action, a)
@@ -252,8 +258,26 @@ func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 				}
 			}
 		case CardKindReview:
-			if len(c.Actions) != 0 {
-				t.Fatalf("review 卡 %s 只读，不得声明任何动作: %+v", c.ID, c.Actions)
+			if c.Review == nil {
+				t.Fatalf("review 卡 %s 缺少 Review 详情", c.ID)
+			}
+			// 每张 review 卡恰好声明唯一 retry 动作（disabled 也保留并给真实 Reason），不因展示审阅结论而启用。
+			if len(c.Actions) != 1 {
+				t.Fatalf("review 卡 %s 必须恰好声明一个 retry 动作: %+v", c.ID, c.Actions)
+			}
+			a := c.Actions[0]
+			if a.Action != CardActionRetry || a.CommandKind != CmdRetryRework || a.Label != "重试打回" || a.Dangerous {
+				t.Fatalf("review 卡 %s 的 retry 动作声明不符（必须非危险 rework.retry/「重试打回」）: %+v", c.ID, a)
+			}
+			if a.Enabled {
+				if c.Review.ReviewPassed || c.Review.Verdict == "pass" || c.Status == "pass" {
+					t.Fatalf("已通过/完整通过的 review 卡 %s 不得 enable retry: review=%+v action=%+v", c.ID, c.Review, a)
+				}
+				if c.Review.Gate.Known && c.Review.Gate.Complete && c.Review.Gate.Approved {
+					t.Fatalf("完整通过 gate 的 review 卡 %s 不得 enable retry: %+v", c.ID, c.Review.Gate)
+				}
+			} else if strings.TrimSpace(a.Reason) == "" {
+				t.Fatalf("disabled retry 的 review 卡 %s 必须给出真实 Reason: %+v", c.ID, a)
 			}
 		case CardKindApproval:
 			markManualCard(c)
