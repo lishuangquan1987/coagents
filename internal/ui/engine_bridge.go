@@ -17,6 +17,7 @@ import (
 	"coagents/internal/agent/calibration"
 	"coagents/internal/agent/discovery"
 	"coagents/internal/agent/dsh"
+	"coagents/internal/driverboot"
 	"coagents/internal/driverinstall"
 	"coagents/internal/engine"
 	"coagents/internal/roles"
@@ -91,7 +92,9 @@ type LocalEngine struct {
 	seq        int
 	batch      *scanBatch
 	acpDrivers map[string]*acp.Driver
-	certs      map[string]*calibration.Manifest
+	// boot 是与未来 Engine 共用的驱动 bootstrap（证书/入口匹配、权限 preset、ACP argv、探测）；
+	// 本层只保留 UI 专属的驱动对象缓存、投影转换与归档。Boot 构造后不可变，无需 e.mu。
+	boot *driverboot.Boot
 	// gate 是每次真实驱动轮次前注入 Request 的写域准入门；nil 时 startRun fail-closed 拒绝启动。
 	gate    agent.AdmitGate
 	gateErr error
@@ -126,22 +129,15 @@ type LocalEngine struct {
 
 // NewLocalEngine 构造共享的本地 M1 服务；在 Start() 后按 AutoScan 后台执行首次只读扫描。
 func NewLocalEngine(opts LocalEngineOptions) *LocalEngine {
-	globalDir := opts.GlobalDir
-	if globalDir == "" {
-		if d, err := discovery.GlobalDir(); err == nil {
-			globalDir = d
-		} else {
-			globalDir = filepath.Join(os.TempDir(), ".coagents")
-		}
-	}
-	driverRoot := opts.DriverRoot
-	if driverRoot == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			base = os.TempDir()
-		}
-		driverRoot = filepath.Join(base, "Coagents", "drivers")
-	}
+	boot := driverboot.New(driverboot.Options{
+		GlobalDir:       opts.GlobalDir,
+		DriverRoot:      opts.DriverRoot,
+		PermissionModes: opts.PermissionModes,
+		Manifests:       opts.Manifests,
+		ManifestDir:     opts.ManifestDir,
+	})
+	globalDir := boot.GlobalDir()
+	driverRoot := boot.DriverRoot()
 	if opts.PermissionModes == nil {
 		opts.PermissionModes = map[string]string{}
 	}
@@ -150,9 +146,9 @@ func NewLocalEngine(opts LocalEngineOptions) *LocalEngine {
 		opts:            opts,
 		globalDir:       globalDir,
 		driverRoot:      driverRoot,
+		boot:            boot,
 		sessions:        map[string]*localSession{},
 		acpDrivers:      map[string]*acp.Driver{},
-		certs:           loadCalibrationManifests(opts.Manifests, opts.ManifestDir, globalDir),
 		archiveSeq:      map[string]uint64{},
 		archiveWritten:  map[string]uint64{},
 		runClocks:       map[string]runArchiveClock{},
@@ -199,208 +195,28 @@ func (e *LocalEngine) Start() {
 }
 
 func (e *LocalEngine) newScannerLocked(cands []discovery.Candidate) *discovery.Scanner {
-	prober := e.opts.Prober
-	if prober == nil {
-		prober = discovery.ProberFunc(e.probeCandidate)
-	}
-	certs := make(map[string]*calibration.Manifest, len(e.certs))
-	for k, m := range e.certs {
-		certs[k] = m
-	}
-	return discovery.NewScanner(discovery.Options{
-		GlobalDir:  e.globalDir,
-		Candidates: cands,
-		Prober:     prober,
-		Certs:      certs,
-	})
-}
-
-// loadCalibrationManifests 只读取已存在且通过 CertifiedAvailable() 的 manifest.json，绝不生成或伪造证书。
-func loadCalibrationManifests(explicit map[string]*calibration.Manifest, manifestDir, globalDir string) map[string]*calibration.Manifest {
-	out := map[string]*calibration.Manifest{}
-	add := func(key string, m *calibration.Manifest) {
-		if m == nil || m.CertifiedAvailable() != nil {
-			return
-		}
-		if key == "" {
-			key = normalizeCertDriverID(m)
-		}
-		if key != "" {
-			out[key] = m
-		}
-	}
-	for k, m := range explicit {
-		add(k, m)
-	}
-
-	dirs := []string{}
-	if manifestDir != "" {
-		dirs = append(dirs, manifestDir)
-	}
-	if globalDir != "" {
-		dirs = append(dirs, filepath.Join(globalDir, "calibration"))
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		homeCal := filepath.Join(home, ".coagents", "calibration")
-		dup := false
-		for _, d := range dirs {
-			if filepath.Clean(d) == filepath.Clean(homeCal) {
-				dup = true
-			}
-		}
-		if !dup {
-			dirs = append(dirs, homeCal)
-		}
-	}
-
-	seenFile := map[string]bool{}
-	for _, root := range dirs {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		// 支持两种布局：calibration/manifest.json（扁平）与 calibration/<driver>/manifest.json（子目录）。
-		candidates := []string{filepath.Join(root, "manifest.json")}
-		for _, ent := range entries {
-			if ent.IsDir() {
-				candidates = append(candidates, filepath.Join(root, ent.Name(), "manifest.json"))
-			}
-		}
-		for _, file := range candidates {
-			abs, _ := filepath.Abs(file)
-			if seenFile[abs] {
-				continue
-			}
-			seenFile[abs] = true
-			b, err := os.ReadFile(file)
-			if err != nil {
-				continue
-			}
-			var m calibration.Manifest
-			if err := json.Unmarshal(b, &m); err != nil {
-				continue
-			}
-			add("", &m)
-		}
-	}
-	return out
-}
-
-func normalizeCertDriverID(m *calibration.Manifest) string {
-	switch m.Driver {
-	case "dsh", "dsh-native", "deepseek-harness":
-		return dsh.Name
-	case "claude", "acp-claude":
-		return "acp-claude"
-	case "codex", "acp-codex":
-		return "acp-codex"
-	case "reasonix", "acp-reasonix":
-		return "acp-reasonix"
-	}
-	return m.Driver
-}
-
-func (e *LocalEngine) certForDriverLocked(driverID, entryPath string) *calibration.Manifest {
-	m := e.certs[driverID]
-	if m == nil {
-		return nil
-	}
-	if len(m.EntryArgv) == 0 || m.EntryArgv[0] == "" {
-		return nil
-	}
-	// 只把与目标入口路径一致的证书传给驱动；其他入口的证书绝不冒用。
-	if entryPath != "" && !sameFilePath(m.EntryArgv[0], entryPath) {
-		return nil
-	}
-	return m
-}
-
-func sameFilePath(a, b string) bool {
-	ra, ea := filepath.Abs(a)
-	rb, eb := filepath.Abs(b)
-	if ea != nil || eb != nil {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-	}
-	return strings.EqualFold(filepath.Clean(ra), filepath.Clean(rb))
-}
-
-// probeCandidate 对单个候选做只读版本/入口探测，绝不启动模型任务或读取凭据。
-func (e *LocalEngine) probeCandidate(ctx context.Context, vendor, driverID, path string) (agent.ProbeResult, error) {
-	if vendor == "dsh" || driverID == dsh.Name {
-		e.mu.Lock()
-		cert := e.certForDriverLocked(dsh.Name, path)
-		pm := e.dshPermissionModesLocked(cert)
-		e.mu.Unlock()
-		d := dsh.NewDriver(dsh.Config{EntryPath: path, PermissionModes: pm, VerifiedManifest: cert})
-		return d.Probe(ctx, agent.ProbeRequest{Path: path})
-	}
-	// ACP 系：先确认厂商 CLI 可执行与版本，再确认所需 ACP 桥接是否在本机存在。
-	cliProbe := exec.CommandContext(ctx, path, "--version")
-	out, err := cliProbe.Output()
-	res := agent.ProbeResult{Path: path}
-	if err != nil {
-		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-			res.Status = agent.AgentUninstalled
-			res.Err = err.Error()
-			return res, nil
-		}
-		res.Found = true
-		res.Status = agent.AgentBroken
-		res.Err = err.Error()
-		return res, nil
-	}
-	res.Found = true
-	res.Version = strings.TrimSpace(string(out))
-	bridgeName := bridgeExecutableForVendor(vendor)
-	bridgePath, lookErr := exec.LookPath(bridgeName)
-	cliEntry := agent.EntryInfo{Kind: "cli", Version: res.Version, Exec: path, Required: false, Compatible: true}
-	if lookErr != nil {
-		res.RuntimeOK = false
-		res.Status = agent.AgentPendingDriver
-		res.Entries = []agent.EntryInfo{
-			cliEntry,
-			{Kind: "acp", Exec: bridgeName, Required: true, Compatible: false, Missing: []string{bridgeName + " ACP bridge"}},
-		}
-		res.Err = "missing acp bridge: " + bridgeName
-		return res, nil
-	}
-	// 找到桥接也只证明程序存在；未经真实模型校准证书时不标 available。
-	res.RuntimeOK = true
-	res.HandshakeOK = false
-	res.Status = agent.AgentPendingDriver
-	res.Entries = []agent.EntryInfo{
-		cliEntry,
-		{Kind: "acp", Version: bridgeProbeVersion(ctx, bridgePath), Exec: bridgePath, Required: true, Compatible: true},
-	}
-	res.Err = "已找到 ACP 桥接，尚未通过真实模型校准证书验证"
-	return res, nil
-}
-
-func bridgeExecutableForVendor(vendor string) string {
-	switch vendor {
-	case "claude":
-		return "claude-agent-acp"
-	case "codex":
-		return "codex-acp"
-	default:
-		return vendor + "-acp"
-	}
-}
-
-func bridgeProbeVersion(ctx context.Context, path string) string {
-	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(vctx, path, "--version").CombinedOutput()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+	return e.boot.Scanner(cands, e.opts.Prober)
 }
 
 func fromDiscoveryInstances(in []discovery.Instance) []DriverInstance {
 	out := make([]DriverInstance, 0, len(in))
 	for _, i := range in {
 		out = append(out, DriverInstance{
+			ID: i.ID, Vendor: i.Vendor, DriverID: i.DriverID, Label: i.Label,
+			Path: i.Path, Version: i.Version, Status: i.Status, StatusReason: i.StatusReason,
+			Bridge: i.Bridge, FixAction: i.FixAction, Missing: append([]string(nil), i.Missing...),
+			Models: append([]agent.ModelInfo(nil), i.Models...), Caps: i.Caps,
+		})
+	}
+	return out
+}
+
+// toDiscoveryInstances 把 UI 投影的驱动实例转回 discovery.Instance，供 Boot 解析 ACP argv/证书；
+// 保留 DriverID/Bridge/Vendor/Path 等全部可观测字段，避免委托后丢字段或产生语义漂移。
+func toDiscoveryInstances(in []DriverInstance) []discovery.Instance {
+	out := make([]discovery.Instance, 0, len(in))
+	for _, i := range in {
+		out = append(out, discovery.Instance{
 			ID: i.ID, Vendor: i.Vendor, DriverID: i.DriverID, Label: i.Label,
 			Path: i.Path, Version: i.Version, Status: i.Status, StatusReason: i.StatusReason,
 			Bridge: i.Bridge, FixAction: i.FixAction, Missing: append([]string(nil), i.Missing...),
@@ -717,7 +533,7 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	// ACP 桥接启动命令必须在任何副作用（prompt 归档、驱动对象缓存）之前确定；缺失时保持草稿可改。
 	var acpArgv []string
 	if driverID != dsh.Name {
-		acpArgv, _ = e.buildACPCommandLocked(driverID)
+		acpArgv, _ = e.boot.ACPCommand(driverID, toDiscoveryInstances(e.proj.Discovery.Instances))
 		if len(acpArgv) == 0 {
 			e.mu.Unlock()
 			return fmt.Errorf("未配置驱动 %s 的 ACP 桥接启动命令（可在实例 Bridge 字段指定桥接可执行路径、设 COAGENTS_ACP_COMMAND 或使用受管桥接目录），首条输入未生效且规则未冻结", driverID)
@@ -739,8 +555,8 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	var acpDrv *acp.Driver
 	prevACP, prevDriverID := s.acp, s.driverID
 	if driverID == dsh.Name {
-		cert := e.certForDriverLocked(dsh.Name, driverPath)
-		pm := e.dshPermissionModesLocked(cert)
+		cert := e.boot.CertFor(dsh.Name, driverPath)
+		pm := e.boot.PermissionModes()
 		dshDrv = dsh.NewDriver(dsh.Config{EntryPath: driverPath, PermissionModes: pm, VerifiedManifest: cert})
 		drv = dshDrv
 	} else {
@@ -821,17 +637,6 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	return nil
 }
 
-// dshPermissionModesLocked 只使用调用方显式授权的沙箱 preset 映射（绝不从字符串猜 CLI preset 名）。
-func (e *LocalEngine) dshPermissionModesLocked(_ *calibration.Manifest) map[string]string {
-	out := map[string]string{}
-	for k, v := range e.opts.PermissionModes {
-		if v != "" {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 func (e *LocalEngine) cachedACPDriverLocked(key, driverID string, argv []string) *acp.Driver {
 	cacheKey := key + "|" + driverID + "|" + strings.Join(argv, "\x00")
 	if d := e.acpDrivers[cacheKey]; d != nil {
@@ -881,68 +686,6 @@ func modelLabel(model string) string {
 		return "跟随 CLI 默认"
 	}
 	return model
-}
-
-func (e *LocalEngine) buildACPCommandLocked(driverID string) ([]string, string) {
-	// 1. 显式环境变量覆盖（完整 argv，用户自己负责桥接参数）。
-	if raw := os.Getenv("COAGENTS_ACP_COMMAND"); raw != "" {
-		return strings.Fields(raw), "env:COAGENTS_ACP_COMMAND"
-	}
-	for _, d := range e.proj.Discovery.Instances {
-		if d.DriverID != driverID {
-			continue
-		}
-		// 2. 实例投影中记录的桥接路径/命令（Bridge 为可执行路径或 PATH 中桥接名时）。
-		if d.Bridge != "" {
-			if info, err := os.Stat(d.Bridge); err == nil && !info.IsDir() {
-				return []string{d.Bridge}, "instance.Bridge"
-			}
-			if p, err := exec.LookPath(d.Bridge); err == nil {
-				return []string{p}, "instance.Bridge(PATH)"
-			}
-		}
-	}
-	// 3. Coagents 受管目录中已激活的桥接版本入口（只读 active/<id>.json）。
-	mgr := driverinstall.NewManager(e.driverRoot)
-	for _, candID := range []string{driverID, "acp-bridge"} {
-		if active, err := mgr.Active(candID); err == nil {
-			if p := findBridgeEntryInDir(active.Dir); p != "" {
-				return []string{p}, "managed:" + candID
-			}
-		}
-	}
-	// 4. 标准 ACP 桥接名在 PATH 中可找到时（不拿厂商裸 CLI 冒充 ACP 服务）。
-	vendor := strings.TrimPrefix(driverID, "acp-")
-	if vendor != driverID {
-		for _, name := range []string{bridgeExecutableForVendor(vendor), "acp-" + vendor} {
-			if p, err := exec.LookPath(name); err == nil {
-				return []string{p}, "path:" + name
-			}
-		}
-	}
-	return nil, "none"
-}
-
-func findBridgeEntryInDir(dir string) string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := strings.ToLower(ent.Name())
-		if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".json") {
-			continue
-		}
-		if strings.Contains(name, "acp") || strings.Contains(name, "bridge") {
-			if strings.HasSuffix(name, ".exe") || strings.HasSuffix(name, ".cmd") || strings.HasSuffix(name, ".bat") || !strings.Contains(name, ".") {
-				return filepath.Join(dir, ent.Name())
-			}
-		}
-	}
-	return ""
 }
 
 type localRunOutcome struct {
@@ -1389,7 +1132,7 @@ func (e *LocalEngine) ProbePath(ctx context.Context, vendor, path string) (agent
 	if vendor != "" && vendor != "dsh" {
 		driverID = "acp-" + vendor
 	}
-	return e.probeCandidate(ctx, vendor, driverID, path)
+	return e.boot.ProbeCandidate(ctx, vendor, driverID, path)
 }
 
 func (e *LocalEngine) inspectBridgeInstall(instanceID string) error {

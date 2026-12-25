@@ -1,0 +1,121 @@
+package driverboot
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"coagents/internal/agent"
+	"coagents/internal/agent/acp"
+	"coagents/internal/agent/discovery"
+	"coagents/internal/agent/dsh"
+)
+
+// factsAgent 是 P3 可选事实能力的结构契约：Run 同时返回本轮保守停止事实。
+// 这里用本地接口断言而不 import 具体命名，保持 driverboot 仅依赖 agent 叶子契约。
+type factsAgent interface {
+	RunWithFacts(ctx context.Context, req agent.Request, ev chan<- agent.Event) (agent.Result, agent.StopFacts, error)
+}
+
+var (
+	_ agent.Agent = (*acpInstanceAgent)(nil)
+	_ factsAgent  = (*acpInstanceAgent)(nil)
+)
+
+// BuildAgents 为 discovery 快照中每个 available 实例构造 Agent；key 为实例 ID（即 AgentRunner 的查找键）。
+// 仅 available 实例进入结果；任何 available 实例无法构造都立即返回带实例 ID/原因的 error，不静默跳过或换厂商。
+func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Agent, error) {
+	agents := make(map[string]agent.Agent)
+	for _, inst := range instances {
+		if inst.Status != agent.AgentAvailable {
+			continue
+		}
+		if inst.ID == "" {
+			return nil, fmt.Errorf("driverboot: available 实例缺少 ID（driver=%q path=%q），拒绝构造驱动", inst.DriverID, inst.Path)
+		}
+		switch {
+		case inst.DriverID == dsh.Name:
+			cert := b.CertFor(dsh.Name, inst.Path)
+			if cert == nil {
+				return nil, fmt.Errorf("driverboot: 实例 %s（%s）缺少与该入口匹配的有效校准证书（entry=%s），拒绝构造驱动", inst.ID, inst.Label, inst.Path)
+			}
+			agents[inst.ID] = dsh.NewDriver(dsh.Config{
+				EntryPath:        inst.Path,
+				PermissionModes:  b.PermissionModes(),
+				VerifiedManifest: cert,
+			})
+		case strings.HasPrefix(inst.DriverID, "acp-"):
+			argv, source := b.ACPCommand(inst.DriverID, instances)
+			if len(argv) == 0 {
+				return nil, fmt.Errorf("driverboot: 实例 %s（%s）未配置驱动 %s 的 ACP 桥接启动命令（source=%s；检查 COAGENTS_ACP_COMMAND/instance.Bridge/受管 active/PATH），拒绝构造驱动", inst.ID, inst.Label, inst.DriverID, source)
+			}
+			if cert := b.CertFor(inst.DriverID, argv[0]); cert == nil {
+				return nil, fmt.Errorf("driverboot: 实例 %s（%s）缺少与 ACP 入口匹配的有效校准证书（driver=%s，entry=%s，source=%s），拒绝构造驱动", inst.ID, inst.Label, inst.DriverID, argv[0], source)
+			}
+			agents[inst.ID] = newACPInstanceAgent(inst, argv)
+		default:
+			return nil, fmt.Errorf("driverboot: available 实例 %s（%s）的驱动种类 %q 不受支持，拒绝构造驱动", inst.ID, inst.Label, inst.DriverID)
+		}
+	}
+	return agents, nil
+}
+
+// acpInstanceAgent 是一个 ACP discovery 实例的 Agent。acp.Driver 的 runMu/active/lastCancel
+// 都是单值，不能跨成员共享；因此按 MemberID 持有独立 *acp.Driver，RunWithFacts 在 Run 前绑定
+// 请求的 session/cwd、Run 后取回该成员 driver 的 LastStopFacts，避免跨成员串扰。
+// 每个 member 得到不同 driver 指针是硬要求；同一 member 的多次 Run 仍由 driver 自身串行化。
+type acpInstanceAgent struct {
+	inst discovery.Instance
+	argv []string
+
+	mu      sync.Mutex
+	drivers map[agent.MemberID]*acp.Driver
+}
+
+func newACPInstanceAgent(inst discovery.Instance, argv []string) *acpInstanceAgent {
+	return &acpInstanceAgent{
+		inst:    inst,
+		argv:    append([]string(nil), argv...),
+		drivers: make(map[agent.MemberID]*acp.Driver),
+	}
+}
+
+// Name 返回实例的驱动种类 ID（发现实例为空时退回 "acp"）。
+func (a *acpInstanceAgent) Name() string {
+	if a.inst.DriverID != "" {
+		return a.inst.DriverID
+	}
+	return "acp"
+}
+
+// driverFor 为 member 懒创建独立 driver；与 LocalEngine 一致只传 Command，
+// HostPolicy/Approval/RequestApproval 保持零值，不静默扩大 ACP 权限面。
+func (a *acpInstanceAgent) driverFor(member agent.MemberID) *acp.Driver {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if d := a.drivers[member]; d != nil {
+		return d
+	}
+	d := acp.NewDriver(acp.Config{Command: append([]string(nil), a.argv...)})
+	a.drivers[member] = d
+	return d
+}
+
+// RunWithFacts 按成员取独立 driver：先 BindSession(req.SessionID, req.Cwd)（与
+// LocalEngine.startRun 的 resume 绑定一致），Run 后立即取该 driver 的 LastStopFacts。
+func (a *acpInstanceAgent) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- agent.Event) (agent.Result, agent.StopFacts, error) {
+	d := a.driverFor(agent.MemberID(req.MemberID))
+	if req.SessionID != "" {
+		d.BindSession(req.SessionID, req.Cwd)
+	}
+	res, err := d.Run(ctx, req, ev)
+	facts := d.LastStopFacts()
+	return res, facts, err
+}
+
+// Run 实现 agent.Agent：委托 RunWithFacts 并丢弃事实（AgentRunner 优先使用 FactsAgent 路径）。
+func (a *acpInstanceAgent) Run(ctx context.Context, req agent.Request, ev chan<- agent.Event) (agent.Result, error) {
+	res, _, err := a.RunWithFacts(ctx, req, ev)
+	return res, err
+}
