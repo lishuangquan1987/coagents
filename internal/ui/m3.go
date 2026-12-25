@@ -33,6 +33,10 @@ type M3View struct {
 	Layout  LayoutParams
 	Bubbles []BubbleView
 	Members []MemberBadge
+	// Cards 是当前活动会话的只读卡片快照（来自可选 M3CardsProvider）。
+	// 无 provider、无卡或读取失败时为 nil；每次 View 都重新读取，不缓存旧卡。
+	// P4a 仅渲染只读事实，不据此提供输入或动作按钮。
+	Cards []CardView
 	// Sessions 是当前 M1 视图的全部工作会话（含未冻结草稿、已冻结/已关闭会话及其 Run 状态），
 	// 沿用 M1 SessionView 的字段语义与投影顺序，供 M3 会话条只读渲染和本地切换使用。
 	Sessions           []SessionView
@@ -64,7 +68,8 @@ type M3View struct {
 // M3Controller 协调 M1 会话命令、群聊展示状态（折叠/草稿/排队）与成员详情导航。
 // 所有业务规则与冻结状态仍只由 M1Engine 决定；本类型不 import mygo 或 internal/engine。
 // 引擎可选择实现 M3SessionFeedProvider（权威 feed）、M3StepDetailProvider（真实 step 详情）、
-// M3StepPromptSource（sealed step prompt）与既有 M3StepActionEngine；未实现时沿用 legacy 路径。
+// M3StepPromptSource（sealed step prompt）、M3CardsProvider（只读卡片）与既有 M3StepActionEngine；
+// 未实现时沿用 legacy 路径（Cards 为空，不渲染卡片区）。
 type M3Controller struct {
 	mu                sync.Mutex
 	eng               M1Engine
@@ -205,6 +210,21 @@ func (c *M3Controller) sessionFeed(sessionID string) ([]Message, bool, error) {
 		out = append(out, cp)
 	}
 	return out, true, nil
+}
+
+// sessionCards 读取可选 M3CardsProvider 为指定会话返回的只读卡片：每次 View 都 fresh 读取，不缓存。
+// 未实现 provider 时返回 nil；读取失败返回包装后的真实错误（调用方写入 Notice），绝不回退旧卡或合成卡。
+func (c *M3Controller) sessionCards(sessionID string) ([]CardView, error) {
+	provider, ok := c.eng.(M3CardsProvider)
+	if !ok {
+		return nil, nil
+	}
+	raw, err := provider.M3Cards(sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("读取会话 %q 的卡片失败: %w", sessionID, err)
+	}
+	// 过滤空卡/空 ID，按 ID 去重保留 provider 顺序，并深拷贝隔离 provider 的可变内存。
+	return normalizeCardViews(raw), nil
 }
 
 // visibleMessages 返回当前群聊可见的全部消息：
@@ -924,6 +944,8 @@ func sessionForRun(p Projection, runID string) (string, *RunProjection, bool) {
 
 // resetSessionViewLocked 在切换工作区/新建会话成功后清空 M3 的会话级展示状态：
 // 关闭旧详情、清空旧群聊与 chatRunID/inbox，避免把旧 run 的按钮、详情或取消入口带到新会话。
+// 卡片不在此缓存：M3View.Cards 每次都由 View 按当前活动会话重新读取 provider，切换后旧会话卡片自然不再出现；
+// P4a 没有卡片草稿/确认状态需要清理。
 func (c *M3Controller) resetSessionViewLocked() {
 	c.detailOpen = false
 	c.detailLive = DetailLiveState{}
@@ -1116,6 +1138,8 @@ func (c *M3Controller) View() M3View {
 	p := c.eng.Projection()
 	m1v := c.m1.View()
 	feedMsgs, feedAuthoritative, feedErr := c.sessionFeed(m1v.ActiveSessionID)
+	// 卡片按 M3 当前活动会话 fresh 读取；无 provider 时为 nil，读取失败时保留真实错误供 Notice 展示。
+	cards, cardsErr := c.sessionCards(m1v.ActiveSessionID)
 	var history []Message
 	if feedErr == nil && !feedAuthoritative {
 		history = c.historyMessages(m1v.ActiveSessionID)
@@ -1302,6 +1326,7 @@ func (c *M3Controller) View() M3View {
 		Layout:             layout,
 		Bubbles:            bubbles,
 		Members:            members,
+		Cards:              cards,
 		Sessions:           append([]SessionView(nil), m1v.Sessions...),
 		DetailOpen:         c.detailOpen,
 		DetailPresentation: mode,
@@ -1376,17 +1401,26 @@ func (c *M3Controller) View() M3View {
 		}
 	}
 
-	switch {
-	case c.notice != "" && c.feedNotice != "":
-		v.Notice = c.notice + "；" + c.feedNotice
-	case c.notice != "":
-		v.Notice = c.notice
-	case c.feedNotice != "":
-		v.Notice = c.feedNotice
-	default:
+	// 提示合并顺序保持既有语义：本地 notice → feed 读取错误 → 卡片读取错误；三者都为空才回落到 M1 投影提示。
+	noticeParts := make([]string, 0, 3)
+	for _, part := range []string{c.notice, c.feedNotice, noticeOrEmpty(cardsErr)} {
+		if part != "" {
+			noticeParts = append(noticeParts, part)
+		}
+	}
+	if len(noticeParts) > 0 {
+		v.Notice = strings.Join(noticeParts, "；")
+	} else {
 		v.Notice = m1v.Notice
 	}
 	return v
+}
+
+func noticeOrEmpty(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // m3LiveDetailProvider 由暴露真实成员运行详情的 Engine（如 LocalEngine）可选实现。
@@ -1422,6 +1456,13 @@ type M3PromptSource interface {
 // 未知 sessionID 或无 feed 消息时返回空切片、true、nil（UI 显示空，不伪造）。
 type M3SessionFeedProvider interface {
 	M3SessionFeed(sessionID string) (messages []Message, authoritative bool, err error)
+}
+
+// M3CardsProvider 由能提供当前会话只读卡片的引擎可选实现（如真实 Engine 的 workbench 读侧）。
+// M3Cards 只返回 SessionID 匹配该会话的卡片快照：不读群聊 feed、不调用模型、不改业务状态。
+// 未知/无卡会话返回空切片与 nil 错误；读取失败返回真实错误，UI 显示错误并置空卡片，不回退旧卡或合成卡。
+type M3CardsProvider interface {
+	M3Cards(sessionID string) ([]CardView, error)
 }
 
 // M3StepDetailProvider 由能按真实 step/filter/page 读取持久化详情的引擎可选实现。

@@ -883,6 +883,11 @@ func renderM3ChatPanel(v M3View, actions M3Actions) {
 				}
 			})
 		}
+		// 只读卡片区：位于成员头像条之后、群聊消息流之前；无卡时完全不建节点。
+		// P4a 不在此渲染任何按钮、输入框或确认面板（Actions/DraftAnswers 由 P4b/P4c 接线）。
+		if m3ShouldRenderCards(v.Cards) {
+			renderM3Cards(v.Cards)
+		}
 		ant.Card("群聊消息流", func() {
 			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(380)).Children(func() {
 				ui.Column().Style(style.Gap(8), style.Padding(4)).Children(func() {
