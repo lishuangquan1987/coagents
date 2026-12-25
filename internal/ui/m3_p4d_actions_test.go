@@ -232,7 +232,8 @@ func assertM3P4dRetryOk(t *testing.T, card CardView, wantKind string) {
 // TestM3P4dRetryRenderRulesOnlyReviewEnabledRetry 用纯 helper 锁定 review retry 渲染规则：
 // 仅 review 卡的 Action=="retry" 且 CommandKind==""||"rework.retry" 才可能渲染；Enabled 且绑定完整才可点；
 // disabled 始终渲染禁用按钮 + 真实 DisabledReason（为空用通用文案）；Enabled 缺绑定不显示可点；
-// manual.rework/retry/rework/未知动作即使 Enabled 不渲染；非 review 卡不渲染 retry。
+// review 卡的 rework（manual.rework，P4d-2 已接线但 review 非合法宿主）/retry/manual.rework/未知动作
+// 即使 Enabled 不渲染；非 review 卡不渲染 retry。
 func TestM3P4dRetryRenderRulesOnlyReviewEnabledRetry(t *testing.T) {
 	assertM3P4dRetryOk(t, m3P4dRetryCard(), "rework.retry")
 
@@ -279,7 +280,7 @@ func TestM3P4dRetryRenderRulesOnlyReviewEnabledRetry(t *testing.T) {
 		}
 	}
 
-	// 错误 CommandKind / 未知动作 / manual.rework：不渲染。
+	// 错误 CommandKind / 未知动作 / manual.rework：不作为 review retry 渲染。
 	for _, kind := range []string{"manual.rework", "rework", "retry", "review.rework", "whatever"} {
 		cp := m3P4dRetryCard()
 		cp.Actions[0].CommandKind = kind
@@ -328,7 +329,7 @@ func TestM3P4dRetryRenderRulesOnlyReviewEnabledRetry(t *testing.T) {
 		t.Fatalf("question 卡不得把 retry 作为额外动作按钮渲染：%+v", got)
 	}
 
-	// review 卡混入 retry/manual.rework/unknown 时只渲染唯一 retry；重复声明 retry 也只返回唯一的首个。
+	// review 卡混入 retry/已接线的 rework（manual.rework）/unknown 时只渲染唯一 retry；重复声明 retry 也只返回唯一的首个。
 	mixed := m3P4dRetryCard()
 	mixed.Actions = append(mixed.Actions,
 		CardButton{Action: "rework", Label: "打回", CommandKind: "manual.rework", Enabled: true, Dangerous: true},
@@ -400,24 +401,24 @@ func TestM3P4dRetryRejectsInvalidStateWithoutSink(t *testing.T) {
 			c.Actions[0].CommandKind = "retry"
 			return c
 		}, "retry", "不在白名单"},
-		{"manual.rework action enabled", func() CardView {
+		{"rework action on review host rejected by host kind", func() CardView {
 			c := m3P4dRetryCard()
 			c.Actions = append(c.Actions,
 				CardButton{Action: "rework", Label: "打回", CommandKind: "manual.rework", Enabled: true, Dangerous: true})
 			return c
-		}, "rework", "P4d 未接线"},
+		}, "rework", "只有人工复核卡或合并卡可提交人工打回"},
 		{"unknown action enabled", func() CardView {
 			c := m3P4dRetryCard()
 			c.Actions = append(c.Actions,
 				CardButton{Action: "unknown", Label: "未知", CommandKind: "whatever", Enabled: true, Dangerous: true})
 			return c
 		}, "unknown", "P4d 未接线"},
-		{"wrong action name with retry-rework kind", func() CardView {
+		{"rework action on review host with wrong command kind still rejected by host kind", func() CardView {
 			c := m3P4dRetryCard()
 			c.Actions = append(c.Actions,
 				CardButton{Action: "rework", Label: "打回", CommandKind: "rework.retry", Enabled: true})
 			return c
-		}, "rework", "P4d 未接线"},
+		}, "rework", "只有人工复核卡或合并卡可提交人工打回"},
 	}
 	for _, cse := range cases {
 		t.Run(cse.name, func(t *testing.T) {

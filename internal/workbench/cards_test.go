@@ -641,8 +641,8 @@ func p4bAbandonPayload(t *testing.T, confirmed bool, reason, actor, stepID strin
 
 // TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext 覆盖 workbench 白名单与前置拒绝：
 //   - 仅 questions.answer/stop.abandon（P4b）、manual.approve/package.merge（P4c）与 rework.retry
-//     （P4d-1 review retry）允许进入 Engine；manual.rework/retry/rework/未知/空 Kind 仍返回包装
-//     ErrCommandNotWired 的错误（旧 Submit 白名单不扩张）；
+//     （P4d-1 review retry）、manual.rework（P4d-2 人工打回）允许进入 Engine；retry/rework/未知/空 Kind
+//     仍返回包装 ErrCommandNotWired 的错误（旧 Submit 白名单不扩张）；
 //   - 空 ID（即使 Kind 在白名单）拒绝，绝不自动生成 ID；
 //   - 空/空白 RunID 或 SessionID 在调用 Engine 前以普通错误（非 ErrCommandNotWired）拒绝、零回执，
 //     空 RunID 绝不能透传给 Engine 的 findRun/active 回退；
@@ -655,8 +655,8 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 	ctx := context.Background()
 	epBefore := f.eng.Projection()
 
-	// 空 ID：五种白名单 Kind 都不得发送/自动生成 ID。
-	wiredKinds := []string{"questions.answer", "stop.abandon", "manual.approve", "package.merge", "rework.retry"}
+	// 空 ID：六种白名单 Kind 都不得发送/自动生成 ID。
+	wiredKinds := []string{"questions.answer", "stop.abandon", "manual.approve", "package.merge", "rework.retry", "manual.rework"}
 	for _, kind := range wiredKinds {
 		for _, id := range []string{"", "   "} {
 			res, err := b.SubmitCardCommand(ctx, ui.CardCommand{
@@ -702,9 +702,9 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 		}
 	}
 
-	// 未接线/未知/空 Kind：即使 ID 非空也拒绝，不调 Engine。
+	// 未接线/未知/空 Kind：即使 ID 非空也拒绝，不调 Engine（manual.rework 已入白名单，不再列于此）。
 	unwired := []string{
-		"", "manual.rework", "retry", "rework", "rework.reject",
+		"", "retry", "rework", "rework.reject",
 		"review.approve", "package.publish", "session.continue", "unknown-card-kind",
 	}
 	for i, kind := range unwired {
@@ -744,7 +744,7 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 		t.Fatalf("ctx 取消不得改变 Engine 或调 Runner：hits=%d", hits.Load())
 	}
 	// ctx==nil 视为无取消信号（不 panic），但白名单/ID 仍先校验；用未接线 Kind 验证不 panic。
-	if _, err := b.SubmitCardCommand(nil, ui.CardCommand{ID: "wb-card-nilctx", Kind: "manual.rework"}); !errors.Is(err, workbench.ErrCommandNotWired) {
+	if _, err := b.SubmitCardCommand(nil, ui.CardCommand{ID: "wb-card-nilctx", Kind: "retry"}); !errors.Is(err, workbench.ErrCommandNotWired) {
 		t.Fatalf("nil ctx 仍应先做白名单拒绝，实际 %v", err)
 	}
 }
@@ -2518,5 +2518,510 @@ func TestBackendP4dReworkRetryThroughRealEngine(t *testing.T) {
 	}
 	if reworkCalls.Load() != 3 || hits.Load() == 0 {
 		t.Fatalf("最终 Runner 计数异常：rework=%d hits=%d", reworkCalls.Load(), hits.Load())
+	}
+}
+
+// p4d2ManualReworkPayload 用 engine.ManualReworkPayload 的真实字段/JSON tag 构造 manual.rework 客户端
+// 6 键 payload（runId/packageId/candidateSha/confirmed/reason/actor），保证与 Engine 解码契约一致。
+func p4d2ManualReworkPayload(t *testing.T, runID, packageID, candidate string, confirmed bool, reason, actor string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(engine.ManualReworkPayload{
+		RunID: runID, PackageID: packageID, CandidateSHA: candidate, Confirmed: confirmed, Reason: reason, Actor: actor,
+	})
+	if err != nil {
+		t.Fatalf("编码 manual.rework payload: %v", err)
+	}
+	return raw
+}
+
+// TestBackendSubmitCardCommandManualReworkReachesEngineAndPreservesRejections 用真实 Engine+store+脚本 Runner
+// 验证 P4d-2 workbench 白名单/透传：
+//   - manual.rework 不再被 ErrCommandNotWired 拦截，而是把 ID/SessionID/RunID/Kind/Payload 原样送入 Engine
+//     的 cmdManualRework；Confirmed/Reason/Actor/candidateSha/packageId/runId 的缺省/错配由 Engine 给出真实
+//     Status/Reason/错误类型（rejected + ErrBadCommand/ErrCandidateMismatch/ErrNotFound），透传而非 workbench
+//     假装未接线或伪造成功；
+//   - 错 RunID/未知包/未知 run 不走 active 回退；payload.runId 非空必须等于权威 Command.RunID；
+//   - 状态不在 passed/awaiting-acceptance/needs-human 的包（本夹具为普通初写后的 awaiting-review）由 Engine
+//     真实状态闸门拒绝（证明 packageId/candidateSha 确已透传、不是 workbench 预判）；
+//   - 同 ID 的 malformed payload 重放不换 ID、不缓存假成功（manual.rework 属危险动作，不走 cached-failure 重试）；
+//   - 以上拒绝零副作用：Engine 投影/Runner 调用次数不变；旧 Submit 白名单不扩（manual.rework 仍拒）。
+func TestBackendSubmitCardCommandManualReworkReachesEngineAndPreservesRejections(t *testing.T) {
+	hits := &atomic.Int64{}
+	f := newFixtureWithRunner(t, hits, scriptedRunner(hits))
+	f.start()
+	stepID := f.submitPackage("WP-1", "coder.c1", "src/a.txt", "cmd-submit-wp-p4d2-forward")
+	p2WaitStep(t, f, f.runID, stepID, engine.StepDone)
+	b := p2Backend(t, f, workbench.WithGlobalDir(t.TempDir()), workbench.WithWorkspaces(f.repo), workbench.WithMissionRef("refs/heads/main"))
+	ctx := context.Background()
+	epBefore := f.eng.Projection()
+	hitsBefore := hits.Load()
+	runBefore := f.eng.Projection().Runs[f.runID]
+	pkgBefore := runBefore.Packages["WP-1"]
+
+	newCmd := func(id, runID, kind string, payload json.RawMessage) ui.CardCommand {
+		return ui.CardCommand{ID: id, SessionID: f.sessionID, RunID: runID, Kind: kind, Payload: payload}
+	}
+	type rejectCase struct {
+		label      string
+		cmd        ui.CardCommand
+		wantErr    error
+		wantStatus string
+		wantReason []string
+	}
+	const reason = "  人工打回：修复真实 Engine 拒绝测试原因原文  "
+	cases := []rejectCase{
+		// 字段级真实拒绝（Engine 解码/校验）：每项都由 Engine 的真实 Status/Reason 表达。
+		{"confirmed false", newCmd("wb-card-manual.rework-bad-noconfirm", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "WP-1", "cand-x", false, reason, "local-user")),
+			engine.ErrBadCommand, "rejected", []string{"必须显式 Confirmed=true"}},
+		{"blank reason", newCmd("wb-card-manual.rework-bad-noreason", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "WP-1", "cand-x", true, "   \t ", "local-user")),
+			engine.ErrBadCommand, "rejected", []string{"必须提供非空 Reason"}},
+		{"blank actor", newCmd("wb-card-manual.rework-bad-noactor", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "WP-1", "cand-x", true, reason, "   ")),
+			engine.ErrBadCommand, "rejected", []string{"必须提供非空 Actor"}},
+		{"blank candidate", newCmd("wb-card-manual.rework-bad-nocand", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "WP-1", "   ", true, reason, "local-user")),
+			engine.ErrCandidateMismatch, "rejected", []string{"必须提供非空 candidateSha"}},
+		{"blank package id", newCmd("wb-card-manual.rework-bad-emptypkg", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "   ", "cand-x", true, reason, "local-user")),
+			engine.ErrBadCommand, "rejected", []string{"必须携带非空 packageId"}},
+		// 未知包/未知 run：透传到 Engine 按 Command.RunID 精确查找，不得回退 active run。
+		{"unknown package forwarded", newCmd("wb-card-manual.rework-forward-unknownpkg", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "WP-NO-SUCH", "cand-x", true, reason, "local-user")),
+			engine.ErrNotFound, "rejected", []string{"找不到 run " + f.runID + " 的工作包 WP-NO-SUCH"}},
+		{"unknown command run id", newCmd("wb-card-manual.rework-forward-unknownrun", "run-no-such", "manual.rework",
+			p4d2ManualReworkPayload(t, "run-no-such", "WP-1", "cand-x", true, reason, "local-user")),
+			engine.ErrNotFound, "rejected", []string{"找不到 run run-no-such"}},
+		// payload.runId 非空必须等于权威 Command.RunID（Command.RunID 透传/严格绑定）。
+		{"payload runId mismatch", newCmd("wb-card-manual.rework-forward-runmismatch", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, "run-other", "WP-1", "cand-x", true, reason, "local-user")),
+			engine.ErrCandidateMismatch, "rejected", []string{"不一致"}},
+		// 状态闸门真实拒绝（此夹具普通初写后为 awaiting-review，不在 passed/awaiting-acceptance/needs-human）。
+		// 证明 packageId/candidateSha 确实透传到 handler 的包/状态校验，而不是 workbench 的未接线预判。
+		{"well-formed rejected by real package state", newCmd("wb-card-manual.rework-forward-state", f.runID, "manual.rework",
+			p4d2ManualReworkPayload(t, f.runID, "WP-1", "cand-x", true, reason, "local-user")),
+			engine.ErrBadCommand, "rejected", []string{"不可人工打回", "passed/awaiting-acceptance/needs-human"}},
+	}
+	for _, tc := range cases {
+		res, err := b.SubmitCardCommand(ctx, tc.cmd)
+		if err == nil {
+			t.Fatalf("%s: Engine 应拒绝（字段/绑定/状态不符），实际成功：res=%+v", tc.label, res)
+		}
+		if errors.Is(err, workbench.ErrCommandNotWired) {
+			t.Fatalf("%s: manual.rework 已接线，绝不能返回 ErrCommandNotWired：%v", tc.label, err)
+		}
+		if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: 错误应包装 Engine 真实错误 %v：%v", tc.label, tc.wantErr, err)
+		}
+		if res.Accepted || res.Duplicate {
+			t.Fatalf("%s: 失败不得被报告为 Accepted/Duplicate：%+v", tc.label, res)
+		}
+		if res.CommandID != tc.cmd.ID {
+			t.Fatalf("%s: 回执应保留调用方 CommandID（ID 透传）：got=%q want=%q", tc.label, res.CommandID, tc.cmd.ID)
+		}
+		if tc.wantStatus != "" && res.Status != tc.wantStatus {
+			t.Fatalf("%s: 应保留 Engine 真实 Status=%q：%+v", tc.label, tc.wantStatus, res)
+		}
+		for _, part := range tc.wantReason {
+			if !strings.Contains(res.Reason, part) {
+				t.Fatalf("%s: Reason 应含 Engine 真实原因 %q：%q", tc.label, part, res.Reason)
+			}
+		}
+		if strings.Contains(res.Reason, "尚未接线") || strings.Contains(err.Error(), "尚未接线") {
+			t.Fatalf("%s: 失败不应是 workbench 未接线文案：res=%+v err=%v", tc.label, res, err)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("%s: 失败结果不应带告警：%+v", tc.label, res.Warnings)
+		}
+	}
+	if epAfter := f.eng.Projection(); !reflect.DeepEqual(epBefore, epAfter) {
+		t.Fatalf("这些早期拒绝不得改变 Engine 状态：before=%+v after=%+v", epBefore, epAfter)
+	}
+	if hits.Load() != hitsBefore {
+		t.Fatalf("失败命令不得调用 Runner：before=%d after=%d", hitsBefore, hits.Load())
+	}
+	if pkgAfter := f.eng.Projection().Runs[f.runID].Packages["WP-1"]; !reflect.DeepEqual(pkgBefore, pkgAfter) {
+		t.Fatalf("被拒 manual.rework 不得改工作包（含 PendingManualRework/状态/候选）：before=%+v after=%+v", pkgBefore, pkgAfter)
+	}
+
+	// manual.rework 属危险动作，固定只以调用方 actionID 提交一次，不走 submitEngineCommand 的「缓存失败换
+	// attempt ID 重试」：同 ID 的 malformed payload 重放两次都返回 Engine 真实 ErrBadCommand（不产生
+	// Duplicate 假成功、不换 ID 二次执行；malformed decode 时 Engine 回执 Status/Reason 可为空，仍用调用方 ID）。
+	probe := ui.CardCommand{
+		ID: "wb-card-bad-payload-probe-manual.rework", SessionID: f.sessionID, RunID: f.runID,
+		Kind: "manual.rework", Payload: json.RawMessage(`{"packageId":`),
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		res, err := b.SubmitCardCommand(ctx, probe)
+		if err == nil || !errors.Is(err, engine.ErrBadCommand) {
+			t.Fatalf("manual.rework malformed payload 第 %d 次应返回包装 ErrBadCommand（不缓存、不换 ID 重试）：res=%+v err=%v", attempt, res, err)
+		}
+		if res.Accepted || res.Duplicate || res.CommandID != probe.ID || len(res.Warnings) != 0 {
+			t.Fatalf("manual.rework malformed payload 第 %d 次不得伪装接受/重放成功：%+v", attempt, res)
+		}
+	}
+	// 已取消 ctx：白名单 Kind + 非空 ID 也不得提交（错误必须保留 context.Canceled，零副作用）。
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := newCmd("wb-card-manual.rework-canceledctx", f.runID, "manual.rework",
+		p4d2ManualReworkPayload(t, f.runID, "WP-1", "cand-x", true, reason, "local-user"))
+	if res, err := b.SubmitCardCommand(canceledCtx, canceled); err == nil || !errors.Is(err, context.Canceled) ||
+		res.Accepted || res.Duplicate || res.CommandID != canceled.ID || len(res.Warnings) != 0 {
+		t.Fatalf("已取消 ctx 的 manual.rework 必须返回包装 context.Canceled、零接受：res=%+v err=%v", res, err)
+	}
+	if epAfter := f.eng.Projection(); !reflect.DeepEqual(epBefore, epAfter) || hits.Load() != hitsBefore {
+		t.Fatalf("malformed/ctx 取消的 manual.rework 不得改变 Engine 或调 Runner：hits=%d", hits.Load())
+	}
+	// 旧 Submit 白名单不因 P4d-2 扩张：manual.rework 在旧路径仍被拒。
+	if err := b.Submit(ui.Command{Kind: "manual.rework", SessionID: f.sessionID, Text: "旧路径仍不接线"}); !errors.Is(err, workbench.ErrCommandNotWired) {
+		t.Fatalf("旧 Submit(manual.rework) 仍应返回 ErrCommandNotWired，实际 %v", err)
+	}
+}
+
+// p4d2CommitRunner 为每个步骤在成员 worktree 写 owns 文件并真实 git commit：内容按调用递增，保证初始写者与
+// 后续 StepKindResume 都能产生真实的提交 HEAD。StepKindResume 启动后先等待 resumeGate（测试在断言真实在飞
+// 状态、Duplicate 与坏 feed 告警之后再释放），让续改步骤保持 running 以便核验 PendingManualRework。
+func p4d2CommitRunner(hits *atomic.Int64, resumeGate <-chan struct{}) engine.Runner {
+	var commits atomic.Int64
+	return engine.RunnerFunc(func(ctx context.Context, spec engine.StepSpec, emit func(engine.StepEvent)) (engine.StepResult, error) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		if spec.Kind == engine.StepKindResume {
+			select {
+			case <-resumeGate:
+			case <-ctx.Done():
+				err := ctx.Err()
+				return engine.StepResult{Err: err, WriteState: engine.WriteUnknown}, err
+			}
+		}
+		if len(spec.Owns) == 0 {
+			err := errors.New("p4d2 runner: step owns 为空")
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		root := spec.Worktree
+		if root == "" {
+			root = spec.Cwd
+		}
+		rel := strings.TrimPrefix(spec.Owns[0], "./")
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		content := fmt.Sprintf("p4d2 candidate #%d for %s\n", commits.Add(1), spec.WorkPackageID)
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		if err := gitTry(root, "add", rel); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		if err := gitTry(root, "commit", "-m", "p4d2 candidate "+spec.WorkPackageID); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		sid := spec.BackendSessionID
+		if sid == "" {
+			sid = "sess-" + string(spec.MemberID)
+		}
+		emit(engine.StepEvent{Kind: engine.EvDelivered, Delivered: true, SessionID: sid, Cwd: root})
+		return engine.StepResult{SessionID: sid, Final: "done " + spec.WorkPackageID, ExitCode: 0, Delivered: true, WriteState: engine.WriteWritten}, nil
+	})
+}
+
+// TestBackendManualReworkAcceptedWaitingOrDispatchedThroughRealEngine 是 P4d-2 workbench 的真实 Engine 受理链路：
+// 真实 store/git/脚本 Runner + 真实 Engine + 真实 Backend + 真实 M3Controller（无 fake sink/无 fake 状态）。
+//
+// 流程：work=manual 的 2 分片包只提交 1 个真实 pass 分片（gate 未收齐但候选已钉住、PkgReviewing）→ 真实
+// approval 卡经 M3Controller approve 一次真实 manual.approve → PkgAwaitingAcceptance（ManualOnly pending）→
+// 刷新后的 merge 卡必须同时给出 enabled merge 与 enabled rework（P4d-2 多动作共存）→ 注入真实坏 feed
+// （以目录占用 feed.jsonl）后经 Backend.SubmitCardCommand 发送与 UI 同构的 6 键 manual.rework → 真实 Engine
+// 受理（waiting-stop-evidence 或 rework-dispatched，绝不 ErrCommandNotWired），业务已生效但 feed 失败只作
+// Warnings 并记录到 lastWarning→Projection.Notice（独立副本）→ 同 ID 重放得 Duplicate 且不新增续改步骤 →
+// 释放被闸门挡住的 StepKindResume：真实提交新 HEAD，完成后 PkgAwaitingReview、ReworkRounds 仍 0、CodeVersion+1、
+// 旧候选/待验收绑定清空、PendingManualRework 清空且全程恰好 1 个 StepKindResume；旧 Submit 仍拒 manual.rework。
+func TestBackendManualReworkAcceptedWaitingOrDispatchedThroughRealEngine(t *testing.T) {
+	hits := &atomic.Int64{}
+	resumeGate := make(chan struct{})
+	var resumeReleased atomic.Bool
+	releaseResume := func() {
+		if resumeReleased.CompareAndSwap(false, true) {
+			close(resumeGate)
+		}
+	}
+	t.Cleanup(releaseResume)
+	f := newFixtureWithRunner(t, hits, p4d2CommitRunner(hits, resumeGate))
+	f.missionRef = "" // 走 Engine 默认规范 MissionRef：真实创建 mission 分支与工作树
+	// 预建写者 worktree（真实产品由 driverboot/工作树管理提供），并把 coder.c1 的绑定 Cwd 指向它。
+	wtPath := filepath.Join(f.repo, ".coagents", "worktrees", f.runID, "coder.c1")
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		t.Fatalf("创建写者 worktree 父目录: %v", err)
+	}
+	if err := gitTry(f.repo, "worktree", "add", "-b", "coagents/"+f.runID+"/coder.c1", wtPath, "HEAD"); err != nil {
+		t.Fatalf("创建写者 worktree: %v", err)
+	}
+	bindings := testBindings(f.repo)
+	for i := range bindings {
+		if bindings[i].Member == "coder.c1" {
+			bindings[i].Cwd = wtPath
+		}
+	}
+	f.startSession(f.sessionID, f.runID, testRules(), bindings)
+
+	// 提交 1 个 work=manual 包 + 2 个必审只读分片；Runner 在写者 worktree 真实提交候选。
+	shardSpecs := []engine.ReviewShardSpec{
+		{ShardID: "WP-1-sh-1", Member: agent.MemberID("reviewer.r1"), RequiredAC: []string{"AC-1"}, Sandbox: agent.SandboxPolicy("read-only")},
+		{ShardID: "WP-1-sh-2", Member: agent.MemberID("reviewer.r1"), RequiredAC: []string{"AC-1"}, Sandbox: agent.SandboxPolicy("read-only")},
+	}
+	pkgs := []agent.WorkPackage{{
+		ID: "WP-1", Goal: "实现 WP-1", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}, Assignee: "coder.c1",
+	}}
+	submitPkgs, err := json.Marshal(engine.SubmitPackagesPayload{
+		RunID: f.runID, Packages: pkgs, ReviewShards: map[string][]engine.ReviewShardSpec{"WP-1": shardSpecs},
+	})
+	if err != nil {
+		t.Fatalf("编码 SubmitPackagesPayload: %v", err)
+	}
+	if subRes, err := f.eng.Submit(engine.Command{
+		ID: "p4d2-real-submit-packages", RunID: f.runID, Kind: engine.CmdSubmitPackages, Payload: submitPkgs,
+	}); err != nil || !subRes.Accepted {
+		t.Fatalf("真实提交 work=manual 工作包/审阅分片失败：res=%+v err=%v", subRes, err)
+	}
+	p4cWaitPkg(t, f, "WP-1", engine.PkgAwaitingReview)
+
+	runBeforeReview := f.eng.Projection().Runs[f.runID]
+	missionRef := runBeforeReview.MissionRef
+	if missionRef == "" {
+		t.Fatalf("规范 mission 应已创建：%+v", runBeforeReview)
+	}
+	missionHead := p4cGitOut(t, f.repo, "rev-parse", missionRef)
+	cand := p4cGitOut(t, wtPath, "rev-parse", "HEAD")
+	base := p4cGitOut(t, f.repo, "merge-base", missionHead, cand)
+	rulesDigest := f.eng.Projection().Sessions[f.sessionID].RulesDigest
+	if rulesDigest == "" || base == "" || base == cand {
+		t.Fatalf("前置：候选/规则/审计基点不完整：cand=%q base=%q rules=%q", cand, base, rulesDigest)
+	}
+	passRaw := json.RawMessage(`{"verdict":"pass","summary":"通过","issues":[]}`)
+	meta := engine.ShardMeta{
+		RunID: f.runID, Member: agent.MemberID("reviewer.r1"),
+		Artifact: engine.OID(cand), Base: engine.OID(base), RuleDigest: rulesDigest,
+		RequiredAC: []string{"AC-1"},
+		Covered: []engine.Coverage{{
+			AC: "AC-1", SourceRef: "src/a.txt:1-1", SpanDigest: "sha256:test-span-AC-1", Complete: true,
+		}},
+		RequiredFiles: []string{"src/a.txt"}, OwnedExact: []string{"src/a.txt"},
+		Dependencies: []agent.DomainKey{}, RequiredDomains: []agent.DomainKey{},
+		Toolchain: "go1.27.3", Source: "review",
+	}
+	shardPayload, err := json.Marshal(engine.ReviewSubmitPayload{
+		RunID: f.runID, PackageID: "WP-1", ReviewerMember: agent.MemberID("reviewer.r1"),
+		ReviewRaw: passRaw, CommitSHA: cand, ShardID: "WP-1-sh-1", ShardMeta: meta,
+	})
+	if err != nil {
+		t.Fatalf("编码 ReviewSubmitPayload: %v", err)
+	}
+	// 只提交 2 个必需分片中的 1 个：真实 gate 未收齐（不 pass），但候选被 gated 提交真实核验并钉住。
+	if subRes, err := f.eng.Submit(engine.Command{
+		ID: "p4d2-real-shard-1", RunID: f.runID, Kind: engine.CmdSubmitReview, Payload: shardPayload,
+	}); err != nil || !subRes.Accepted {
+		t.Fatalf("真实提交首个审阅分片失败：res=%+v err=%v", subRes, err)
+	}
+	p4cWaitPkg(t, f, "WP-1", engine.PkgReviewing)
+
+	b := p2Backend(t, f, workbench.WithGlobalDir(t.TempDir()), workbench.WithWorkspaces(f.repo), workbench.WithMissionRef(""))
+	c := ui.NewM3Controller(b)
+	if err := c.SelectSession(f.sessionID); err != nil {
+		t.Fatalf("M3Controller.SelectSession(%s): %v", f.sessionID, err)
+	}
+	// 真实 M3Controller 路径完成一次 manual.approve，得到 PkgAwaitingAcceptance/ManualOnly pending。
+	approvalCard := p4cCardByKindForTest(t, c.View(), ui.CardKindApproval)
+	c.CardAction(approvalCard.ID, "approve")
+	c.SetConfirmReason("真实集成：人工复核放行")
+	c.SetReviewedDiff(true)
+	if !c.ConfirmCardAction(approvalCard.ID, "approve") {
+		t.Fatalf("合法 approve 应经真实 Backend/Engine 成功：notice=%q", c.View().Notice)
+	}
+	approved := p4cWaitPkg(t, f, "WP-1", engine.PkgAwaitingAcceptance)
+	if approved.Status != engine.PkgAwaitingAcceptance || !approved.PendingManualOnly || approved.ReviewPassed ||
+		approved.PendingDigest == "" || approved.PendingCandidateSHA != cand || approved.ReviewCandidateSHA != cand ||
+		approved.ApprovedSHA != "" || approved.MergeCommit != "" {
+		t.Fatalf("real manual.approve 应登记 ManualOnly pending、ReviewPassed=false、不合并：%+v", approved)
+	}
+	codeBefore := approved.CodeVersion
+
+	// 刷新后的真实 merge 卡：merge 与 rework 两个危险动作共存（顺序 merge 在前、rework 在后，均 Enabled）。
+	mergeCard := p4cCardByKindForTest(t, c.View(), ui.CardKindMerge)
+	if len(mergeCard.Actions) != 2 || mergeCard.Actions[0].Action != "merge" || mergeCard.Actions[1].Action != "rework" {
+		t.Fatalf("真实 merge 卡应渲染 [merge, rework] 两个危险动作：%+v", mergeCard.Actions)
+	}
+	mergeBtn, reworkBtn := mergeCard.Actions[0], mergeCard.Actions[1]
+	if !mergeBtn.Enabled || mergeBtn.CommandKind != "package.merge" || !mergeBtn.Dangerous {
+		t.Fatalf("已登记 pending 的 work=manual 合并卡应给出 enabled merge 动作：%+v", mergeBtn)
+	}
+	if !reworkBtn.Enabled || reworkBtn.CommandKind != "manual.rework" || reworkBtn.Label != "人工打回" || !reworkBtn.Dangerous {
+		t.Fatalf("awaiting-acceptance 的真实 merge 卡应给出 enabled manual.rework 危险动作：%+v", reworkBtn)
+	}
+
+	// 注入真实坏 feed：以目录占用 feed.jsonl（与 P4c Warnings 用例同法）；业务受理应生效，feed 失败只作 Warnings。
+	feedPath := filepath.Join(f.st.RunDir(f.runID), "feed.jsonl")
+	if err := os.Remove(feedPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("移除 feed.jsonl: %v", err)
+	}
+	if err := os.Mkdir(feedPath, 0o700); err != nil {
+		t.Fatalf("以目录占用 feed.jsonl 注入写入失败: %v", err)
+	}
+	feedRestored := false
+	restoreFeed := func() {
+		if feedRestored {
+			return
+		}
+		feedRestored = true
+		_ = os.RemoveAll(feedPath)
+		_ = os.WriteFile(feedPath, nil, 0o600)
+	}
+	t.Cleanup(restoreFeed)
+
+	ctx := context.Background()
+	const reworkID = "wb-card-manual.rework-real-accepted"
+	const reworkReason = "  真实人工打回原因原文（等待/派发链路）  "
+	reworkCmd := ui.CardCommand{
+		ID: reworkID, SessionID: f.sessionID, RunID: f.runID, Kind: "manual.rework",
+		Payload: p4d2ManualReworkPayload(t, f.runID, "WP-1", cand, true, reworkReason, "local-user"),
+	}
+	res, err := b.SubmitCardCommand(ctx, reworkCmd)
+	if err != nil {
+		t.Fatalf("合法 manual.rework 应经真实 Backend/Engine 受理（坏 feed 不改报错误）：res=%+v err=%v", res, err)
+	}
+	if !res.Accepted || res.Duplicate || res.CommandID != reworkID {
+		t.Fatalf("首次真实 manual.rework 应 Accepted=true/Duplicate=false/保留 ID：%+v", res)
+	}
+	if res.Status != "waiting-stop-evidence" && res.Status != "rework-dispatched" {
+		t.Fatalf("真实受理应返回 waiting-stop-evidence 或 rework-dispatched：%+v", res)
+	}
+	if strings.TrimSpace(res.Reason) == "" {
+		t.Fatalf("真实受理回执应带真实 Reason：%+v", res)
+	}
+	feedWarningIdx := -1
+	for i, w := range res.Warnings {
+		if strings.Contains(w, "业务操作已生效，但群聊消息未落盘") {
+			feedWarningIdx = i
+			break
+		}
+	}
+	if feedWarningIdx < 0 {
+		t.Fatalf("坏 feed 的 manual.rework 已受理回执应带真实 Warnings（业务已生效/消息未落盘）：%+v", res.Warnings)
+	}
+	feedWarning := res.Warnings[feedWarningIdx]
+	notice := b.Projection().Notice
+	if notice == "" || !strings.Contains(notice, feedWarning) {
+		t.Fatalf("Warnings 应记录到 lastWarning 并经 Projection.Notice 展示：notice=%q warnings=%q", notice, res.Warnings)
+	}
+	// 返回的 Warnings 必须是独立副本：调用方篡改不影响已记录的 lastWarning。
+	res.Warnings[feedWarningIdx] = "调用方篡改"
+	if got := b.Projection().Notice; got != notice {
+		t.Fatalf("修改返回的 Warnings 不得污染 lastWarning：got=%q want=%q", got, notice)
+	}
+
+	// 等待真实续改步骤被创建并启动（resumeGate 让它在 running 状态停住）：核验 PendingManualRework 绑定与
+	// “不耗自动打回轮次”，并观察同 ID 重放（Duplicate）不重复创建续改步骤。
+	deadline := time.Now().Add(30 * time.Second)
+	var resumeStepID string
+	var pendingDuringRun *engine.PendingManualRework
+	for time.Now().Before(deadline) {
+		ep := f.eng.Projection()
+		run := ep.Runs[f.runID]
+		p := run.PendingManualRework
+		if p != nil && p.ResumeStepID != "" {
+			if step := run.Steps[p.ResumeStepID]; step != nil && step.Kind == engine.StepKindResume &&
+				step.WorkPackageID == "WP-1" && step.Status == engine.StepRunning {
+				resumeStepID = p.ResumeStepID
+				pendingDuringRun = p
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if resumeStepID == "" || pendingDuringRun == nil {
+		t.Fatalf("真实 manual.rework 受理后应自动派发 running 的 StepKindResume（等待 30s 超时）：pending=%+v run=%+v",
+			f.eng.Projection().Runs[f.runID].PendingManualRework, f.eng.Projection().Runs[f.runID].Packages["WP-1"])
+	}
+	if pendingDuringRun.ActionID != reworkID || pendingDuringRun.PackageID != "WP-1" || pendingDuringRun.CandidateSHA != cand ||
+		pendingDuringRun.Reason != reworkReason || pendingDuringRun.Actor != "local-user" || pendingDuringRun.Status != "rework-dispatched" {
+		t.Fatalf("受理后的 PendingManualRework 应精确绑定 ActionID/PackageID/CandidateSHA/Reason 原文/Actor：%+v", pendingDuringRun)
+	}
+	if runningPkg := f.eng.Projection().Runs[f.runID].Packages["WP-1"]; runningPkg == nil ||
+		(runningPkg.Status != engine.PkgRunning && runningPkg.Status != engine.PkgReworking) || runningPkg.ReworkRounds != 0 {
+		t.Fatalf("续改在飞时工作包应处于 running/reworking 且 ReworkRounds 仍为 0（不耗自动轮）：%+v", runningPkg)
+	}
+
+	// 恢复可读 feed，然后同 ID 同 payload 重放：Engine ledger 返回 Duplicate（首次结果原样）且不新增续改步骤。
+	restoreFeed()
+	countResumeSteps := func(ep engine.Projection) int {
+		n := 0
+		run := ep.Runs[f.runID]
+		for _, step := range run.Steps {
+			if step != nil && step.Kind == engine.StepKindResume && step.WorkPackageID == "WP-1" {
+				n++
+			}
+		}
+		return n
+	}
+	dup, dupErr := b.SubmitCardCommand(ctx, reworkCmd)
+	if dupErr != nil || !dup.Accepted || !dup.Duplicate || dup.CommandID != reworkID {
+		t.Fatalf("同 ID 同 payload 重放应返回 Accepted=true/Duplicate=true：dup=%+v err=%v", dup, dupErr)
+	}
+	if dup.Status != res.Status || dup.Reason != res.Reason {
+		t.Fatalf("Duplicate 应原样带回首次受理的 Status/Reason：first=%+v dup=%+v", res, dup)
+	}
+	if n := countResumeSteps(f.eng.Projection()); n != 1 {
+		t.Fatalf("同 ID 重放不得重复派发续改步骤：resumeSteps=%d", n)
+	}
+	// 旧 Submit 白名单不因 P4d-2 扩张：manual.rework 在旧路径仍被拒。
+	if err := b.Submit(ui.Command{Kind: "manual.rework", SessionID: f.sessionID, Text: "旧路径仍不接线"}); !errors.Is(err, workbench.ErrCommandNotWired) {
+		t.Fatalf("旧 Submit(manual.rework) 仍应返回 ErrCommandNotWired，实际 %v", err)
+	}
+
+	// 释放续改步骤：真实 Runner 写入新内容并提交新 HEAD → 完成走 finishStep default → PkgAwaitingReview。
+	releaseResume()
+	deadline = time.Now().Add(30 * time.Second)
+	var finalRun engine.RunState
+	var finalPkg *engine.PackageState
+	for time.Now().Before(deadline) {
+		ep := f.eng.Projection()
+		finalRun = ep.Runs[f.runID]
+		if pkgNow := finalRun.Packages["WP-1"]; pkgNow != nil &&
+			pkgNow.Status == engine.PkgAwaitingReview && finalRun.PendingManualRework == nil {
+			finalPkg = pkgNow
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalPkg == nil {
+		t.Fatalf("等待续改完成超时（应为 PkgAwaitingReview 且 PendingManualRework 清空）：run=%+v pkg=%+v",
+			f.eng.Projection().Runs[f.runID].PendingManualRework, f.eng.Projection().Runs[f.runID].Packages["WP-1"])
+	}
+	if finalPkg.ReworkRounds != 0 || finalPkg.CodeVersion != codeBefore+1 || finalPkg.ReviewPassed ||
+		finalPkg.ReviewCandidateSHA != "" || finalPkg.ApprovedSHA != "" || finalPkg.PendingDigest != "" ||
+		finalPkg.PendingCandidateSHA != "" || finalPkg.MergeCommit != "" {
+		t.Fatalf("续改完成应不耗自动轮/ReworkRounds=0/CodeVersion+1/清旧候选与待验收绑定：%+v", finalPkg)
+	}
+	if n := countResumeSteps(engine.Projection{Runs: map[string]engine.RunState{f.runID: finalRun}}); n != 1 {
+		t.Fatalf("整条真实链路应恰好创建 1 个 StepKindResume：%d", n)
+	}
+	if step := finalRun.Steps[resumeStepID]; step == nil || step.Status != engine.StepDone {
+		t.Fatalf("续改步骤 %s 应已真实完成：%+v", resumeStepID, step)
+	}
+
+	// 续改完成后同 ID 重放仍为 Duplicate（首次结果），且不调 Runner/不新增步骤。
+	hitsBeforeReplay := hits.Load()
+	replay, replayErr := b.SubmitCardCommand(ctx, reworkCmd)
+	if replayErr != nil || !replay.Accepted || !replay.Duplicate || replay.CommandID != reworkID || replay.Status != res.Status {
+		t.Fatalf("续改完成后同 ID 重放应 Duplicate 首次受理结果：replay=%+v err=%v", replay, replayErr)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := hits.Load(); got != hitsBeforeReplay {
+		t.Fatalf("完成后 Duplicate 不得调用 Runner：before=%d after=%d", hitsBeforeReplay, got)
+	}
+	if n := countResumeSteps(f.eng.Projection()); n != 1 {
+		t.Fatalf("完成后 Duplicate 不得新增续改步骤：resumeSteps=%d", n)
 	}
 }

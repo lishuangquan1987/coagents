@@ -120,9 +120,11 @@ func m3P4bAbandonCard() CardView {
 }
 
 // m3P4bMixedActionCards 模拟服务端在一张卡上混发多种动作且全部标 Enabled=true：
-//   - merge/approve/abandon 是 P4c 危险动作，只渲染/确认各自卡型的唯一白名单动作；
+//   - merge/approve/abandon 是 P4c 危险动作，渲染/确认各自卡型允许的危险动作（P4d-2 起 approval/merge
+//     可与 rework 共存；本夹具只放入主动作，未额外放 rework）；
 //   - review 的 retry 是 P4d-1 已接线的非危险动作（渲染唯一 retry、点击直接同步发送 rework.retry）；
-//   - manual.rework/unknown 仍未接线，不渲染、不确认、不发送；review 的 retry 也不会作为危险动作渲染。
+//   - rework（manual.rework）在 P4d-2 已接线，但只属于 approval/merge 宿主：review 卡上的 rework
+//     不渲染、不确认、不发送（Notice 真实卡型原因）；unknown 仍按未接线拒绝。
 func m3P4bMixedActionCards() []CardView {
 	return []CardView{
 		{
@@ -970,8 +972,8 @@ func TestM3ConfirmFailureKeepsConfirmAndRealNotice(t *testing.T) {
 }
 
 // TestM3CardActionOnlyP4bWhitelistAndEnabled 覆盖 CardAction 的防御边界：
-// 已接线危险动作 abandon/approve/merge 首次点击只建确认、不发命令；review retry（P4d-1）直接发送且
-// 只渲染唯一非危险动作；manual.rework/unknown/answer 即使 Enabled=true 也不建确认/不发命令；
+// 已接线危险动作 abandon/approve/merge/rework 首次点击只建确认、不发命令；review retry（P4d-1）直接发送且
+// 只渲染唯一非危险动作；review 宿主的 rework、unknown、answer 即使 Enabled=true 也不建确认/不发命令；
 // disabled abandon 给真实原因；Abandoned/CommandKind 不符/缺 StepID 均拒绝；不存在的卡/动作拒绝。
 func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	abandoned := m3P4bAbandonCard()
@@ -1001,9 +1003,9 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	f := newM3P4bFake(cards...)
 	c := NewM3Controller(f)
 
-	// P4d 未接线动作（manual.rework）与未知动作即使 Enabled=true 也不确认、不发送。
+	// review 宿主上的 rework（P4d-2 只属于 approval/merge 宿主）与未知动作即使 Enabled=true 也不确认、不发送。
 	for _, tc := range []struct{ cardID, action, want string }{
-		{"card-review-mixed", "rework", "P4d 未接线"},
+		{"card-review-mixed", "rework", "只有人工复核卡或合并卡可提交人工打回"},
 		{"card-review-mixed", "unknown", "P4d 未接线"},
 	} {
 		c.CardAction(tc.cardID, tc.action)
@@ -1040,7 +1042,8 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 			t.Fatalf("P4c 应渲染 %s 的 %s 动作：%+v", tc.cardID, tc.action, got)
 		}
 	}
-	// P4d-1：review 卡只渲染唯一非危险 retry（rework.retry）；manual.rework/unknown 不渲染。
+	// P4d-1：review 卡只渲染唯一非危险 retry（rework.retry）；rework（manual.rework）虽已接线但只属于
+	// approval/merge 宿主，review 卡不渲染；unknown 不渲染。
 	reviewMixed := m3TestViewCard(t, c.View(), "card-review-mixed")
 	if got := m3CardRenderActions(reviewMixed); len(got) != 1 || got[0].Action != "retry" || got[0].CommandKind != "rework.retry" || got[0].Dangerous {
 		t.Fatalf("review 卡应只渲染唯一非危险 retry：%+v", got)
@@ -1637,8 +1640,8 @@ func TestM3CardActionConfirmMinimalAbandonCardWithoutPayload(t *testing.T) {
 
 // TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls 用纯 helper 检查渲染边界：
 // 仅 pending+CanAnswer（且未声明 disabled answer 动作）的问题卡可交互；approval→approve、merge→merge、
-// abandon→abandon（危险需确认）；review→retry（P4d-1 非危险，Enabled 才可点）；manual.rework/未知动作
-// 即使 Enabled=true 也不渲染；禁用原因来自真实字段；草稿/选项 helper 按原文/trim 口径。
+// abandon→abandon（危险需确认）；review→retry（P4d-1 非危险，Enabled 才可点）；review 宿主的 rework/
+// 未知动作即使 Enabled=true 也不渲染；禁用原因来自真实字段；草稿/选项 helper 按原文/trim 口径。
 func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 	fixture := m3P4CardsFixture()
 	// 夹具：approval 的 approve、merge 的 merge、abandon 的 abandon 是合法需确认交互；
@@ -1703,7 +1706,7 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 		t.Fatalf("CanAnswer=false 应展示 AnswerReason：ok=%v why=%q", ok, why)
 	}
 
-	// 已接线动作渲染：merge/approve 危险动作；review 只渲染 retry（非危险直发），manual.rework/unknown 不渲染。
+	// 已接线动作渲染：merge/approve 危险动作；review 只渲染 retry（非危险直发），review 宿主的 rework/unknown 不渲染。
 	for _, card := range m3P4bMixedActionCards() {
 		got := m3CardRenderActions(card)
 		switch card.ID {

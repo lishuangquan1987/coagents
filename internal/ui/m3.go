@@ -38,11 +38,11 @@ type M3View struct {
 	// P4b 起 Card.DraftAnswers 叠加控制器本次本地草稿，CardConfirm 为待二次确认的危险动作；
 	// 两者都不是 Engine 持久事实，成功与否以下一次 provider 刷新为准。
 	Cards []CardView
-	// CardConfirm 是控制器持有的危险动作待确认快照（P4c：approve/merge/abandon）；无待确认时为 nil。
+	// CardConfirm 是控制器持有的危险动作待确认快照（approve/merge/abandon/rework）；无待确认时为 nil。
 	// 它保留用户的确认输入便于失败后重试；对应卡片消失/动作禁用时 ConfirmCardAction 会重新校验并拒绝发送。
 	CardConfirm *CardConfirmView
-	// CardSubmitting 是默认桌面包装层当前正在异步提交的 approve/merge 确认快照；无异步提交时为 nil。
-	// 它只表示「正在提交…（等待 Engine 合并结果）」，不是业务成功/发布事实；提交结束或会话切换后清空。
+	// CardSubmitting 是默认桌面包装层当前正在异步提交的 approve/merge/rework 确认快照；无异步提交时为 nil。
+	// 它只表示「正在提交…」，不是业务成功/发布/打回事实；提交结束或会话切换后清空。
 	// 同步调用 ConfirmCardAction 的测试/直接调用方不会设置它；旧调用方不读取时为 nil。
 	CardSubmitting *CardSubmittingView
 	// Sessions 是当前 M1 视图的全部工作会话（含未冻结草稿、已冻结/已关闭会话及其 Run 状态），
@@ -105,10 +105,10 @@ type M3Controller struct {
 	// cardDrafts 是按 cardID → questionID 保存的问题回答草稿（原文，不写 Question.Answers/Exam，
 	// 不发 Engine 命令）；仅由 SetCardAnswer 写入、成功回答/切换会话/新建/打开工作区时清空。
 	cardDrafts map[string]map[string]string
-	// pendingConfirm 是危险动作的待二次确认状态（P4c：approve/merge/abandon）；View 以 CardConfirm 拷贝暴露。
+	// pendingConfirm 是危险动作的待二次确认状态（approve/merge/abandon/rework）；View 以 CardConfirm 拷贝暴露。
 	// 第一次 CardAction 只设置它不发送；CancelCardConfirm 或成功确认后清空。
 	pendingConfirm *CardConfirmView
-	// cardSubmitting 是默认层异步确认（仅 approve/merge）的提交快照，受 c.mu 保护；非 nil 时拒绝重复确认，
+	// cardSubmitting 是默认层异步确认（approve/merge/rework）的提交快照，受 c.mu 保护；非 nil 时拒绝重复确认，
 	// 忽略输入修改/取消，View 以 CardSubmitting 深拷贝暴露；提交结束或 resetSessionViewLocked 清空。
 	cardSubmitting *m3CardSubmitting
 	// sessionEpoch 在 resetSessionViewLocked 时递增；切换会话前启动的异步确认完成后据此不把结果写回新会话。

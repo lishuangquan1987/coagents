@@ -38,10 +38,11 @@ func (b *Backend) M3Cards(sessionID string) ([]ui.CardView, error) {
 	return out, nil
 }
 
-// SubmitCardCommand 实现 ui.CardCommandSink：把 P4b/P4c/P4d-1 交互卡片命令转成一条 engine.Command
+// SubmitCardCommand 实现 ui.CardCommandSink：把 P4b/P4c/P4d 交互卡片命令转成一条 engine.Command
 // 交给真实 Engine。白名单仅 questions.answer、stop.abandon（P4b）、manual.approve、package.merge（P4c）、
-// rework.retry（P4d-1 review retry）：manual.rework/retry/rework/未知或空 Kind 一律返回包装
-// ErrCommandNotWired 的错误，不调用 Engine，也不改任何投影或本地状态（旧 Submit 的白名单同样不因 P4 扩张）。
+// rework.retry（P4d-1 review retry）、manual.rework（P4d-2 人工打回）：retry/rework/未知或空 Kind 一律
+// 返回包装 ErrCommandNotWired 的错误，不调用 Engine，也不改任何投影或本地状态（旧 Submit 的白名单同样
+// 不因 P4 扩张，manual.rework/rework.retry 在旧 Submit 仍拒）。
 //
 // 语义：
 //   - cmd.ID 是调用方确定的幂等键（actionID），为空时直接拒绝，绝不自动生成新 ID；
@@ -56,8 +57,8 @@ func (b *Backend) M3Cards(sessionID string) ([]ui.CardView, error) {
 //   - ctx 只用于提交前/等锁后的取消检查；Engine.Submit 同步且不接受 ctx，提交后不回滚；
 //   - questions.answer/stop.abandon/rework.retry 经 submitEngineCommand 提交（仅对「缓存失败重复」换一次
 //     attempt ID，同 P2 I1）：rework.retry 是非危险、可安全重放的快速重试命令，允许该兜底重试；
-//     manual.approve/package.merge 是危险的真实 Git/人工放行动作，**禁用**该自动换 ID 重试，
-//     只用原 actionID 调一次 b.eng.Submit，由 Engine 的 ledger/对账按原 ID 处理（绝不凭新 ID 重放）。
+//     manual.approve/package.merge/manual.rework 是危险的真实 Git/人工放行/人工打回动作，**禁用**该自动换
+//     ID 重试，只用原 actionID 调一次 b.eng.Submit，由 Engine 的 ledger/对账按原 ID 处理（绝不凭新 ID 重放）。
 //     再用 finishCommand 把 Accepted=false/err 如实返回：不把失败变成功、不吞错误；已接受命令的
 //     Warnings 记录到 lastWarning（成功且无告警时清空），并原样放进返回结果；
 //   - 不本地更新任何业务状态、卡片、草稿或回执，答案/放弃结果完全由下一次 Engine 投影刷新体现。
@@ -69,8 +70,9 @@ func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui
 	case engine.CmdManualApprove:
 	case engine.CmdPackageMerge:
 	case engine.CmdRetryRework:
+	case engine.CmdManualRework:
 	default:
-		return out, fmt.Errorf("%w: 卡片命令 kind=%q 尚未接线（已支持 questions.answer/stop.abandon/manual.approve/package.merge/rework.retry；manual.rework 等仍未接线）", ErrCommandNotWired, cmd.Kind)
+		return out, fmt.Errorf("%w: 卡片命令 kind=%q 尚未接线（已支持 questions.answer/stop.abandon/manual.approve/package.merge/rework.retry/manual.rework；retry/rework 等仍未接线）", ErrCommandNotWired, cmd.Kind)
 	}
 	if strings.TrimSpace(cmd.ID) == "" {
 		// 空/纯空白 ID 连可回执的命令身份都没有：返回零回执，不回显空白 ID，绝不自动生成。
@@ -116,7 +118,7 @@ func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui
 	if cardCommandUsesCachedFailureRetry(cmd.Kind) {
 		res, err = b.submitEngineCommand(engineCmd)
 	} else {
-		// 危险动作（manual.approve/package.merge）绝不走 submitEngineCommand 的「缓存失败换新 attempt ID 重试」：
+		// 危险动作（manual.approve/package.merge/manual.rework）绝不走 submitEngineCommand 的「缓存失败换新 attempt ID 重试」：
 		// 失败对账由 Engine handler 按原 actionID 的 ledger/pending/审计/Git 证据完成，换新 ID 可能绕过幂等/对账。
 		// 仅原样提交一次；重复成功由 ledger 返回 Duplicate，同 ID 异内容由 Engine 返回 ErrDuplicateID。
 		res, err = b.eng.Submit(engineCmd)
@@ -141,12 +143,12 @@ func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui
 }
 
 // cardCommandUsesCachedFailureRetry 报告某卡片命令是否允许复用 submitEngineCommand 的「已缓存失败结果
-// 重复时换一次新 attempt ID 重试」。**仅** manual.approve/package.merge 属危险动作返回 false（必须始终
-// 以调用方确定的同一 actionID 提交并由 Engine 按原 ID 对账/幂等）；questions.answer/stop.abandon（P4b）
-// 与 rework.retry（P4d-1 非危险、可安全重放）返回 true。
+// 重复时换一次新 attempt ID 重试」。**仅** manual.approve/package.merge/manual.rework 属危险动作返回 false
+// （必须始终以调用方确定的同一 actionID 提交并由 Engine 按原 ID 对账/幂等）；questions.answer/stop.abandon
+// （P4b）与 rework.retry（P4d-1 非危险、可安全重放）返回 true。
 func cardCommandUsesCachedFailureRetry(kind string) bool {
 	switch kind {
-	case engine.CmdManualApprove, engine.CmdPackageMerge:
+	case engine.CmdManualApprove, engine.CmdPackageMerge, engine.CmdManualRework:
 		return false
 	case engine.CmdQuestionAnswer, engine.CmdAbandonStop, engine.CmdRetryRework:
 		return true

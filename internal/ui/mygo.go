@@ -507,11 +507,11 @@ type M3Actions struct {
 	SetDraftInput  func(text string)
 	SubmitInput    func(text string) bool
 	Cancel         func()
-	// P4c 卡片交互回调：回答草稿/提交走 questions.answer；危险动作（approve/merge/abandon）先进入
-	// 控制器内联确认区、二次确认后才发送 manual.approve/package.merge/stop.abandon；
+	// 卡片交互回调：回答草稿/提交走 questions.answer；危险动作（approve/merge/abandon/rework）先进入
+	// 控制器内联确认区、二次确认后才发送 manual.approve/package.merge/stop.abandon/manual.rework；
 	// 取消确认/改原因/勾选复核不发命令（ReviewedDiff 仅 approve 必选）。
-	// 默认装配（defaultM3Actions）里 ConfirmCardAction 指向 ConfirmCardActionAsync：approve/merge 在非渲染
-	// goroutine 提交（M3View.CardSubmitting 展示等待态），abandon 仍同步；调用方自定义回调时原样保留。
+	// 默认装配（defaultM3Actions）里 ConfirmCardAction 指向 ConfirmCardActionAsync：approve/merge/rework
+	// 在非渲染 goroutine 提交（M3View.CardSubmitting 展示等待态），abandon 仍同步；调用方自定义回调时原样保留。
 	SetCardAnswer     func(cardID, questionID, value string)
 	SubmitCardAnswer  func(cardID string) bool
 	CardAction        func(cardID, action string)
@@ -641,7 +641,7 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 		in.SetReviewedDiff = c.SetReviewedDiff
 	}
 	if in.ConfirmCardAction == nil {
-		// 默认桌面包装层：approve/merge 的非渲染 goroutine 提交由 ConfirmCardActionAsync 负责；abandon 仍同步。
+		// 默认桌面包装层：approve/merge/rework 的非渲染 goroutine 提交由 ConfirmCardActionAsync 负责；abandon 仍同步。
 		in.ConfirmCardAction = c.ConfirmCardActionAsync
 	}
 	if in.CancelCardConfirm == nil {
@@ -923,7 +923,8 @@ func renderM3ChatPanel(v M3View, actions M3Actions, cardSigs *m3CardSignals) {
 		// 卡片区：位于成员头像条之后、群聊消息流之前；无卡且无待确认区时完全不建节点
 		// （无「空卡片」占位）。P4b 渲染 pending+CanAnswer 问题回答控件；P4c 渲染 approval/merge/
 		// abandon 的需确认入口与二次确认区；P4d-1 渲染 review 的非危险 retry 直发按钮（不进入确认区）；
-		// manual.rework 等未接线动作不渲染、不发送。
+		// P4d-2 渲染 approval/merge 的附加危险 rework（manual.rework）需确认入口（可与 approve/merge 共存）；
+		// 仅作为 action 名的 "manual.rework"、无 rework 动作与未知动作不渲染、不发送。
 		if m3ShouldRenderCards(v.Cards) || v.CardConfirm != nil {
 			renderM3Cards(v, actions, cardSigs)
 		}

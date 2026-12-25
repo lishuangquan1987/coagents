@@ -391,11 +391,12 @@ func TestCardViewFromEngineDeepCopiesReferences(t *testing.T) {
 }
 
 // TestCardCommandUsesCachedFailureRetryOnlyForSafeKinds 验证 SubmitCardCommand 选择提交路径的纯判据：
-// **仅** manual.approve/package.merge 是危险动作，不得复用 submitEngineCommand 的「已缓存失败换新
-// attempt ID 重试」（必须始终以调用方 actionID 原样提交、由 Engine 按原 ID 对账/幂等）；questions.answer/
-// stop.abandon 保持 P4b 旧的允许语义；rework.retry（P4d-1）是非危险、可安全重放的快速重试命令，也允许。
+// **仅** manual.approve/package.merge/manual.rework 是危险动作，不得复用 submitEngineCommand 的「已缓存
+// 失败换新 attempt ID 重试」（必须始终以调用方 actionID 原样提交、由 Engine 按原 ID 对账/幂等）；
+// questions.answer/stop.abandon 保持 P4b 旧的允许语义；rework.retry（P4d-1）是非危险、可安全重放的快速
+// 重试命令，也允许。
 func TestCardCommandUsesCachedFailureRetryOnlyForSafeKinds(t *testing.T) {
-	for _, kind := range []string{engine.CmdManualApprove, engine.CmdPackageMerge} {
+	for _, kind := range []string{engine.CmdManualApprove, engine.CmdPackageMerge, engine.CmdManualRework} {
 		if cardCommandUsesCachedFailureRetry(kind) {
 			t.Fatalf("危险动作 kind=%q 不得允许缓存失败换新 attempt ID 重试", kind)
 		}

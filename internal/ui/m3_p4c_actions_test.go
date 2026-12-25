@@ -620,7 +620,8 @@ func TestM3P4cActionRejectsUnavailableOrUnwired(t *testing.T) {
 		t.Fatalf("work=auto 的 merge 即使误标 Enabled 也不得渲染可点按钮：%+v", got)
 	}
 
-	// manual.rework/未知动作：即使 Enabled 也不确认、不发送、不渲染；answer 仍只引导 SubmitCardAnswer。
+	// review 卡上的 rework（manual.rework）在 P4d-2 已接线为危险动作，但 review 不是合法宿主：仍不确认、
+	// 不发送、不渲染，Notice 给出真实卡型原因；未知动作仍按「未接线」拒绝。answer 仍只引导 SubmitCardAnswer。
 	unwired := CardView{
 		ID: "card-review-p4d", Kind: CardKindReview, SessionID: "s1", RunID: "run-1", PackageID: "pkg-c",
 		Status: "incomplete", Title: "审阅结论", Review: &ReviewCardView{Verdict: "incomplete"},
@@ -631,14 +632,18 @@ func TestM3P4cActionRejectsUnavailableOrUnwired(t *testing.T) {
 	}
 	f := newM3P4bFake(unwired, m3P4bQuestionCard())
 	c := NewM3Controller(f)
-	for _, action := range []string{"rework", "unknown"} {
+	for _, tc := range []struct{ action, want string }{
+		{"rework", "只有人工复核卡或合并卡可提交人工打回"},
+		{"unknown", "P4d 未接线"},
+	} {
+		action := tc.action
 		c.CardAction(unwired.ID, action)
-		if v := c.View(); v.CardConfirm != nil || !strings.Contains(v.Notice, "P4d 未接线") {
-			t.Fatalf("未接线/未知动作 %q 不得设确认，应 Notice 未接线：confirm=%+v notice=%q", action, v.CardConfirm, v.Notice)
+		if v := c.View(); v.CardConfirm != nil || !strings.Contains(v.Notice, tc.want) {
+			t.Fatalf("动作 %q 不得设确认，应 Notice %q：confirm=%+v notice=%q", action, tc.want, v.CardConfirm, v.Notice)
 		}
 	}
 	if got := m3CardRenderActions(unwired); len(got) != 0 {
-		t.Fatalf("未接线/未知动作不得渲染按钮：%+v", got)
+		t.Fatalf("review 卡的 rework/未知动作不得渲染按钮：%+v", got)
 	}
 	// P4d-1：review 卡上 enabled 的 retry 是唯一非危险直发动作（只渲染 retry；不显示需确认）。
 	retryable := CardView{

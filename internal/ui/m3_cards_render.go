@@ -115,12 +115,13 @@ func (s *m3CardSignals) retain(cards []CardView, confirm *CardConfirmView) {
 }
 
 // renderM3Cards 按 provider 顺序渲染卡片与控制器待确认区。
-// 只读事实来自 Card 的只读字段；P4b 对 pending+CanAnswer 的问题卡渲染回答控件；P4c 对 approval 的
-// approve、merge 的 merge、abandon 的 abandon 渲染「需确认」入口（首次点击只走 actions.CardAction
-// 建立确认，不发送），并在 v.CardConfirm 非空时渲染二次确认区（异步提交期间按 v.CardSubmitting 禁用
-// 按钮/输入并显示「正在提交…（等待 Engine 合并结果）」）；P4d-1 对 review 的 retry 渲染非危险直发按钮
-// （不显示「需确认」，点击直接走 actions.CardAction 同步提交 rework.retry）；answer 由问题提交控件承载；
-// manual.rework/未知动作不渲染也不执行。sigs 为 nil 时临时创建（仅 RenderM3Desktop 静态快照）。
+// 只读事实来自 Card 的只读字段；P4b 对 pending+CanAnswer 的问题卡渲染回答控件；P4c/P4d-2 对 approval 的
+// approve、merge 的 merge、abandon 的 abandon 与 approval/merge 的附加 rework 渲染「需确认」入口（首次
+// 点击只走 actions.CardAction 建立对应动作的确认，不发送），并在 v.CardConfirm 非空时渲染二次确认区
+// （异步提交期间按 v.CardSubmitting 禁用按钮/输入并显示对应「正在提交…」文案）；P4d-1 对 review 的
+// retry 渲染非危险直发按钮（不显示「需确认」，点击直接走 actions.CardAction 同步提交 rework.retry）；
+// answer 由问题提交控件承载；manual.rework 作为 action 名与未知动作不渲染也不执行。sigs 为 nil 时临时
+// 创建（仅 RenderM3Desktop 静态快照）。
 func renderM3Cards(v M3View, actions M3Actions, sigs *m3CardSignals) {
 	if sigs == nil {
 		sigs = newM3CardSignals()
@@ -299,23 +300,40 @@ func renderM3CardRetryAction(card CardView, actions M3Actions) {
 	})
 }
 
-// renderM3CardDangerAction 渲染 approval/merge/abandon 卡的 P4c 危险动作入口：每张卡只取该卡型唯一
-// 支持的 Engine 动作（approve/merge/abandon），其它动作（answer/retry/manual.rework/未知）一律不渲染；
-// 状态校验通过时显示「需确认」按钮，点击只调用 actions.CardAction(card.ID, action) 打开确认区，绝不
-// 直接发送或自动勾选 ReviewedDiff；disabled 时显示禁用按钮与真实原因（无原因或目标不完整不显示按钮）；
-// 已放弃/已发布/审批已终结的卡只读展示（m3CardRenderActions 返回空）。
+// renderM3CardDangerAction 渲染 approval/merge/abandon 卡的 Engine 危险动作入口：遍历
+// m3CardRenderActions 返回的全部动作按钮（approval 为 approve + rework、merge 为 merge + rework、
+// abandon 仅 abandon；顺序保持既有主动作在前、rework 在后），每个动作各自独立渲染/禁用/给出真实原因；
+// 其它动作（answer/retry/unknown）一律不渲染。状态校验通过时显示「需确认」按钮，点击只调用
+// actions.CardAction(card.ID, action) 打开对应动作的确认区，绝不直接发送或自动勾选 ReviewedDiff；
+// disabled 时显示禁用按钮与真实原因（无原因或目标不完整不显示按钮）；已放弃/已发布/审批已终结的卡
+// 只读展示（m3CardRenderActions 返回空）。异步提交中（CardSubmitting 同卡）：正在提交的动作显示禁用
+// 的「正在提交…」入口；同卡其它危险动作也禁用（controller 的顶层 guard 会拒绝重入），避免误导可点。
 func renderM3CardDangerAction(card CardView, submitting *CardSubmittingView, actions M3Actions) {
 	buttons := m3CardRenderActions(card)
 	if len(buttons) == 0 {
 		return
 	}
-	btn := buttons[0]
+	for _, btn := range buttons {
+		renderM3CardDangerActionButton(card, btn, submitting, actions)
+	}
+}
+
+// renderM3CardDangerActionButton 渲染单张卡上的单个危险动作按钮（见 renderM3CardDangerAction）。
+func renderM3CardDangerActionButton(card CardView, btn CardButton, submitting *CardSubmittingView, actions M3Actions) {
 	label := m3NonEmpty(btn.Label, m3CardActionLabel(btn.Action))
 	// 该卡动作正在异步提交：显示禁用的「正在提交…」按钮，禁止重复点击（controller 也会拒绝重入）。
 	if m3CardDangerActionSubmitting(card, btn, submitting) {
 		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
 			ant.Button(label+"（需确认）", ant.Danger(), ant.Disabled(true))
-			ant.Paragraph(m3CardSubmittingText, ant.TextSecondary())
+			ant.Paragraph(m3CardSubmittingTextFor(btn.Action), ant.TextSecondary())
+		})
+		return
+	}
+	// 同卡其它危险动作正在异步提交：本动作同样禁用并说明等待（controller 顶层 guard 本会拒绝）。
+	if submitting != nil && submitting.CardID == card.ID {
+		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Button(label+"（需确认）", ant.Danger(), ant.Disabled(true))
+			ant.Paragraph("同卡片其它动作"+m3CardSubmittingTextFor(submitting.Action)+"，请稍候。", ant.TextSecondary())
 		})
 		return
 	}
@@ -342,7 +360,9 @@ func renderM3CardDangerAction(card CardView, submitting *CardSubmittingView, act
 //   - abandon 保留 StepID/成员/步骤状态（多个 abandon 卡常共用同一标题，必须靠它们区分确认目标）；
 //   - approve 展示 exact CandidateSHA 与必须勾选「我已复核差异」的人工复核提示；
 //   - merge 展示 exact CandidateSHA/ExpectedDigest/ManualOnly/WorkMode；
-//   - 三种动作都展示首次点击时冻结的 RunID/PackageID（非空时）。
+//   - rework 展示 exact CandidateSHA（merge 宿主另展示冻结的 ExpectedDigest/ManualOnly/WorkMode）与
+//     「人工打回需填原因、无需 ReviewedDiff」提示；
+//   - 四种动作都展示首次点击时冻结的 RunID/PackageID（非空时）。
 //
 // 展示内容即用户实际授权的目标；ConfirmCardAction 会逐项与最新 View 重算值比对，任一变化即拒绝发送。
 func m3CardConfirmTargetLines(c CardConfirmView) []string {
@@ -366,6 +386,16 @@ func m3CardConfirmTargetLines(c CardConfirmView) []string {
 		appendBinding("ExpectedDigest", c.ExpectedDigest)
 		lines = append(lines, "ManualOnly："+m3BoolText(c.ManualOnly))
 		lines = append(lines, "WorkMode："+m3NonEmpty(c.WorkMode, "（未提供）"))
+	case m3CardActionRework:
+		appendBinding("CandidateSHA", c.CandidateSHA)
+		appendBinding("ExpectedDigest", c.ExpectedDigest)
+		if c.WorkMode != "" {
+			lines = append(lines,
+				"ManualOnly："+m3BoolText(c.ManualOnly),
+				"WorkMode："+c.WorkMode,
+			)
+		}
+		lines = append(lines, "人工打回：必须填写原因（按原文提交）；无需勾选 ReviewedDiff（manual.rework 不发送该字段）")
 	case m3CardActionAbandon:
 		parts := make([]string, 0, 3)
 		if id := strings.TrimSpace(c.StepID); id != "" {
@@ -388,23 +418,24 @@ func m3CardConfirmTargetLines(c CardConfirmView) []string {
 	return lines
 }
 
-// renderM3CardConfirm 渲染控制器持有的危险动作确认区（P4c：approve/merge/abandon）：Alert 警告 +
+// renderM3CardConfirm 渲染控制器持有的危险动作确认区（approve/merge/abandon/rework）：Alert 警告 +
 // 目标摘要（m3CardConfirmTargetLines）+ CommandKind/动作 + 必填原因 TextArea（OnChange →
 // SetConfirmReason）+ 仅 approve 的 ReviewedDiff Checkbox（OnChange → SetReviewedDiff）+ 确认/取消按钮。
 // 确认按钮只调用 ConfirmCardAction，由控制器重新校验最新卡片/动作/冻结目标（候选/摘要/步骤/RunID/
 // PackageID）/原因/复核勾选后才发送；取消只调用 CancelCardConfirm，不发任何命令。重渲染/关闭/超时
-// 不会自动确认或自动勾选；merge/abandon 不渲染 checkbox，也绝不发送 ReviewedDiff。
-// submitting 非 nil 且匹配当前确认时（默认层异步 approve/merge 提交中）：显示「正在提交…（等待 Engine
-// 合并结果）」Alert，禁用原因/复核输入与确认/取消按钮；是否完成以下一次 View 刷新为准。
+// 不会自动确认或自动勾选；merge/abandon/rework 不渲染 checkbox，也绝不发送 ReviewedDiff。
+// submitting 非 nil 且匹配当前确认时（默认层异步 approve/merge/rework 提交中）：显示对应「正在提交…」
+// Alert，禁用原因/复核输入与确认/取消按钮；是否完成以下一次 View 刷新为准。
 func renderM3CardConfirm(confirm CardConfirmView, submitting *CardSubmittingView, actions M3Actions, sigs *m3CardSignals) {
 	label := m3NonEmpty(confirm.Label, m3CardActionLabel(confirm.Action))
 	isSubmitting := m3CardConfirmSubmitting(confirm, submitting)
+	submittingText := m3CardSubmittingTextFor(confirm.Action)
 	ant.Card("确认卡片动作："+label, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.Alert("危险动作需要二次确认", ant.AlertType(ant.StatusWarning), ant.AlertDescription(
 				"此操作只会在点击「确认提交」后发送；取消、关闭或重渲染都不会自动确认。"))
 			if isSubmitting {
-				ant.Alert(m3CardSubmittingText, ant.AlertType(ant.StatusWarning), ant.AlertDescription(
+				ant.Alert(submittingText, ant.AlertType(ant.StatusWarning), ant.AlertDescription(
 					"命令已发出，正在等待 Engine 结果；提交期间按钮与输入已禁用，请勿重复点击，结果以下一次刷新为准。"))
 			}
 			for _, line := range m3CardConfirmTargetLines(confirm) {
@@ -420,6 +451,9 @@ func renderM3CardConfirm(confirm CardConfirmView, submitting *CardSubmittingView
 				ant.Paragraph("提示：必须勾选「我已复核差异」并填写原因；未勾选时点击确认会被拒绝且不会发送。", ant.TextSecondary())
 			case m3CardActionMerge:
 				ant.Paragraph("提示：确认合并会按以上精确 CandidateSHA 与 ExpectedDigest 执行一次真实 Git 合并；是否已发布以下一次 Engine 刷新为准，不在本地标记。", ant.TextSecondary())
+			case m3CardActionRework:
+				ant.Paragraph("提示：人工打回会先取消该包在飞的写者并等待停止证据，再由 Engine 决定是否派发同成员的续改步骤；是否生效以下一次 Engine 刷新为准，不在本地标记成功。", ant.TextSecondary())
+				ant.Paragraph("提示：人工打回必须填写原因；不要求也不发送 ReviewedDiff（无需勾选「我已复核差异」）。", ant.TextSecondary())
 			case m3CardActionAbandon:
 				ant.Paragraph("提示：放弃等待只保留墓碑与写域阻断，不等于停止已证实；提交后是否生效以下一次 Engine 刷新为准。", ant.TextSecondary())
 			}
@@ -439,7 +473,7 @@ func renderM3CardConfirm(confirm CardConfirmView, submitting *CardSubmittingView
 					ant.Paragraph("原因不能为空或只含空白；此时点击确认会被拒绝且不会发送。", ant.TextSecondary())
 				}
 			}
-			// ReviewedDiff 只属于 approve：必须由真实复选信号写入，默认 false、不自动勾选；merge/abandon
+			// ReviewedDiff 只属于 approve：必须由真实复选信号写入，默认 false、不自动勾选；merge/abandon/rework
 			// 即使确认快照误标 NeedReviewedDiff 也不渲染 checkbox，确认时忽略该值。
 			if confirm.Action == m3CardActionApprove {
 				sig := sigs.reviewedDiff(confirm.CardID, confirm.Action)
@@ -487,10 +521,11 @@ func m3CardDangerActionSubmitting(card CardView, btn CardButton, submitting *Car
 	return submitting != nil && submitting.CardID == card.ID && submitting.Action == btn.Action
 }
 
-// m3CardSubmittingLines 生成「正在提交…」区域的纯文本（可测）：固定等待文案 + 动作 + 目标卡片 ID +
-// 已冻结的候选/摘要。它只用于渲染/测试，不参与发送或业务状态。
+// m3CardSubmittingLines 生成「正在提交…」区域的纯文本（可测）：按动作的等待文案（approve/merge 仍为
+// 「等待 Engine 合并结果」，rework 为「等待 Engine 人工打回结果」）+ 动作 + 目标卡片 ID + 已冻结的
+// 候选/摘要。它只用于渲染/测试，不参与发送或业务状态。
 func m3CardSubmittingLines(sub CardSubmittingView) []string {
-	lines := []string{m3CardSubmittingText}
+	lines := []string{m3CardSubmittingTextFor(sub.Action)}
 	label := m3NonEmpty(sub.Label, m3CardActionLabel(sub.Action))
 	lines = append(lines, "动作："+label+"（action="+sub.Action+"）")
 	if id := strings.TrimSpace(sub.CardID); id != "" {
@@ -506,12 +541,12 @@ func m3CardSubmittingLines(sub CardSubmittingView) []string {
 }
 
 // renderM3CardSubmitting 在 CardConfirm 已清但 CardSubmitting 尚未清的短暂窗口渲染纯等待态（无按钮）：
-// 显示「正在提交…（等待 Engine 合并结果）」与已冻结目标；不提供确认/取消，也不本地标成功。
+// 显示按动作的「正在提交…」等待文案与已冻结目标；不提供确认/取消，也不本地标成功。
 func renderM3CardSubmitting(sub CardSubmittingView) {
 	label := m3NonEmpty(sub.Label, m3CardActionLabel(sub.Action))
 	ant.Card("正在提交："+label, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
-			ant.Alert(m3CardSubmittingText, ant.AlertType(ant.StatusWarning), ant.AlertDescription(
+			ant.Alert(m3CardSubmittingTextFor(sub.Action), ant.AlertType(ant.StatusWarning), ant.AlertDescription(
 				"命令已发出，正在等待 Engine 结果；结果以下一次刷新为准。"))
 			for _, line := range m3CardSubmittingLines(sub)[1:] {
 				ant.Paragraph(line, ant.TextStrong())
