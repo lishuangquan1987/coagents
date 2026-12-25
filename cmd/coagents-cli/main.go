@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"coagents/internal/driverboot"
 	"coagents/internal/roles"
 	"coagents/internal/ui"
 	"coagents/internal/workbench"
@@ -232,41 +233,6 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// parsePermissionModes 解析 COAGENTS_DSH_PERMISSION_MODES：逗号分隔的 sandbox=preset 列表，键值两侧
-// 允许空白。空字符串返回 nil；空项、缺 '=' 或多余 '='、空键、空 preset、重复键均返回错误，绝不猜测
-// 默认 preset 或静默丢弃非法条目。与桌面 cmd/coagents 的 parser 语义一致（P6 可再统一共享）。
-func parsePermissionModes(raw string) (map[string]string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	modes := make(map[string]string)
-	for i, part := range strings.Split(raw, ",") {
-		entryNo := i + 1
-		entry := strings.TrimSpace(part)
-		if entry == "" {
-			return nil, fmt.Errorf("第 %d 项为空（格式: read-only=<preset>,workspace-write=<preset>）", entryNo)
-		}
-		if strings.Count(entry, "=") != 1 {
-			return nil, fmt.Errorf("第 %d 项 %q 格式非法（必须恰好一个 '='，格式: sandbox=preset）", entryNo, entry)
-		}
-		key, value, _ := strings.Cut(entry, "=")
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" {
-			return nil, fmt.Errorf("第 %d 项缺少 sandbox 键（格式: sandbox=preset）", entryNo)
-		}
-		if value == "" {
-			return nil, fmt.Errorf("第 %d 项键 %q 的 preset 值为空，拒绝猜测默认值", entryNo, key)
-		}
-		if _, dup := modes[key]; dup {
-			return nil, fmt.Errorf("键 %q 重复声明，拒绝猜测采用哪一个 preset", key)
-		}
-		modes[key] = value
-	}
-	return modes, nil
-}
-
 func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Git 工作目录（必填）")
@@ -290,7 +256,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "run: -timeout 不能为负数（收到 %s；0 表示无限）\n", timeout.String())
 		return 2
 	}
-	modes, perr := parsePermissionModes(os.Getenv("COAGENTS_DSH_PERMISSION_MODES"))
+	modes, perr := driverboot.ParsePermissionModes(os.Getenv("COAGENTS_DSH_PERMISSION_MODES"))
 	if perr != nil {
 		fmt.Fprintf(stderr, "run: 无效的 COAGENTS_DSH_PERMISSION_MODES: %v\n", perr)
 		return 1

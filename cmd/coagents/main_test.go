@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"coagents/internal/agent/discovery"
+	"coagents/internal/driverboot"
 	"coagents/internal/runlock"
 )
 
@@ -155,15 +156,15 @@ func TestParsePermissionModes(t *testing.T) {
 		{"danger-full-access=full-preset", map[string]string{"danger-full-access": "full-preset"}},
 	}
 	for _, tc := range valid {
-		got, err := parsePermissionModes(tc.raw)
+		got, err := driverboot.ParsePermissionModes(tc.raw)
 		if err != nil {
-			t.Fatalf("parsePermissionModes(%q) 应成功，实际 %v", tc.raw, err)
+			t.Fatalf("driverboot.ParsePermissionModes(%q) 应成功，实际 %v", tc.raw, err)
 		}
 		if !reflect.DeepEqual(got, tc.want) {
-			t.Fatalf("parsePermissionModes(%q) = %v, want %v", tc.raw, got, tc.want)
+			t.Fatalf("driverboot.ParsePermissionModes(%q) = %v, want %v", tc.raw, got, tc.want)
 		}
 	}
-	if got, _ := parsePermissionModes(""); got != nil {
+	if got, _ := driverboot.ParsePermissionModes(""); got != nil {
 		t.Fatalf("空字符串应返回 nil map，实际 %v", got)
 	}
 
@@ -181,9 +182,9 @@ func TestParsePermissionModes(t *testing.T) {
 		"read-only=ro=extra",
 	}
 	for _, raw := range invalid {
-		got, err := parsePermissionModes(raw)
+		got, err := driverboot.ParsePermissionModes(raw)
 		if err == nil || got != nil {
-			t.Fatalf("parsePermissionModes(%q) 应失败且不返回映射，实际 map=%v err=%v", raw, got, err)
+			t.Fatalf("driverboot.ParsePermissionModes(%q) 应失败且不返回映射，实际 map=%v err=%v", raw, got, err)
 		}
 	}
 }

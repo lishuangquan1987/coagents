@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"coagents/internal/agent/discovery"
+	"coagents/internal/driverboot"
 	"coagents/internal/runlock"
 	"coagents/internal/ui"
 	"coagents/internal/workbench"
@@ -119,7 +120,7 @@ func parseCLI(args []string, getenv func(string) string) (cliConfig, error) {
 		}
 		globalDir = gd
 	}
-	modes, err := parsePermissionModes(getenv("COAGENTS_DSH_PERMISSION_MODES"))
+	modes, err := driverboot.ParsePermissionModes(getenv("COAGENTS_DSH_PERMISSION_MODES"))
 	if err != nil {
 		return cliConfig{}, fmt.Errorf("无效的 COAGENTS_DSH_PERMISSION_MODES: %w", err)
 	}
@@ -132,41 +133,6 @@ func parseCLI(args []string, getenv func(string) string) (cliConfig, error) {
 		globalDir:       globalDir,
 		permissionModes: modes,
 	}, nil
-}
-
-// parsePermissionModes 解析 COAGENTS_DSH_PERMISSION_MODES：逗号分隔的 sandbox=preset 列表，键值两侧
-// 允许空白。空字符串返回 nil；空项、缺 '=' 或多余 '='、空键、空 preset、重复键均返回错误，绝不猜测
-// 默认 preset 或静默丢弃非法条目。
-func parsePermissionModes(raw string) (map[string]string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	modes := make(map[string]string)
-	for i, part := range strings.Split(raw, ",") {
-		entryNo := i + 1
-		entry := strings.TrimSpace(part)
-		if entry == "" {
-			return nil, fmt.Errorf("第 %d 项为空（格式: read-only=<preset>,workspace-write=<preset>）", entryNo)
-		}
-		if strings.Count(entry, "=") != 1 {
-			return nil, fmt.Errorf("第 %d 项 %q 格式非法（必须恰好一个 '='，格式: sandbox=preset）", entryNo, entry)
-		}
-		key, value, _ := strings.Cut(entry, "=")
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" {
-			return nil, fmt.Errorf("第 %d 项缺少 sandbox 键（格式: sandbox=preset）", entryNo)
-		}
-		if value == "" {
-			return nil, fmt.Errorf("第 %d 项键 %q 的 preset 值为空，拒绝猜测默认值", entryNo, key)
-		}
-		if _, dup := modes[key]; dup {
-			return nil, fmt.Errorf("键 %q 重复声明，拒绝猜测采用哪一个 preset", key)
-		}
-		modes[key] = value
-	}
-	return modes, nil
 }
 
 // exitCode 把错误映射为进程退出码：nil/Help 为 0，带 exitError 取其 code，其它为 1。

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"coagents/internal/driverboot"
 	"coagents/internal/workbench"
 )
 
@@ -181,7 +182,7 @@ func TestCLIHelpDocumentsEnginePathDataRootLockAndReadOnly(t *testing.T) {
 	}
 }
 
-// TestCLIParsePermissionModes 覆盖 CLI 本地 COAGENTS_DSH_PERMISSION_MODES parser 与桌面同语义：
+// TestCLIParsePermissionModes 覆盖 CLI 与桌面共用 driverboot.ParsePermissionModes 的语义：
 // 合法/空值、非内置键、空格与拒绝空项/缺 '='/多余 '='/空键/空 preset/重复键（不猜默认 preset）。
 func TestCLIParsePermissionModes(t *testing.T) {
 	valid := []struct {
@@ -195,15 +196,15 @@ func TestCLIParsePermissionModes(t *testing.T) {
 		{"danger-full-access=full-preset", map[string]string{"danger-full-access": "full-preset"}},
 	}
 	for _, tc := range valid {
-		got, err := parsePermissionModes(tc.raw)
+		got, err := driverboot.ParsePermissionModes(tc.raw)
 		if err != nil {
-			t.Fatalf("parsePermissionModes(%q) 应成功，实际 %v", tc.raw, err)
+			t.Fatalf("driverboot.ParsePermissionModes(%q) 应成功，实际 %v", tc.raw, err)
 		}
 		if !reflect.DeepEqual(got, tc.want) {
-			t.Fatalf("parsePermissionModes(%q) = %v, want %v", tc.raw, got, tc.want)
+			t.Fatalf("driverboot.ParsePermissionModes(%q) = %v, want %v", tc.raw, got, tc.want)
 		}
 	}
-	if got, err := parsePermissionModes(""); err != nil || got != nil {
+	if got, err := driverboot.ParsePermissionModes(""); err != nil || got != nil {
 		t.Fatalf("空字符串应返回 nil map/nil error，实际 map=%v err=%v", got, err)
 	}
 	invalid := []string{
@@ -220,9 +221,9 @@ func TestCLIParsePermissionModes(t *testing.T) {
 		"read-only=ro=extra",
 	}
 	for _, raw := range invalid {
-		got, err := parsePermissionModes(raw)
+		got, err := driverboot.ParsePermissionModes(raw)
 		if err == nil || got != nil {
-			t.Fatalf("parsePermissionModes(%q) 应失败且不返回映射，实际 map=%v err=%v", raw, got, err)
+			t.Fatalf("driverboot.ParsePermissionModes(%q) 应失败且不返回映射，实际 map=%v err=%v", raw, got, err)
 		}
 	}
 }
