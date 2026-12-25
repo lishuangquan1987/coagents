@@ -736,7 +736,16 @@ runs/<run-id>/
 - **Engine 首条输入原子建步**：`session.start` 的 `StartSessionPayload` 新增 `UserInput`、`Prompt`、`MemberID`、`ActionPlan`。`UserInput` 或 `Prompt` 非空时，同一命令内建立冻结会话、首个 run 与首个 `initial` step（`Prompt` 缺省取 `UserInput`，`UserInput` 原文进群聊 feed）；只读默认成员沿用 `session.continue` 的空写计划，写成员必须显式传入受信 `ActionPlan`，否则在任何落盘/登记/启动 Runner 前拒绝。首步经既有 `SealPrompt`/launch/调度路径执行。校验通过后的普通失败（CreateRun/Freeze/handoff/packages/persist 等）回滚本次新建的会话、run、队列、目录与 mission 分支/worktree；feed 写失败保留既有 needs-human 语义但不启动 Runner。空输入保持旧行为。
 - **workbench 控制面与命令桥（opt-in 准备，尚未接入 cmd）**：本地内存草稿/工作区/最近目录/角色模板（`roles.LoadAll`，用户目录+工作区覆盖）合并进 `ui.Projection`，不写 Engine；`submit-input`/`start` 对草稿发 `session.start`（只读默认角色），对空闲冻结会话发 `session.continue`（运行中拒绝、不排队）；`cancel` 对指定 run 的 queued/running/cancelling 真实 step 逐个发 `step.cancel`，未证实停止不伪造；`retry`/`rework`/`set-rules` 等仍未接线返回 `ErrCommandNotWired`。失败草稿保留可改；Engine ledger 缓存的失败结果由 workbench 换新 attempt ID 重试一次（成功命令保持原 ID 幂等）。Detail claims 仅对真实 running step 开放取消。草稿/工作区/最近目录仅内存，重开不保留。
 - **M3 会话列表与本地切换**：`M3View.Sessions` 展示草稿/冻结/关闭/run 状态，`SelectSession` 纯本地切换并清理旧群聊/详情/本地提示，未知或消失目标仅给 notice 不改状态。
-- **边界不变**：`cmd/coagents` 与 `coagents-cli` 默认仍走 LocalEngine；真实 Runner/驱动装配（P3，见 `docs/superpowers/p3-runner-plan.md`）、卡片/人工动作（P4，见 `docs/superpowers/p4-cards-plan.md`）、CLI 切 Engine（P5）未做。真实模型/窗口/安装产品门仍为 BLOCKED。
+- **边界（P2 轮次记录；P3 更新见 §22）**：当时 `cmd/coagents` 与 `coagents-cli` 默认仍走 LocalEngine；真实 Runner/驱动装配（P3，见 `docs/superpowers/p3-runner-plan.md`）、卡片/人工动作（P4，见 `docs/superpowers/p4-cards-plan.md`）、CLI 切 Engine（P5）未做；真实模型/窗口/安装产品门仍 BLOCKED。P3 后已新增 opt-in engine 后端与真实驱动装配，默认仍 LocalEngine、真实门仍 BLOCKED。
+
+## 22. P3 落地记录（2026-12-25 中午）
+
+- **driverboot / 本地驱动装配抽取**：`internal/driverboot` 承接证书/校准清单、probe、PermissionModes、ACP argv/受管桥接、BuildAgents/ResolveBindings/ValidateBindings/CloseAgents；`LocalEngine` 委托 Boot。ACP 能力不扩大（仍只传 Command、不握手）。
+- **真实驱动事实回流**：`agent.FactsAgent`/`LastStopFactsAgent` 可选；AgentRunner 仅采纳 ObservedAt 非零 StopFacts，不伪造 Delivered/ReviewRaw；未知 AgentID 不再借唯一 agent；Review/Repair 在 raw 空时先读已校验 outbox review.json 再退 Final。
+- **workbench 预检与 StopFacts**：`WithDriverBoot` 注入后 session.start 前 ResolveBindings（全部启用模板）、续聊前 ValidateBindings；失败不冻结/不写盘/无新 run；StopFacts 如实/保守映射到 M3 详情，无 facts 不显示已停止、Caps 仍零、claims 仍只允许真实 running step 取消。
+- **启动/锁/默认后端**：`cmd/coagents` 新增 `-backend local|engine`（默认 local）、`-data-dir`、`COAGENTS_GLOBAL_DIR`/`COAGENTS_DSH_PERMISSION_MODES`；两种后端均取 `<GlobalDir>/locks/desktop.lock` 桌面单实例锁（同 GlobalDir 第二实例 exit 1）；engine 使用独立数据根（Windows/macOS `.../Coagents/engine`、Linux `~/.config/coagents/engine`），不读/不迁移 LocalEngine 归档；ScopeDir 共享 `<GlobalDir>/scope-barriers`。`OpenEngineApp` fail-closed：无可用驱动→`ErrNoUsableDriver`；Runner 不可为 nil；`DisableAutoResumeQueued=true`，旧 queued 重开→interrupted/needs-human+系统 feed+包状态同步。
+- **关闭生命周期**：`Engine.Close` 停 loop→取消 attempts→等待 Runner goroutines（10s 上限，超时如实错误）→关 ScopeManager；`EngineApp.Close` 再 CloseAgents（ACP 按成员 driver 关闭，关后拒绝新 Run 不新建；dsh 无 Close 依赖 ctx）→Store→lock；每步失败继续释放并 Join；不合作 Runner 只能超时暴露、不能强杀；关闭期间在飞 steps 保持磁盘 running→下次重开 interrupted。
+- **边界不变**：默认仍 LocalEngine；真实认证/模型/窗口/安装产品门仍 BLOCKED（P3e 未执行）；写角色/工作包/卡片/人工动作/CLI 切 Engine/默认切换未做（P4/P5/P6）；旧 P2 绑定快照不自动迁移；`fillRoleStepSpec` 模型传递、`detailStopProven` 口径等已知限制见 HANDOFF §6.4。
 
 ---
 
