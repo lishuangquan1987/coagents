@@ -252,6 +252,8 @@ const (
 	CmdPublishPackage = "package.publish"
 	// CmdAbandonStop 携带 ConfirmAbandon 显式确认放弃等待（不消 tombstone）。
 	CmdAbandonStop = "stop.abandon"
+	// CmdQuestionAnswer 携带 QuestionAnswerPayload 回答该 run 的 pending 问题，并在同一 run 为原提问成员续步。
+	CmdQuestionAnswer = "questions.answer"
 	// CmdUpdateRules 请求修改会话规则（冻结后拒绝并返回冻结值）。
 	CmdUpdateRules = "session.update-rules"
 	// CmdChangeModel 请求切换模型（冻结后拒绝并返回冻结值）。

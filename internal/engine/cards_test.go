@@ -138,14 +138,118 @@ func cardIDs(cards []Card) []string {
 	return out
 }
 
-// assertCardsReadOnlyP4a 固化 P4a 只读承诺：所有卡片 Actions 为空，绝不启用无 handler 的按钮。
-func assertCardsReadOnlyP4a(t *testing.T, cards []Card) {
+// assertCardsClaimsP4b 固化 P4b 的卡片 claims 承诺：
+//   - question：只有 pending 才声明 answer 动作；可答 ⇔ CanAnswer=true 且唯一 answer 动作 enabled；
+//     pending 不可答 → CanAnswer=false + AnswerReason 非空 + 唯一 disabled answer 动作（Reason 一致）；
+//     answered/superseded → CanAnswer=false + AnswerReason 非空 + Actions 为空，绝不提供再次回答入口。
+//   - abandon：只有真实取消且墓碑仍 cancelling、未放弃、停止未证实的等待步骤才 enabled（危险动作）；
+//     其余一律 disabled + 真实 Reason；已 Abandoned/StopProven 绝不 enabled。
+//   - review/approval/merge 尚未接线（P4c/P4d）：Actions 必须为空；绝不启用未实现动作。
+func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 	t.Helper()
 	for _, c := range cards {
-		if len(c.Actions) != 0 {
-			t.Fatalf("P4a 卡片 %s 不应产生任何 Action（含 disabled）：%+v", c.ID, c.Actions)
+		for _, a := range c.Actions {
+			switch a.Action {
+			case CardActionAnswer, CardActionAbandon:
+			default:
+				t.Fatalf("P4b 卡片 %s 声明了未接线动作 %q: %+v", c.ID, a.Action, a)
+			}
+			if a.CommandKind == "" || a.Label == "" {
+				t.Fatalf("P4b 卡片 %s 的动作 %q 缺少 CommandKind/Label: %+v", c.ID, a.Action, a)
+			}
+			if !a.Enabled && strings.TrimSpace(a.Reason) == "" {
+				t.Fatalf("P4b 卡片 %s 的禁用动作 %q 缺少真实 Reason: %+v", c.ID, a.Action, a)
+			}
+			if a.Enabled && a.Reason != "" {
+				t.Fatalf("P4b 卡片 %s 的 enabled 动作 %q 不应带 Reason: %+v", c.ID, a.Action, a)
+			}
+		}
+		switch c.Kind {
+		case CardKindQuestion:
+			if c.Question == nil {
+				t.Fatalf("question 卡 %s 缺少 Question 详情", c.ID)
+			}
+			enabled := enabledCardActions(c.Actions)
+			if c.Question.CanAnswer {
+				if c.Status != questionPending || c.Question.Answered {
+					t.Fatalf("question 卡 %s 仅 pending 且未 answered 才可 CanAnswer: status=%s answered=%v", c.ID, c.Status, c.Question.Answered)
+				}
+				if c.Question.AnswerReason != "" {
+					t.Fatalf("可回答的问题卡 %s 不应带 AnswerReason: %q", c.ID, c.Question.AnswerReason)
+				}
+				if len(c.Actions) != 1 || len(enabled) != 1 {
+					t.Fatalf("可回答的问题卡 %s 必须恰好声明一个 enabled 的 answer 动作: %+v", c.ID, c.Actions)
+				}
+				a := c.Actions[0]
+				if a.Action != CardActionAnswer || a.CommandKind != CmdQuestionAnswer || a.Dangerous {
+					t.Fatalf("问题卡 answer 动作声明不符: %+v", a)
+				}
+			} else {
+				if strings.TrimSpace(c.Question.AnswerReason) == "" {
+					t.Fatalf("不可回答的问题卡 %s 必须给出 AnswerReason: %+v", c.ID, c.Question)
+				}
+				if len(enabled) != 0 {
+					t.Fatalf("不可回答的问题卡 %s 不得有 enabled 动作: %+v", c.ID, c.Actions)
+				}
+				if c.Status == questionPending {
+					if len(c.Actions) != 1 || c.Actions[0].Action != CardActionAnswer || c.Actions[0].CommandKind != CmdQuestionAnswer {
+						t.Fatalf("pending 不可答问题卡 %s 应只声明一个 disabled answer 动作: %+v", c.ID, c.Actions)
+					}
+					if c.Actions[0].Reason != c.Question.AnswerReason {
+						t.Fatalf("pending 不可答问题卡 %s 的 action.Reason 与 AnswerReason 必须一致: action=%q answer=%q", c.ID, c.Actions[0].Reason, c.Question.AnswerReason)
+					}
+				} else {
+					if len(c.Actions) != 0 {
+						t.Fatalf("answered/superseded 问题卡 %s 不应声明任何动作: %+v", c.ID, c.Actions)
+					}
+					if c.Question.Answered != (c.Status == questionAnswered) {
+						t.Fatalf("问题卡 %s 的 Answered 与 Status 不一致", c.ID)
+					}
+				}
+			}
+		case CardKindAbandon:
+			if c.Abandon == nil {
+				t.Fatalf("abandon 卡 %s 缺少 Abandon 详情", c.ID)
+			}
+			enabled := enabledCardActions(c.Actions)
+			if len(enabled) > 0 {
+				if c.Abandon.Abandoned || c.Abandon.StopProven || c.Status == StepAbandoned {
+					t.Fatalf("已放弃/停止已证实的 abandon 卡 %s 不得 enabled: %+v", c.ID, c.Abandon)
+				}
+				if len(c.Actions) != 1 || len(enabled) != 1 {
+					t.Fatalf("abandon 卡 %s 仅可声明一个 enabled 动作: %+v", c.ID, c.Actions)
+				}
+				a := c.Actions[0]
+				if a.Action != CardActionAbandon || a.CommandKind != CmdAbandonStop || !a.Dangerous {
+					t.Fatalf("abandon 动作声明不符（必须 dangerous 的 stop.abandon）: %+v", a)
+				}
+			} else {
+				// 非 enabled 的 abandon 卡也声明一个 disabled 动作，并给出真实禁用原因。
+				if len(c.Actions) != 1 || c.Actions[0].Action != CardActionAbandon || c.Actions[0].CommandKind != CmdAbandonStop || !c.Actions[0].Dangerous || c.Actions[0].Enabled {
+					t.Fatalf("disabled abandon 卡 %s 应声明一个 disabled abandon 动作: %+v", c.ID, c.Actions)
+				}
+			}
+		case CardKindReview, CardKindApproval, CardKindMerge:
+			if len(c.Actions) != 0 {
+				t.Fatalf("P4b 尚未接线 %s 卡 %s 的动作，必须为空: %+v", c.Kind, c.ID, c.Actions)
+			}
+		default:
+			if len(c.Actions) != 0 {
+				t.Fatalf("未知 Kind 卡片 %s 不得声明动作: %+v", c.ID, c.Actions)
+			}
 		}
 	}
+}
+
+// enabledCardActions 返回 enabled 的动作子集（用于断言精确的 enabled 集合）。
+func enabledCardActions(actions []CardAction) []CardAction {
+	var out []CardAction
+	for _, a := range actions {
+		if a.Enabled {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // TestCardsQuestionParsedFromOutboxAndPinnedToDigest 覆盖真实 Runner 写 outbox → 权威 handoff 收集 →
@@ -226,11 +330,12 @@ func TestCardsQuestionParsedFromOutboxAndPinnedToDigest(t *testing.T) {
 		t.Fatalf("questions 应从权威 handoff 成员副本读取，实际 Path=%s", rec.Path)
 	}
 
-	// 问题卡字段完整且只读：题面/选项/blocking 保留，CanAnswer=false 并写明 P4b 未接线。
+	// 问题卡字段完整且 P4b claims 真实：题面/选项/blocking 保留；该 pending 请求由只读成员完成、
+	// run 无在飞步骤 → CanAnswer=true、AnswerReason 为空，并声明唯一 enabled 的 questions.answer 动作。
 	if len(p.Cards) != 1 {
 		t.Fatalf("仅有问题批次时应恰好 1 张问题卡，实际 %v", cardIDs(p.Cards))
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 	qc := p.Cards[0]
 	if qc.Kind != CardKindQuestion || qc.ID != "card-"+wantID {
 		t.Fatalf("问题卡 ID 应为 card-<RequestID>: %+v", qc)
@@ -247,11 +352,15 @@ func TestCardsQuestionParsedFromOutboxAndPinnedToDigest(t *testing.T) {
 	if !reflect.DeepEqual(qc.Question.Questions, wantQuestions) {
 		t.Fatalf("卡内题面/选项/blocking 丢字段: %+v", qc.Question.Questions)
 	}
-	if qc.Question.Answered || qc.Question.CanAnswer || len(qc.Question.Answers) != 0 {
-		t.Fatalf("P4a pending 问题卡不可回答: %+v", qc.Question)
+	if qc.Question.Answered || !qc.Question.CanAnswer || len(qc.Question.Answers) != 0 {
+		t.Fatalf("P4b pending 问题卡可回答：应 Answered=false、CanAnswer=true、无答案 map: %+v", qc.Question)
 	}
-	if !strings.Contains(qc.Question.AnswerReason, "P4b") || !strings.Contains(qc.Question.AnswerReason, "未接线") {
-		t.Fatalf("AnswerReason 必须明确当前只是 P4b 未接线: %q", qc.Question.AnswerReason)
+	if qc.Question.AnswerReason != "" {
+		t.Fatalf("可回答 pending 问题卡不应有 AnswerReason: %q", qc.Question.AnswerReason)
+	}
+	if len(qc.Actions) != 1 || qc.Actions[0].Action != CardActionAnswer || qc.Actions[0].CommandKind != CmdQuestionAnswer ||
+		!qc.Actions[0].Enabled || qc.Actions[0].Dangerous || qc.Actions[0].Label != "提交回答" || qc.Actions[0].Reason != "" {
+		t.Fatalf("可回答 pending 问题卡必须声明唯一 enabled 的 answer 动作: %+v", qc.Actions)
 	}
 	for _, kind := range []string{CardKindReview, CardKindApproval, CardKindMerge, CardKindAbandon} {
 		if _, ok := cardByKind(p.Cards, kind); ok {
@@ -362,6 +471,12 @@ func TestCardsQuestionInvalidMarksNeedsHumanWithoutCard(t *testing.T) {
 		{
 			name:   "empty-option",
 			raw:    `{"questions":[{"id":"Q-1","text":"需要选择","options":["有效选项",""],"blocking":true}]}`,
+			reason: "options 第 2 项为空",
+		},
+		{
+			// I3：选项 trim 后为空同样无效（不能保存成永远匹配不上的“空白选项”）。
+			name:   "whitespace-option",
+			raw:    `{"questions":[{"id":"Q-1","text":"需要选择","options":["有效选项","  \t "],"blocking":true}]}`,
 			reason: "options 第 2 项为空",
 		},
 		{
@@ -541,7 +656,7 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	if _, ok := cardByKind(p.Cards, CardKindMerge); ok {
 		t.Fatalf("缺片/passed 前不得出现 merge 卡: %v", cardIDs(p.Cards))
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	second := autoSubmitShardRaw(t, e, runID, "WP-1", specs[1].ShardID, "reviewer.main", cand, passReviewJSON(), meta, "cards-progress-2")
 	if !second.Accepted || second.Status != PkgPassed {
@@ -592,7 +707,7 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	if merge.Status != PkgPassed {
 		t.Fatalf("merge 卡状态应来自真实 pkg.Status=passed: %q", merge.Status)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 深拷贝隔离：外部改写 Review.Gate.Shards/RequiredAC 与 Merge 字段不得污染 Engine 投影。
 	review.Review.Gate.Shards[0].RequiredAC[0] = "EXTERNAL-MUTATION"
@@ -701,7 +816,7 @@ func TestCardsGateProgressUnknownAfterRestart(t *testing.T) {
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 		t.Fatalf("passed 包不得同时发 approval: %v", cardIDs(p.Cards))
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 	time.Sleep(120 * time.Millisecond)
 	if calls != 0 {
 		t.Fatalf("重启后不得自动调用模型，实际 %d 次", calls)
@@ -787,7 +902,7 @@ func TestCardsPinnedToCandidateAndDoesNotRetarget(t *testing.T) {
 		if !ok || approval.Approval.CandidateSHA != c2 || approval.Approval.GateComplete {
 			t.Fatalf("c2 缺片阶段应只读展示新候选 approval: %+v", approval.Approval)
 		}
-		assertCardsReadOnlyP4a(t, p.Cards)
+		assertCardsClaimsP4b(t, p.Cards)
 
 		// 补齐 c2 的第二个分片：新 pass 只绑定 c2；旧 c1 ID 仍不再出现。
 		second2 := autoSubmitShardRaw(t, e, runID, "WP-1", specs[1].ShardID, "reviewer.main", c2, passReviewJSON(), meta2, "cards-pin-c2-2")
@@ -818,7 +933,7 @@ func TestCardsPinnedToCandidateAndDoesNotRetarget(t *testing.T) {
 		if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 			t.Fatalf("c2 完整通过后 approval 应与 merge 互斥: %v", cardIDs(p.Cards))
 		}
-		assertCardsReadOnlyP4a(t, p.Cards)
+		assertCardsClaimsP4b(t, p.Cards)
 	})
 
 	t.Run("work=auto 全 pass 自动发布也不发人工 merge/approval", func(t *testing.T) {
@@ -865,7 +980,7 @@ func TestCardsPinnedToCandidateAndDoesNotRetarget(t *testing.T) {
 		if !ok || review.Review == nil || !review.Review.Gate.Complete || !review.Review.Gate.Approved || review.Review.Verdict != "pass" {
 			t.Fatalf("work=auto 全 pass 的 review 卡应如实 complete/pass: %+v", review.Review)
 		}
-		assertCardsReadOnlyP4a(t, p.Cards)
+		assertCardsClaimsP4b(t, p.Cards)
 	})
 }
 
@@ -945,7 +1060,7 @@ func TestCardsAbandonReflectsUnprovenStop(t *testing.T) {
 	if len(c.Abandon.UnknownScopes) != 0 || c.Blocking {
 		t.Fatalf("无 UnknownScopes 时不应伪造未知项/blocking: %+v", c.Abandon)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 放行 Runner：取消返回但无任何停止事实 → cancelled 仍未证实停止，abandon 卡仍在且 StopProven=false。
 	releaseRunner()
@@ -999,7 +1114,7 @@ func TestCardsAbandonReflectsUnprovenStop(t *testing.T) {
 	if c.Abandon.ScopeIntentID == "" || len(c.Abandon.UnknownScopes) != 0 {
 		t.Fatalf("放弃后仍必须带真实 ScopeIntentID 且不伪造 UnknownScopes: %+v", c.Abandon)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 重开真实 store/Engine：Abandoned/Warning 由持久化状态恢复，不依赖内存闸门，也不自动调模型。
 	root := e.Store().Root()
@@ -1039,7 +1154,7 @@ func TestCardsAbandonReflectsUnprovenStop(t *testing.T) {
 	if c2.Reason != c2.Abandon.Warning {
 		t.Fatalf("重开后顶级 Reason 应保留 Warning: %q != %q", c2.Reason, c2.Abandon.Warning)
 	}
-	assertCardsReadOnlyP4a(t, p2.Cards)
+	assertCardsClaimsP4b(t, p2.Cards)
 	if calls != 0 {
 		t.Fatalf("重开后不得自动调用模型，实际 %d 次", calls)
 	}
@@ -1097,7 +1212,7 @@ func TestCardsAbandonReflectsUnprovenStop(t *testing.T) {
 		if c.Abandon.MemberID != "coder.c1" || c.Abandon.StepID != "int-s1" || c.Abandon.ScopeIntentID == "" {
 			t.Fatalf("interrupted abandon 卡字段缺失: %+v", c.Abandon)
 		}
-		assertCardsReadOnlyP4a(t, p.Cards)
+		assertCardsClaimsP4b(t, p.Cards)
 		if calls != 0 {
 			t.Fatalf("重开不得调用 Runner，实际 %d 次", calls)
 		}
@@ -1383,14 +1498,14 @@ func TestCardsAnsweredQuestionPersistsAsReadOnly(t *testing.T) {
 	if len(card.Question.Questions) != 1 || card.Question.Questions[0].Text != "选哪个？" || card.Question.Digest == "" {
 		t.Fatalf("answered 卡题面/摘要不得丢失: %+v", card.Question)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 	if calls != 0 {
 		t.Fatalf("重开不得自动调用模型，实际 %d 次", calls)
 	}
 }
 
 // TestCardsQuestionNewBatchSupersedesOldPending 覆盖同 run 新问题批次：旧 pending 标 superseded（不删历史、不改绑旧卡 ID），
-// 新批次拥有新 RequestID/新卡并独立计算 blocking；两张卡都只读且 CanAnswer=false。
+// 新批次拥有新 RequestID/新卡并独立计算 blocking；P4b 下旧卡不可再答且无动作，新 pending 卡可按真实 claims 回答。
 func TestCardsQuestionNewBatchSupersedesOldPending(t *testing.T) {
 	const (
 		runID = "run-cards-q-supersede"
@@ -1468,10 +1583,13 @@ func TestCardsQuestionNewBatchSupersedesOldPending(t *testing.T) {
 	if fresh.Status != questionPending || fresh.Blocking || fresh.Question.RequestID != got2.ID || fresh.Question.Questions[0].Text != "第二版问题（非阻塞）" {
 		t.Fatalf("新卡应绑定新批次且独立计算 blocking=false: %+v", fresh)
 	}
-	if fresh.Question.CanAnswer || !strings.Contains(fresh.Question.AnswerReason, "P4b") || !strings.Contains(fresh.Question.AnswerReason, "未接线") {
-		t.Fatalf("P4a 新 pending 卡仍只读并写明 P4b 未接线: %+v", fresh.Question)
+	if !fresh.Question.CanAnswer || fresh.Question.AnswerReason != "" || len(fresh.Actions) != 1 || fresh.Actions[0].Action != CardActionAnswer || !fresh.Actions[0].Enabled {
+		t.Fatalf("P4b 新 pending 卡（只读成员/run 无在飞步骤）应可回答并声明 enabled answer 动作: %+v actions=%+v", fresh.Question, fresh.Actions)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	if len(old.Actions) != 0 {
+		t.Fatalf("superseded 旧卡不得声明任何动作: %+v", old.Actions)
+	}
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 重开验证两批历史/状态均持久化（pending/answered/superseded 语义不丢失）。
 	if err := e.Close(); err != nil {
@@ -1503,7 +1621,7 @@ func TestCardsQuestionNewBatchSupersedesOldPending(t *testing.T) {
 	if !ok || fresh2.Status != questionPending || fresh2.Question.Questions[0].ID != "Q-2" {
 		t.Fatalf("重开后新卡应保持 pending 与新题面: %+v", fresh2)
 	}
-	assertCardsReadOnlyP4a(t, p2.Cards)
+	assertCardsClaimsP4b(t, p2.Cards)
 }
 
 func hasIssueID(issues []agent.Issue, id string) bool {
@@ -1573,7 +1691,7 @@ func TestCardsReviewDoesNotCarryOldIssuesToNewCandidate(t *testing.T) {
 	if !ok || approval.Approval == nil || !approval.Approval.BlockerBlocked {
 		t.Fatalf("当前 GateBlocked 时 approval 必须 BlockerBlocked=true: %+v", approval.Approval)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 放行 rework：真实提交 c2 并完成后，旧候选/旧 gate/旧 blocker 必须失效（M-3）。
 	releaseRework()
@@ -1626,7 +1744,7 @@ func TestCardsReviewDoesNotCarryOldIssuesToNewCandidate(t *testing.T) {
 	if strings.Contains(approval2.Reason, "blocker/失败分片") {
 		t.Fatalf("approval.Reason 不应声称存在当前 blocker: %q", approval2.Reason)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// c2 全 pass：clean pass，旧 blocker 不残留。
 	second2 := autoSubmitShardRaw(t, e, runID, "WP-1", specs[1].ShardID, "reviewer.main", c2, passReviewJSON(), meta2, "cards-old-issues-c2-2")
@@ -1649,7 +1767,7 @@ func TestCardsReviewDoesNotCarryOldIssuesToNewCandidate(t *testing.T) {
 	if !ok || merge.Merge == nil || merge.Merge.CandidateSHA != c2 || merge.Merge.Pending {
 		t.Fatalf("c2 全 pass 后应只绑 c2 的只读 merge 卡: %+v", merge.Merge)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 重开：旧 blocker 不复活，durable pass 与 merge 只读状态保持。
 	root := e.Store().Root()
@@ -1691,7 +1809,7 @@ func TestCardsReviewDoesNotCarryOldIssuesToNewCandidate(t *testing.T) {
 	if _, ok := cardByKind(p2.Cards, CardKindMerge); !ok {
 		t.Fatalf("重开后 manual passed 应保留只读 merge 卡: %v", cardIDs(p2.Cards))
 	}
-	assertCardsReadOnlyP4a(t, p2.Cards)
+	assertCardsClaimsP4b(t, p2.Cards)
 	if calls != 0 {
 		t.Fatalf("重开后不得自动调用模型，实际 %d 次", calls)
 	}
@@ -1770,7 +1888,7 @@ func TestCardsPartialShardReviewRestartShowsUnknownNotStaleProgress(t *testing.T
 		}
 	}
 	assertNoGateFakeCompleteText(t, p.Cards)
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 	time.Sleep(100 * time.Millisecond)
 	if calls != 0 {
 		t.Fatalf("重启后不得自动调用模型，实际 %d 次", calls)
@@ -1816,7 +1934,7 @@ func TestCardsGateInitFailureDoesNotEmitReviewResultCard(t *testing.T) {
 		t.Fatalf("gate 初始化失败后 approval 必须明确未知原因: %q", approval.Reason)
 	}
 	assertNoGateFakeCompleteText(t, p.Cards)
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 
 	// 重启后仅剩 durable 候选：仍不得发 review 卡，approval 保持未知只读。
 	root := e.Store().Root()
@@ -1853,7 +1971,7 @@ func TestCardsGateInitFailureDoesNotEmitReviewResultCard(t *testing.T) {
 		t.Fatalf("重开后 approval 应保留只读但 gate 未知: %+v", approval2.Approval)
 	}
 	assertNoGateFakeCompleteText(t, p2.Cards)
-	assertCardsReadOnlyP4a(t, p2.Cards)
+	assertCardsClaimsP4b(t, p2.Cards)
 	if calls != 0 {
 		t.Fatalf("重开后不得自动调用模型，实际 %d 次", calls)
 	}
@@ -1890,7 +2008,8 @@ func TestCardsReviewIssueDefenseFollowsCurrentGate(t *testing.T) {
 }
 
 // TestCardsAbandonShowsUnknownScopesFromStopFacts 覆盖 M-4：StopFacts 带 UnknownScopes 时 abandon 卡必须展示
-// 这些未知项且 StopProven=false；不要求 buildCards 读 ScopeManager tombstone（仍保持纯内存边界）。
+// 这些未知项且 StopProven=false；P4b 的 abandon 动作 claims 会只读核对 ScopeManager 的真实取消 tombstone
+// （不执行 Git、不调用模型、不改状态），确保 only-valid-waiting 才 enabled。
 func TestCardsAbandonShowsUnknownScopesFromStopFacts(t *testing.T) {
 	env := newAutoMergeEnv(t, "env-cards-abandon-unknown", nil)
 	observedAt := nowUTC()
@@ -1947,5 +2066,5 @@ func TestCardsAbandonShowsUnknownScopesFromStopFacts(t *testing.T) {
 	if c.Abandon.Warning == "" || (!strings.Contains(c.Abandon.Warning, "Unknown") && !strings.Contains(c.Abandon.Warning, "未证实")) {
 		t.Fatalf("UnknownScopes 场景 Warning 必须说明仍有未证实作用域: %q", c.Abandon.Warning)
 	}
-	assertCardsReadOnlyP4a(t, p.Cards)
+	assertCardsClaimsP4b(t, p.Cards)
 }

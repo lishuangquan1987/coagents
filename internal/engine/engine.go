@@ -156,6 +156,10 @@ type Engine struct {
 
 	// disableAutoResumeQueued 来自 Config.DisableAutoResumeQueued，仅 loadFromDisk 恢复时使用。
 	disableAutoResumeQueued bool
+
+	// persistRunTestHook 仅供包内测试在 Submit 前注入确定性持久化失败（nil 时生产路径无行为）。
+	// 只在 loop goroutine 内读取；测试设置/清除后经 cmdCh 发送命令建立 happens-before。
+	persistRunTestHook func(runID string) error
 }
 
 type ledgerEntry struct {
@@ -400,6 +404,11 @@ func (e *Engine) persistRun(runID string) error {
 	st, ok := e.runs[runID]
 	if !ok {
 		return fmt.Errorf("%w: run %s", ErrNotFound, runID)
+	}
+	if e.persistRunTestHook != nil {
+		if err := e.persistRunTestHook(runID); err != nil {
+			return err
+		}
 	}
 	st.State = deriveRunState(st)
 	payload := persistedRun{Run: st, Ledger: e.ledgerSnapshotForRun(runID)}

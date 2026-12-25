@@ -16,7 +16,7 @@ import (
 
 // 卡片 Kind 常量：只读投影按 Kind 区分问题、审阅、人工复核、合并与放弃等待。
 const (
-	// CardKindQuestion 是待回答或已回答的问题卡（问题卡不执行动作的 P4a 只读版本）。
+	// CardKindQuestion 是待回答、已回答或已过期的问题卡；P4b 起 pending 卡可声明 answer 动作。
 	CardKindQuestion = "question"
 	// CardKindReview 是审阅证据与分片进度的只读展示卡。
 	CardKindReview = "review"
@@ -24,8 +24,16 @@ const (
 	CardKindApproval = "approval"
 	// CardKindMerge 是 work=manual 下待确认/已发布合并的只读展示卡（P4a 不登记 pending）。
 	CardKindMerge = "merge"
-	// CardKindAbandon 是等待停止证据/已放弃等待的只读展示卡。
+	// CardKindAbandon 是等待停止证据/已放弃等待的展示卡。
 	CardKindAbandon = "abandon"
+)
+
+// 卡片动作名（P4b 冻结）：UI/workbench 按 Action + CommandKind 匹配，不解析 Label。
+const (
+	// CardActionAnswer 是问题卡“提交回答”的动作名；CommandKind 为 CmdQuestionAnswer。
+	CardActionAnswer = "answer"
+	// CardActionAbandon 是放弃等待卡“放弃等待”的动作名；CommandKind 为 CmdAbandonStop（危险动作）。
+	CardActionAbandon = "abandon"
 )
 
 // 问题请求状态：P4a 只产生 pending；新批次到来时旧 pending 标 superseded，不删除历史。
@@ -54,11 +62,12 @@ type Card struct {
 	Approval  *ApprovalCardData `json:"approval,omitempty"`
 	Merge     *MergeCardData    `json:"merge,omitempty"`
 	Abandon   *AbandonCardData  `json:"abandon,omitempty"`
-	// Actions 在 P4a 恒为空；P4b/P4c/P4d 接线后才会按真实 claims 填充。
+	// Actions 只声明当前切片真实有 handler 的动作：P4b 仅 pending 问题（answer）与等待停止（abandon）；
+	// review/approval/merge 在 P4c/P4d 前仍恒为空，绝不放 enabled 的占位动作。
 	Actions []CardAction `json:"actions,omitempty"`
 }
 
-// CardAction 是后续切片才会启用的卡片动作声明；P4a 不产生任何 action，更不启用无 handler 的按钮。
+// CardAction 是卡片动作声明：Enabled=false 时 Reason 给出真实不可用原因，绝不为无 handler 的动作置 Enabled。
 type CardAction struct {
 	Action      string `json:"action"`
 	Label       string `json:"label"`
@@ -169,8 +178,9 @@ type AbandonCardData struct {
 	UnknownScopes []string `json:"unknownScopes,omitempty"`
 }
 
-// buildCards 从 Engine 内存中的 RunState/SessionState/reviewGates 构建全部只读卡片。
-// 它不执行 Git、不读磁盘、不调用模型；输出按固定 Kind 顺序再按 ID 稳定排序，并按 ID 去重。
+// buildCards 从 Engine 内存中的 RunState/SessionState/reviewGates 构建全部卡片。
+// 它不执行 Git、不调用模型；除 abandon 动作 claims 需向 ScopeManager 只读核对真实取消 tombstone
+// （不使用 Git、不改变状态）外，只投影内存状态；输出按固定 Kind 顺序再按 ID 稳定排序，并按 ID 去重。
 func (e *Engine) buildCards() []Card {
 	runIDs := make([]string, 0, len(e.runs))
 	for id := range e.runs {
@@ -228,7 +238,7 @@ func cardKindRank(kind string) int {
 func (e *Engine) buildRunCards(st *RunState, sess *SessionState) []Card {
 	var cards []Card
 	for _, req := range st.Questions {
-		if c, ok := buildQuestionCard(st, req); ok {
+		if c, ok := buildQuestionCard(st, sess, req); ok {
 			cards = append(cards, c)
 		}
 	}
@@ -271,7 +281,10 @@ func sortedPackageIDs(st *RunState) []string {
 	return ids
 }
 
-func buildQuestionCard(st *RunState, req QuestionRequest) (Card, bool) {
+// buildQuestionCard 投影一张问题卡：题面/答案/blocking 规则不变；CanAnswer/AnswerReason 与
+// questions.answer 的接受判据（questionAnswerable）一致。只有 pending 卡声明 answer 动作，
+// 可答时 Enabled=true，否则为 disabled+原因；answered/superseded 不声明任何动作，绝不提供再次回答入口。
+func buildQuestionCard(st *RunState, sess *SessionState, req QuestionRequest) (Card, bool) {
 	if req.ID == "" {
 		return Card{}, false
 	}
@@ -282,6 +295,7 @@ func buildQuestionCard(st *RunState, req QuestionRequest) (Card, bool) {
 	}
 	qs := cloneQuestions(req.Questions)
 	blocking := questionsBlocking(qs)
+	canAnswer, answerReason := questionAnswerable(st, sess, req)
 	card := Card{
 		ID:        "card-" + req.ID,
 		Kind:      CardKindQuestion,
@@ -301,19 +315,23 @@ func buildQuestionCard(st *RunState, req QuestionRequest) (Card, bool) {
 			Answered:         req.Status == questionAnswered,
 			AnsweredActionID: req.AnswerActionID,
 			AnswerStepID:     req.AnswerStepID,
-			CanAnswer:        false,
+			CanAnswer:        canAnswer,
+			AnswerReason:     answerReason,
 		},
 	}
 	switch req.Status {
 	case questionPending:
-		card.Question.AnswerReason = "P4b 尚未接线：提问回答命令（questions.answer）未实现，当前只读，暂不能提交回答"
+		// pending 一律声明 answer 动作：可答 enabled，不可答 disabled + 与 AnswerReason 相同的真实原因；
+		// 让 UI 能解释“为什么现在不能答”，而不是凭空隐藏或启用一个必被拒绝的按钮。
+		card.Actions = []CardAction{{
+			Action: CardActionAnswer, Label: "提交回答", CommandKind: CmdQuestionAnswer,
+			Enabled: canAnswer, Reason: answerReason, Dangerous: false,
+		}}
 	case questionAnswered:
 		card.Title = "已回答问题"
-		card.Question.AnswerReason = "问题已回答，仅只读展示"
 	case questionSuperseded:
 		card.Title = "已过期问题"
 		card.Reason = "已被同一 run 的新问题批次取代（历史保留，不再等待回答）"
-		card.Question.AnswerReason = "问题已被新问题批次取代，不能回答"
 	}
 	return card, true
 }
@@ -666,9 +684,52 @@ func (e *Engine) buildAbandonCards(st *RunState, sess *SessionState) []Card {
 				UnknownScopes: unknown,
 			},
 		}
+		// 只有“真实取消请求 + 仍处于 cancelling 的 scope 墓碑 + 停止未证实 + 未放弃”才启用放弃等待：
+		// 重启中断/从未取消/无墓碑/已放弃/停止已证实的卡一律 disabled 并给出真实原因，绝不误报可放弃。
+		if enabled, why := e.abandonActionClaim(step, sess, ab, stopProven); enabled {
+			card.Actions = []CardAction{{
+				Action: CardActionAbandon, Label: "放弃等待", CommandKind: CmdAbandonStop,
+				Enabled: true, Dangerous: true,
+			}}
+		} else {
+			card.Actions = []CardAction{{
+				Action: CardActionAbandon, Label: "放弃等待", CommandKind: CmdAbandonStop,
+				Enabled: false, Reason: why, Dangerous: true,
+			}}
+		}
 		cards = append(cards, card)
 	}
 	return cards
+}
+
+// abandonActionClaim 判断现有 cmdAbandonStop 的“放弃等待”动作对该卡是否真实可接受且不会误导：
+// 仅当步骤已被真实取消请求（CancelRequested，非重启中断）、仍在等待停止、scope 墓碑处于 cancelling 阶段、
+// 停止尚未证实且尚未 Abandoned 时启用。cmdAbandonStop 不会消除墓碑/写域锁/成员锁；本判据不改变其语义，
+// 只确保卡片不提供一个会新建伪墓碑或重复放弃的 enabled 按钮。
+func (e *Engine) abandonActionClaim(step *Step, sess *SessionState, ab *Abandonment, stopProven bool) (bool, string) {
+	if ab != nil || step.Status == StepAbandoned {
+		return false, "已放弃等待：原 tombstone 与写域阻断仍保留，卡片仅只读展示，不提供重复放弃动作"
+	}
+	if stopProven {
+		return false, "停止证据已证实，无需放弃等待；仅只读展示"
+	}
+	if !abandonWaiting(step, sess) {
+		return false, "步骤当前不在等待停止/未证实停止状态，不提供放弃等待动作"
+	}
+	if !step.CancelRequested {
+		return false, "该步骤没有真实的取消请求与未证实停止 tombstone（例如重启中断的步骤）：不启用放弃等待，避免把未取消的步骤当作已放弃"
+	}
+	if e.scopes == nil {
+		return false, "ScopeManager 不可用，无法核对真实取消 tombstone；不启用放弃等待"
+	}
+	ts, ok, err := e.scopes.Tombstone(scopeIntentID(step))
+	if err != nil {
+		return false, "读取真实取消 tombstone 失败，无法确认放弃等待目标：不启用放弃等待（" + err.Error() + "）"
+	}
+	if !ok || ts.Phase != ScopePhaseCancelling {
+		return false, "该步骤没有处于 cancelling 的真实取消 tombstone（重启中断/未建立写域预留或已进入其它阶段）：不启用放弃等待"
+	}
+	return true, ""
 }
 
 func latestAbandonmentForStep(st *RunState, step *Step) *Abandonment {
@@ -837,10 +898,20 @@ func parseQuestions(raw []byte) ([]agent.Question, error) {
 	if err := validateQuestions(parsed.Questions); err != nil {
 		return nil, err
 	}
-	return cloneQuestions(parsed.Questions), nil
+	qs := cloneQuestions(parsed.Questions)
+	// 选项在此按 trim 规范化后保存（卡片/ValidateQuestionAnswers/prompt 都用规范化值）：ValidateQuestionAnswers
+	// 用 TrimSpace 后的答案与选项全等比较，若保存原样带首尾空白的选项，答案将永远无法匹配。raw 原文与
+	// QuestionsDigest 仍按 questions.json 原字节校验，不改摘要。
+	for i := range qs {
+		for j := range qs[i].Options {
+			qs[i].Options[j] = strings.TrimSpace(qs[i].Options[j])
+		}
+	}
+	return qs, nil
 }
 
-// validateQuestions 校验 questions.json 的结构：非空列表、非空唯一 ID、非空 text、选项不含空项。
+// validateQuestions 校验 questions.json 的结构：非空列表、非空唯一 ID、非空 text、选项 trim 后不含空项。
+// 选项的首尾空白由 parseQuestions 在通过校验后规范化为 trim 值（见上）。
 func validateQuestions(qs []agent.Question) error {
 	if len(qs) == 0 {
 		return fmt.Errorf("问题列表为空")

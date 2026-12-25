@@ -143,6 +143,8 @@ func (e *Engine) dispatchCommand(cmd Command) (CommandResult, error) {
 		return e.cmdPublishPackage(cmd)
 	case CmdAbandonStop:
 		return e.cmdAbandonStop(cmd)
+	case CmdQuestionAnswer:
+		return e.cmdQuestionAnswer(cmd)
 	case CmdUpdateRules, CmdChangeModel, CmdChangeRole, CmdAddMember:
 		return e.cmdRefuseFrozenMutation(cmd)
 	}
@@ -507,6 +509,12 @@ func (e *Engine) cmdContinue(cmd Command) (CommandResult, error) {
 	}
 	if !sess.Frozen {
 		return CommandResult{Accepted: false}, errors.New("会话尚未冻结")
+	}
+	// §7.2 产品决定：同会话仍有未回答的 blocking 问题时，普通 session.continue 拒绝开新 run，
+	// 防止新 run 绕过待答问题；questions.answer 的同 run 续步与 stop.abandon 不受此检查影响。
+	if reason := e.blockingPendingQuestionReason(sess); reason != "" {
+		return CommandResult{Accepted: false, Status: "blocked-by-question", Reason: reason},
+			fmt.Errorf("%w: %s", ErrBadCommand, reason)
 	}
 	member := p.MemberID
 	if member == "" && p.ActionPlan.MemberID != "" {
@@ -1266,21 +1274,34 @@ func (e *Engine) cmdAbandonStop(cmd Command) (CommandResult, error) {
 			Reason: "放弃等待必须携带 ConfirmAbandon{Confirmed:true, Reason, Actor} 的显式确认",
 		}, errors.New("abandon requires explicit confirmation with reason and actor")
 	}
-	st := e.findRun(cmd.RunID)
+	// 严格绑定 Command.RunID 与 payload.StepID：空值/非空未知值一律拒绝，绝不回退到 active run 或
+	// 自动扫描任意 cancel-requested/interrupted 步骤（错 RunID 曾可误放弃活动 run 的另一步骤）。
+	// 全仓调用方（workbench、卡片、测试）均显式传两者；空值不再有 legacy 自动选择。
+	if strings.TrimSpace(cmd.RunID) == "" {
+		return CommandResult{Accepted: false, Status: "rejected", Reason: "stop.abandon 必须携带 Command.RunID，拒绝回落 active run"},
+			fmt.Errorf("%w: stop.abandon requires Command.RunID", ErrBadCommand)
+	}
+	st := e.runs[cmd.RunID]
 	if st == nil {
-		return CommandResult{Accepted: false}, fmt.Errorf("%w: run not found", ErrNotFound)
+		return CommandResult{Accepted: false, Status: "rejected", Reason: fmt.Sprintf("找不到 run %s，拒绝放弃等待", cmd.RunID)},
+			fmt.Errorf("%w: run %s not found: %w", ErrBadCommand, cmd.RunID, ErrNotFound)
 	}
-	var targetStep *Step
-	if p.StepID != "" {
-		targetStep = st.Steps[p.StepID]
+	if strings.TrimSpace(p.StepID) == "" {
+		return CommandResult{Accepted: false, Status: "rejected", Reason: "stop.abandon 必须携带 payload.StepID，拒绝自动选择其它等待步骤"},
+			fmt.Errorf("%w: stop.abandon requires payload.StepID", ErrBadCommand)
 	}
+	targetStep := st.Steps[p.StepID]
 	if targetStep == nil {
-		for _, s := range st.Steps {
-			if s.CancelRequested || s.Status == StepCancelling || s.Status == StepInterrupted {
-				targetStep = s
-				break
-			}
-		}
+		return CommandResult{Accepted: false, Status: "rejected", Reason: fmt.Sprintf("找不到要放弃的步骤 %s（不属于 run %s）", p.StepID, st.ID)},
+			fmt.Errorf("%w: step %s not found in run %s: %w", ErrBadCommand, p.StepID, st.ID, ErrNotFound)
+	}
+	// 可放弃状态门槛：只有仍在等待/未证实停止的步骤可放弃；拒绝 done/failed/needs-human/queued、
+	// 已证实停止（含 cancelling 期间已收齐 StopFacts 的 TOCTOU 窗口）、queued-cancel、已 abandoned 或
+	// 已有 Abandonment 的步骤，避免把本可放行的写域永久改成 abandoned 或重复追加放弃决定。
+	// 注意：这里刻意比卡片 claims（CancelRequested && tombstone cancelling）宽，保留对尚未请求取消的
+	// Running 步骤直接 stop.abandon 的既有 handler 语义（workbench 既有测试依赖 CancelRequested=false）。
+	if ok, why := abandonableStepForStop(st, targetStep); !ok {
+		return CommandResult{Accepted: false, Status: "rejected", Reason: why}, fmt.Errorf("%w: %s", ErrBadCommand, why)
 	}
 	now := p.At
 	if now.IsZero() {
@@ -1293,6 +1314,10 @@ func (e *Engine) cmdAbandonStop(cmd Command) (CommandResult, error) {
 	}
 	if tombID == "" {
 		tombID = intentID
+	}
+	if p.TombstoneID != "" && p.TombstoneID != intentID && !strings.HasPrefix(p.TombstoneID, intentID+":") {
+		return CommandResult{Accepted: false, Status: "rejected", Reason: fmt.Sprintf("payload.TombstoneID %s 与目标步骤 %s 的 scope intent %s 不一致，拒绝放弃", p.TombstoneID, targetStep.ID, intentID)},
+			fmt.Errorf("%w: tombstone %s does not belong to step %s", ErrBadCommand, p.TombstoneID, targetStep.ID)
 	}
 	if tombID == "" {
 		return CommandResult{Accepted: false, Reason: "找不到要放弃的未决步骤或 tombstone"}, errors.New("no target tombstone to abandon")
@@ -1355,6 +1380,41 @@ func (e *Engine) cmdAbandonStop(cmd Command) (CommandResult, error) {
 		return addFeedWarning(res, feedErr), nil
 	}
 	return CommandResult{Accepted: true, RunID: st.ID, StepID: ab.StepID, Status: "abandoned", Reason: "已持久化放弃等待决定；原 tombstone 与冲突写阻断仍保留"}, nil
+}
+
+// abandonableStepForStop 判断 stop.abandon 的显式目标步骤是否仍处于“可放弃等待”状态。
+// 允许 Running / Cancelling / Interrupted 以及未证实停止的 Cancelled（保留既有 handler 比卡片 claims 宽的语义：
+// 对尚未请求取消的 Running 步骤也可直接放弃）；拒绝已 Abandoned 或已有 Abandonment 的重复放弃、已证实停止
+// （包括 cancelling 期间已收齐完整 StopFacts 的 TOCTOU 窗口）、从未启动的 queued-cancel、以及
+// Done/Failed/NeedsHuman/Queued 等已不可放弃的状态，避免把本可释放的写域永久置为 abandoned。
+func abandonableStepForStop(st *RunState, step *Step) (bool, string) {
+	if step == nil {
+		return false, "找不到要放弃的步骤"
+	}
+	if step.Status == StepAbandoned {
+		return false, fmt.Sprintf("目标步骤 %s 已处于 abandoned 状态，不能重复放弃等待", step.ID)
+	}
+	if latestAbandonmentForStep(st, step) != nil {
+		return false, fmt.Sprintf("目标步骤 %s 已有放弃等待决定（Abandonment），拒绝重复追加", step.ID)
+	}
+	// 停止已证实（StopFacts 完整且无代码写入）时写域可正常释放，任何状态都不能再改成放弃等待。
+	if step.StopFacts != nil && step.StopFacts.ProvenStopped() && step.WriteState != WriteWritten {
+		return false, fmt.Sprintf("目标步骤 %s 已证实停止（StopFacts 完整且无代码写入），停止证据已成立，不能改为放弃等待", step.ID)
+	}
+	switch step.Status {
+	case StepRunning, StepCancelling, StepInterrupted:
+		return true, ""
+	case StepCancelled:
+		// 排队取消从未启动、无副作用、无需等待停止证据：不能把这种步骤伪造成“放弃等待”。
+		if step.StartedAt.IsZero() && step.WriteState == WriteNone {
+			return false, fmt.Sprintf("目标步骤 %s 是排队取消（从未启动、无副作用），不需要也不能放弃等待", step.ID)
+		}
+		return true, ""
+	case StepDone, StepFailed, StepNeedsHuman, StepQueued:
+		return false, fmt.Sprintf("目标步骤 %s 当前状态为 %s，已不可放弃等待（仅等待停止未证实的步骤可放弃）", step.ID, step.Status)
+	default:
+		return false, fmt.Sprintf("目标步骤 %s 当前状态为 %q，不在可放弃等待状态", step.ID, step.Status)
+	}
 }
 
 func (e *Engine) cmdRefuseFrozenMutation(cmd Command) (CommandResult, error) {
