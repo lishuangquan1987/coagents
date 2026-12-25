@@ -343,9 +343,9 @@ func TestManualModePassRegistersPinnedPendingCandidate(t *testing.T) {
 		merge.Merge.CandidateSHA != cand || merge.Merge.ManualOnly || merge.Merge.Published || merge.Merge.WorkMode != MergeModeManual {
 		t.Fatalf("merge 卡必须读取 pending 摘要/候选/ManualOnly: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || merge.Actions[0].Action != CardActionMerge || merge.Actions[0].CommandKind != CmdPackageMerge ||
-		!merge.Actions[0].Enabled || merge.Actions[0].Reason != "" || !merge.Actions[0].Dangerous || merge.Actions[0].Label != "确认合并" {
-		t.Fatalf("已登记 pending 的 merge 卡应唯一 enabled merge 动作: %+v", merge.Actions)
+	if a := manualCardPrimaryAction(t, merge); a.Action != CardActionMerge || a.CommandKind != CmdPackageMerge ||
+		!a.Enabled || a.Reason != "" || !a.Dangerous || a.Label != "确认合并" {
+		t.Fatalf("已登记 pending 的 merge 卡应提供 enabled merge 动作: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 		t.Fatalf("完整通过并登记 pending 后不得再发 approval: %v", cardIDs(p.Cards))
@@ -380,7 +380,7 @@ func TestManualLegacyReviewPassKeepsPassedWithoutPending(t *testing.T) {
 	if !ok || merge.Merge == nil || merge.Merge.Pending || merge.Merge.ExpectedDigest != "" || merge.Merge.CandidateSHA != cand {
 		t.Fatalf("legacy passed 仍应发 merge 卡但如实未登记 pending: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || merge.Actions[0].Enabled || !strings.Contains(merge.Actions[0].Reason, "尚未登记待验收候选") {
+	if a := manualCardPrimaryAction(t, merge); a.Enabled || !strings.Contains(a.Reason, "尚未登记待验收候选") {
 		t.Fatalf("legacy passed 的 merge 动作必须 disabled + 真实原因: %+v", merge.Actions)
 	}
 	if !strings.Contains(merge.Reason, "尚未登记待验收候选") || !strings.Contains(merge.Reason, "不可合并") {
@@ -442,9 +442,11 @@ func TestManualGatedPassRegistrationFailureStaysPassedWithoutPending(t *testing.
 	p := e.Projection()
 	merge, ok := cardByKind(p.Cards, CardKindMerge)
 	if !ok || merge.Merge == nil || merge.Merge.Pending || merge.Merge.ExpectedDigest != "" || merge.Merge.Published ||
-		merge.Merge.CandidateSHA != cand || len(merge.Actions) != 1 || merge.Actions[0].Enabled ||
-		!strings.Contains(merge.Actions[0].Reason, "尚未登记待验收候选") {
+		merge.Merge.CandidateSHA != cand {
 		t.Fatalf("登记失败后 merge 卡应如实未登记且 merge disabled+真实原因: %+v", merge)
+	}
+	if a := manualCardPrimaryAction(t, merge); a.Enabled || !strings.Contains(a.Reason, "尚未登记待验收候选") {
+		t.Fatalf("登记失败后 merge 动作必须 disabled + 真实未登记原因: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 		t.Fatalf("passed 包不得再发 approval: %v", cardIDs(p.Cards))
@@ -750,7 +752,7 @@ func TestPackageMergeReopensFromDurablePendingWithoutGateMemory(t *testing.T) {
 	if !ok || merge.Merge == nil || !merge.Merge.Pending || merge.Merge.ExpectedDigest != digest || merge.Merge.CandidateSHA != cand || merge.Merge.Published {
 		t.Fatalf("重启后 merge 卡应凭 durable pending 可合并: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || !merge.Actions[0].Enabled || merge.Actions[0].Action != CardActionMerge {
+	if a := manualCardPrimaryAction(t, merge); !a.Enabled || a.Action != CardActionMerge {
 		t.Fatalf("Gate.Known=false 不应阻止已登记 pending 的 merge 动作: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
@@ -812,11 +814,15 @@ func TestPackageMergeReopensFromDurablePendingWithoutGateMemory(t *testing.T) {
 	if !ok || merge3.Merge == nil || !merge3.Merge.Published || merge3.Merge.MergeCommit != m || merge3.Merge.ExpectedDigest != digest {
 		t.Fatalf("发布后 merge 卡字段应保真: %+v", merge3.Merge)
 	}
-	if len(merge3.Actions) != 1 || merge3.Actions[0].Enabled || strings.TrimSpace(merge3.Actions[0].Reason) == "" {
+	m3 := manualCardPrimaryAction(t, merge3)
+	if m3.Enabled || strings.TrimSpace(m3.Reason) == "" {
 		t.Fatalf("published merge 动作必须 disabled + 真实原因: %+v", merge3.Actions)
 	}
-	if len(merge3.Actions) == 1 && !strings.Contains(merge3.Actions[0].Reason, "已发布") {
-		t.Fatalf("published merge disabled 原因应说明已发布: %q", merge3.Actions[0].Reason)
+	if !strings.Contains(m3.Reason, "已发布") {
+		t.Fatalf("published merge disabled 原因应说明已发布: %q", m3.Reason)
+	}
+	if rw3 := manualCardReworkAction(t, merge3); rw3.Enabled || !strings.Contains(rw3.Reason, "已发布") {
+		t.Fatalf("published merge 卡的 rework 必须 disabled + 真实已发布/无 fix base 原因: %+v", rw3)
 	}
 	assertCardsClaimsP4b(t, p3.Cards)
 }
@@ -905,7 +911,7 @@ func TestPackageMergeConflictAndUnsettledScopeKeepWork(t *testing.T) {
 		if !ok || merge.Merge == nil || !merge.Merge.Pending || merge.Merge.ExpectedDigest != digest || merge.Status != PkgNeedsHuman {
 			t.Fatalf("冲突后应保留可重试的 pending merge 卡: %+v", merge.Merge)
 		}
-		if len(merge.Actions) != 1 || !merge.Actions[0].Enabled || merge.Actions[0].Reason != "" {
+		if ma := manualCardPrimaryAction(t, merge); !ma.Enabled || ma.Reason != "" {
 			t.Fatalf("已登记 pending 的 needs-human 包 merge 动作应 enabled（重试用）: %+v", merge.Actions)
 		}
 		if !strings.Contains(merge.Reason, "合并未完成") {
@@ -1296,7 +1302,7 @@ func TestPackageMergeCrashReplayReconcilesAndNeverMergesTwice(t *testing.T) {
 		t.Fatalf("崩溃后磁盘应停留在 passed+pending（未假称发布）: %+v", diskPkg)
 	}
 	mergeCard, ok := cardByKind(p.Cards, CardKindMerge)
-	if !ok || mergeCard.Merge == nil || !mergeCard.Merge.Pending || mergeCard.Merge.Published || len(mergeCard.Actions) != 1 || !mergeCard.Actions[0].Enabled {
+	if !ok || mergeCard.Merge == nil || !mergeCard.Merge.Pending || mergeCard.Merge.Published || !manualCardPrimaryAction(t, mergeCard).Enabled {
 		t.Fatalf("崩溃重开后 merge 卡应仍可凭 durable pending 重试: %+v", mergeCard)
 	}
 	hcBefore := autoGitOK(t, env.repo, "rev-parse", env.missionRef)
@@ -1544,7 +1550,7 @@ func TestManualApproveRequiresEvidenceAndRecordsManualOnly(t *testing.T) {
 		merge.Merge.CandidateSHA != cand || merge.Merge.Published || merge.Merge.WorkMode != MergeModeManual {
 		t.Fatalf("manual.approve 后应发 ManualOnly pending merge 卡: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || !merge.Actions[0].Enabled || merge.Actions[0].CommandKind != CmdPackageMerge || !merge.Actions[0].Dangerous {
+	if ma := manualCardPrimaryAction(t, merge); !ma.Enabled || ma.CommandKind != CmdPackageMerge || !ma.Dangerous {
 		t.Fatalf("ManualOnly pending merge 动作应唯一 enabled: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
@@ -1649,7 +1655,7 @@ func TestManualApprovePersistFailureRollsBackAndRetriesIdempotently(t *testing.T
 	if _, hasMerge := cardByKind(e.Projection().Cards, CardKindMerge); hasMerge {
 		t.Fatalf("回滚后不得出现 merge 卡（pending 字段已回滚为空）: %v", cardIDs(e.Projection().Cards))
 	}
-	if approval, ok := cardByKind(e.Projection().Cards, CardKindApproval); !ok || len(approval.Actions) != 1 || !approval.Actions[0].Enabled {
+	if approval, ok := cardByKind(e.Projection().Cards, CardKindApproval); !ok || !manualCardPrimaryAction(t, approval).Enabled {
 		t.Fatalf("回滚后 approval 卡应恢复可操作: %+v", approval.Actions)
 	}
 
@@ -1784,7 +1790,7 @@ func TestManualOnlyPendingMergesWithoutBecomingAutoPass(t *testing.T) {
 		merge.Merge.CandidateSHA != cand || merge.Merge.ExpectedDigest != digest {
 		t.Fatalf("manual-only 发布后 merge 卡字段不符: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || merge.Actions[0].Enabled || !strings.Contains(merge.Actions[0].Reason, "已发布") {
+	if ma := manualCardPrimaryAction(t, merge); ma.Enabled || !strings.Contains(ma.Reason, "已发布") {
 		t.Fatalf("published merge 动作应 disabled + 已发布原因: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
@@ -1842,7 +1848,7 @@ func TestManualOnlyPendingMergesWithoutBecomingAutoPass(t *testing.T) {
 	if !ok || merge2.Merge == nil || !merge2.Merge.Published || !merge2.Merge.ManualOnly || merge2.Merge.MergeCommit != m || merge2.Merge.Pending != true {
 		t.Fatalf("重开后 merge 卡应保留 published/ManualOnly/mergeCommit/pending 登记事实: %+v", merge2.Merge)
 	}
-	if len(merge2.Actions) != 1 || merge2.Actions[0].Enabled {
+	if manualCardPrimaryAction(t, merge2).Enabled {
 		t.Fatalf("重开后 published merge 动作仍应 disabled: %+v", merge2.Actions)
 	}
 	if review2, ok := cardByKind(p2.Cards, CardKindReview); ok && (review2.Review.Gate.Known || review2.Review.Gate.Complete || review2.Review.ReviewPassed || review2.Review.Verdict == "pass") {
@@ -1899,7 +1905,7 @@ func TestManualApproveRejectsBlockerOrOwnershipViolation(t *testing.T) {
 		if !ok || approval.Approval == nil || !approval.Approval.BlockerBlocked {
 			t.Fatalf("GateBlocked 时 approval 卡应 BlockerBlocked=true: %+v", approval.Approval)
 		}
-		if len(approval.Actions) != 1 || approval.Actions[0].Enabled || !strings.Contains(approval.Actions[0].Reason, "blocker") {
+		if ap := manualCardPrimaryAction(t, approval); ap.Enabled || !strings.Contains(ap.Reason, "blocker") {
 			t.Fatalf("blocker 阻断时 approve 动作必须 disabled + 真实 blocker 原因: %+v", approval.Actions)
 		}
 		if _, ok := cardByKind(p.Cards, CardKindMerge); ok {
@@ -1976,7 +1982,7 @@ func TestManualApproveRejectsBlockerOrOwnershipViolation(t *testing.T) {
 			t.Fatalf("前置：应中途 reviewing 且有候选: %+v", cur)
 		}
 		appr, ok := cardByKind(e.Projection().Cards, CardKindApproval)
-		if !ok || len(appr.Actions) != 1 || !appr.Actions[0].Enabled {
+		if !ok || !manualCardPrimaryAction(t, appr).Enabled {
 			t.Fatalf("前置：本地 claims 应 enabled（真实 Git 所有权由 handler 重验）: %+v", appr.Actions)
 		}
 
@@ -2263,7 +2269,7 @@ func TestManualOnlyPendingBlockedByLaterBlocker(t *testing.T) {
 		merge.Merge.CandidateSHA != cand2 || merge.Status != PkgNeedsHuman || merge.Merge.Published {
 		t.Fatalf("后到 blocker 后应保留 ManualOnly pending merge 卡: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || merge.Actions[0].Enabled || !strings.Contains(merge.Actions[0].Reason, "blocker") || !strings.Contains(merge.Reason, "blocker") {
+	if ma := manualCardPrimaryAction(t, merge); ma.Enabled || !strings.Contains(ma.Reason, "blocker") || !strings.Contains(merge.Reason, "blocker") {
 		t.Fatalf("存在 blocker 时 merge 动作必须 disabled + 真实 blocker 原因: action=%+v cardReason=%q", merge.Actions, merge.Reason)
 	}
 	assertCardsClaimsP4b(t, p.Cards)
@@ -2385,7 +2391,7 @@ func TestManualApproveDurableBlockerBlockedDespiteIncompleteGate(t *testing.T) {
 	if !ok || approval.Approval == nil || !approval.Approval.BlockerBlocked || approval.Approval.GateComplete || approval.Approval.GatePass || !approval.Approval.EvidenceRequired {
 		t.Fatalf("durable LastIssues blocker 在 known/incomplete gate 下必须 BlockerBlocked=true: %+v", approval.Approval)
 	}
-	if len(approval.Actions) != 1 || approval.Actions[0].Enabled || !strings.Contains(approval.Actions[0].Reason, "blocker") || !strings.Contains(approval.Reason, "blocker") {
+	if ap := manualCardPrimaryAction(t, approval); ap.Enabled || !strings.Contains(ap.Reason, "blocker") || !strings.Contains(approval.Reason, "blocker") {
 		t.Fatalf("durable blocker 下 approve 必须 disabled + 真实 blocker 原因: action=%+v cardReason=%q", approval.Actions, approval.Reason)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindMerge); ok {
@@ -2470,7 +2476,7 @@ func TestCardsApprovalMergeMutuallyExclusiveWithPending(t *testing.T) {
 		if !ok || merge.Merge == nil || !merge.Merge.Pending || !merge.Merge.ManualOnly || merge.Merge.ExpectedDigest == "" || merge.Merge.Published {
 			t.Fatalf("awaiting-acceptance 应只发 ManualOnly pending merge 卡: %+v", merge.Merge)
 		}
-		if len(merge.Actions) != 1 || !merge.Actions[0].Enabled {
+		if !manualCardPrimaryAction(t, merge).Enabled {
 			t.Fatalf("无 blocker 的 ManualOnly pending merge 动作应 enabled: %+v", merge.Actions)
 		}
 		if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
@@ -2494,7 +2500,7 @@ func TestCardsApprovalMergeMutuallyExclusiveWithPending(t *testing.T) {
 			merge.Status != PkgNeedsHuman {
 			t.Fatalf("manual-only 冲突后应保留可重试 merge 卡: %+v", merge.Merge)
 		}
-		if len(merge.Actions) != 1 || !merge.Actions[0].Enabled || !strings.Contains(merge.Reason, "合并未完成") {
+		if ma := manualCardPrimaryAction(t, merge); !ma.Enabled || !strings.Contains(merge.Reason, "合并未完成") {
 			t.Fatalf("无 blocker 的冲突 needs-human merge 应 enabled（仅 merge 卡，无 approval）: action=%+v cardReason=%q", merge.Actions, merge.Reason)
 		}
 		if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
@@ -2556,7 +2562,7 @@ func TestCardsApprovalMergeMutuallyExclusiveWithPending(t *testing.T) {
 		if !ok || merge.Merge == nil || !merge.Merge.Pending || merge.Merge.ExpectedDigest != digest || merge.Merge.Published || merge.Status != PkgNeedsHuman {
 			t.Fatalf("重开后应凭 durable pending 发 merge 卡: %+v", merge.Merge)
 		}
-		if len(merge.Actions) != 1 || !merge.Actions[0].Enabled {
+		if !manualCardPrimaryAction(t, merge).Enabled {
 			t.Fatalf("gate-pass pending+冲突+Gate.Known=false 的 merge 动作应 enabled（不依赖 gate 内存）: %+v", merge.Actions)
 		}
 		if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
@@ -2618,10 +2624,10 @@ func TestManualPendingRequiresUsableMissionContext(t *testing.T) {
 		if !ok || merge.Merge == nil || merge.Merge.Pending || merge.Merge.ExpectedDigest != "" || merge.Merge.Published {
 			t.Fatalf("未登记 pending 的 passed 应发未登记 merge 卡: %+v", merge.Merge)
 		}
-		if len(merge.Actions) != 1 || merge.Actions[0].Enabled {
+		if ma := manualCardPrimaryAction(t, merge); ma.Enabled {
 			t.Fatalf("上下文缺失/未登记时 merge 动作不得 enabled: %+v", merge.Actions)
 		}
-		for _, text := range []string{merge.Actions[0].Reason, merge.Reason} {
+		for _, text := range []string{manualCardPrimaryAction(t, merge).Reason, merge.Reason} {
 			if !strings.Contains(text, "缺少 mission 上下文") || !strings.Contains(text, "MissionDir") || !strings.Contains(text, "BaseOID") {
 				t.Fatalf("未登记+上下文缺失的 merge disabled 原因应指出 MissionDir/BaseOID: %q", text)
 			}
@@ -2662,10 +2668,10 @@ func TestManualPendingRequiresUsableMissionContext(t *testing.T) {
 		if approval.Approval.BlockerBlocked || approval.Approval.GateComplete || approval.Approval.GatePass || !approval.Approval.EvidenceRequired {
 			t.Fatalf("approval gate 布尔应保守: %+v", approval.Approval)
 		}
-		if len(approval.Actions) != 1 || approval.Actions[0].Enabled {
+		if manualCardPrimaryAction(t, approval).Enabled {
 			t.Fatalf("mission 上下文缺失时 approve 动作必须 disabled: %+v", approval.Actions)
 		}
-		for _, text := range []string{approval.Actions[0].Reason, approval.Reason} {
+		for _, text := range []string{manualCardPrimaryAction(t, approval).Reason, approval.Reason} {
 			if !strings.Contains(text, "缺少 mission 上下文") || !strings.Contains(text, "MissionDir") || !strings.Contains(text, "BaseOID") {
 				t.Fatalf("approval disabled 原因应真实指出 MissionDir/BaseOID: %q", text)
 			}
@@ -2738,10 +2744,10 @@ func TestManualPendingRequiresUsableMissionContext(t *testing.T) {
 		if !ok || merge.Merge == nil || !merge.Merge.Pending || merge.Merge.ExpectedDigest != digest || merge.Merge.Published {
 			t.Fatalf("重开后应凭 durable pending 发 merge 卡: %+v", merge.Merge)
 		}
-		if len(merge.Actions) != 1 || merge.Actions[0].Enabled {
+		if ma := manualCardPrimaryAction(t, merge); ma.Enabled {
 			t.Fatalf("上下文缺失时 merge 动作必须 disabled: %+v", merge.Actions)
 		}
-		for _, text := range []string{merge.Actions[0].Reason, merge.Reason} {
+		for _, text := range []string{manualCardPrimaryAction(t, merge).Reason, merge.Reason} {
 			if !strings.Contains(text, "缺少 mission 上下文") || !strings.Contains(text, "MissionDir") || !strings.Contains(text, "BaseOID") {
 				t.Fatalf("merge disabled 原因应真实指出 MissionDir/BaseOID: %q", text)
 			}

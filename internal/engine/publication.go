@@ -216,6 +216,12 @@ type PendingCandidate struct {
 	Published    bool      `json:"published"`
 	MergeCommit  string    `json:"mergeCommit,omitempty"`
 	ManualOnly   bool      `json:"manualOnly,omitempty"` // 仅由人工复核证据登记、非自动收齐 pass 的候选
+	// Invalidated 表示该待验收候选已被人工打回（manual.rework）作废：旧记录不得再被 ManualApproveWork/
+	// package.merge/manual.approve 授权；Digest 算法不包含该字段，保持旧摘要兼容/可由 merge 对账识别。
+	Invalidated           bool      `json:"invalidated,omitempty"`
+	InvalidatedReason     string    `json:"invalidatedReason,omitempty"`
+	InvalidatedByActionID string    `json:"invalidatedByActionId,omitempty"`
+	InvalidatedAt         time.Time `json:"invalidatedAt,omitempty"`
 }
 
 // PublicationConfig 配置独立的 PublicationManager。
@@ -766,6 +772,11 @@ func (m *PublicationManager) ManualApproveWork(ctx context.Context, req ManualWo
 	if !ok {
 		return PublicationDecision{Status: PublishRefused, Reason: "未找到该包的待验收候选"}, ErrCandidateMismatch
 	}
+	if pc.Invalidated {
+		// 人工打回已使旧待验收候选失效：旧记录不得再授权真实合并，必须等新候选重新审查/登记。
+		return PublicationDecision{Status: PublishRefused, CandidateSHA: pc.CandidateSHA,
+			Reason: "待验收候选已失效（原因：" + pc.InvalidatedReason + "），拒绝合并旧候选"}, ErrCandidateMismatch
+	}
 	if pc.Published {
 		return PublicationDecision{Status: PublishRefused, CandidateSHA: pc.CandidateSHA, Reason: "该候选已发布过，拒绝重复合并"}, ErrCandidateMismatch
 	}
@@ -819,6 +830,41 @@ func (m *PublicationManager) loadPendingLocked(pkgID string) (PendingCandidate, 
 		return PendingCandidate{}, false, err
 	}
 	return pc, true, nil
+}
+
+// InvalidatePendingCandidate 把仍绑定 candidate 的待验收候选持久标记为 Invalidated（人工打回使旧候选失效）：
+// 只改该审计文件，绝不删除墓碑/写域/现场，也不改 Published/MergeCommit 审计事实。已 Published 的候选拒绝标记失效
+// （已发布历史不可被人工打回作废）；文件已被另一候选取代时视为无操作（新文件不受旧动作影响）。
+func (m *PublicationManager) InvalidatePendingCandidate(pkgID, candidate, reason, actionID string, at time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pc, ok, err := m.loadPendingLocked(pkgID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	if candidate != "" && pc.CandidateSHA != candidate {
+		return false, nil
+	}
+	if pc.Published {
+		return false, fmt.Errorf("待验收候选（candidate=%s）已 Published（mergeCommit=%s），不能被标记失效", pc.CandidateSHA, pc.MergeCommit)
+	}
+	if pc.Invalidated {
+		return true, nil
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	pc.Invalidated = true
+	pc.InvalidatedReason = reason
+	pc.InvalidatedByActionID = actionID
+	pc.InvalidatedAt = at
+	if err := m.savePendingLocked(pc); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // markPendingPublished 在 Engine 对账补齐发布状态后同步待验收文件：仅当文件仍绑定同一候选时写入

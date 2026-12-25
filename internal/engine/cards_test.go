@@ -179,6 +179,10 @@ func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 				if a.CommandKind != CmdRetryRework || a.Label != "重试打回" || a.Dangerous {
 					t.Fatalf("P4d retry 动作必须是非危险的 rework.retry/「重试打回」: %+v", a)
 				}
+			case CardActionRework:
+				if a.CommandKind != CmdManualRework || a.Label != "人工打回" || !a.Dangerous {
+					t.Fatalf("P4d-2 rework 动作必须是 dangerous 的 manual.rework/「人工打回」: %+v", a)
+				}
 			default:
 				t.Fatalf("P4b/P4c/P4d 卡片 %s 声明了未知/未接线动作 %q: %+v", c.ID, a.Action, a)
 			}
@@ -287,10 +291,11 @@ func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 			if c.Status == PkgAwaitingAcceptance {
 				t.Fatalf("awaiting-acceptance 包 %s 不得再发 approval 卡（已登记 pending，走 merge）", c.ID)
 			}
-			if len(c.Actions) != 1 || c.Actions[0].Action != CardActionApprove || c.Actions[0].CommandKind != CmdManualApprove || !c.Actions[0].Dangerous || c.Actions[0].Label != "人工复核放行" {
-				t.Fatalf("approval 卡 %s 必须恰好声明一个 dangerous 的 approve/manual.approve 动作: %+v", c.ID, c.Actions)
+			// P4d-2：approval 卡 = approve + rework（人工打回）两条动作共存；主 approve 断言原样保留。
+			a := manualCardPrimaryAction(t, c)
+			if a.Action != CardActionApprove || a.CommandKind != CmdManualApprove || !a.Dangerous || a.Label != "人工复核放行" {
+				t.Fatalf("approval 卡 %s 必须声明 dangerous 的 approve/manual.approve 动作: %+v", c.ID, c.Actions)
 			}
-			a := c.Actions[0]
 			if a.Enabled {
 				if c.Approval.GateComplete && c.Approval.GatePass {
 					t.Fatalf("已有完整通过 gate 的 approval 卡 %s 不得 enable approve: %+v", c.ID, c.Approval)
@@ -307,10 +312,12 @@ func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 			if c.Merge == nil {
 				t.Fatalf("merge 卡 %s 缺少 Merge 详情", c.ID)
 			}
-			if len(c.Actions) != 1 || c.Actions[0].Action != CardActionMerge || c.Actions[0].CommandKind != CmdPackageMerge || !c.Actions[0].Dangerous || c.Actions[0].Label != "确认合并" {
-				t.Fatalf("merge 卡 %s 必须恰好声明一个 dangerous 的 merge/package.merge 动作: %+v", c.ID, c.Actions)
+			// P4d-2：merge 卡 = merge + rework（人工打回）两条动作共存（published 卡亦保留 disabled 的 rework+真实原因）；
+			// 主 merge 断言原样保留。
+			a := manualCardPrimaryAction(t, c)
+			if a.Action != CardActionMerge || a.CommandKind != CmdPackageMerge || !a.Dangerous || a.Label != "确认合并" {
+				t.Fatalf("merge 卡 %s 必须声明 dangerous 的 merge/package.merge 动作: %+v", c.ID, c.Actions)
 			}
-			a := c.Actions[0]
 			if c.Merge.Pending && c.Merge.ExpectedDigest == "" {
 				t.Fatalf("merge 卡 %s 声明 Pending=true 但 ExpectedDigest 为空: %+v", c.ID, c.Merge)
 			}
@@ -350,6 +357,67 @@ func enabledCardActions(actions []CardAction) []CardAction {
 		}
 	}
 	return out
+}
+
+// manualCardPrimaryAction 返回 work=manual 的 approval/merge 卡上的主危险动作（approve 或 merge），同时固化 P4d-2 起
+// 卡片必须恰好声明「主动作 + rework（人工打回）」两条动作：互斥/原有主动作断言不削弱，rework 必须为危险的
+// manual.rework/「人工打回」；enabled 不得带 Reason，disabled 必带真实 Reason。调用方继续逐项断言主动作的
+// Enabled/Reason/CommandKind；（published merge 卡的 rework 恒 disabled+真实原因）。
+func manualCardPrimaryAction(t *testing.T, c Card) CardAction {
+	t.Helper()
+	primary, label, kind := CardActionApprove, "人工复核放行", CmdManualApprove
+	if c.Kind == CardKindMerge {
+		primary, label, kind = CardActionMerge, "确认合并", CmdPackageMerge
+	}
+	if len(c.Actions) != 2 {
+		t.Fatalf("%s 卡 %s 必须恰好声明主动作 %s + rework 两条动作（P4d-2）: %+v", c.Kind, c.ID, primary, c.Actions)
+	}
+	var gotPrimary *CardAction
+	reworkSeen := false
+	for i := range c.Actions {
+		a := c.Actions[i]
+		switch a.Action {
+		case primary:
+			if a.CommandKind != kind || a.Label != label || !a.Dangerous {
+				t.Fatalf("%s 卡 %s 主动作声明不符: %+v", c.Kind, c.ID, a)
+			}
+			cp := a
+			gotPrimary = &cp
+		case CardActionRework:
+			if reworkSeen {
+				t.Fatalf("%s 卡 %s 重复声明 rework: %+v", c.Kind, c.ID, c.Actions)
+			}
+			reworkSeen = true
+			if a.CommandKind != CmdManualRework || a.Label != "人工打回" || !a.Dangerous {
+				t.Fatalf("%s 卡 %s 的 rework 必须是 dangerous 的 manual.rework/「人工打回」: %+v", c.Kind, c.ID, a)
+			}
+			if a.Enabled && a.Reason != "" {
+				t.Fatalf("%s 卡 %s enabled rework 不应带 Reason: %+v", c.Kind, c.ID, a)
+			}
+			if !a.Enabled && strings.TrimSpace(a.Reason) == "" {
+				t.Fatalf("%s 卡 %s disabled rework 必须带真实 Reason: %+v", c.Kind, c.ID, a)
+			}
+		default:
+			t.Fatalf("%s 卡 %s 声明了未知/未接线动作: %+v", c.Kind, c.ID, a)
+		}
+	}
+	if gotPrimary == nil || !reworkSeen {
+		t.Fatalf("%s 卡 %s 缺少主动作或 rework 动作: %+v", c.Kind, c.ID, c.Actions)
+	}
+	return *gotPrimary
+}
+
+// manualCardReworkAction 返回 manual 卡上的 rework 动作（由 manualCardPrimaryAction 已校验其声明/Reason 契约）。
+func manualCardReworkAction(t *testing.T, c Card) CardAction {
+	t.Helper()
+	_ = manualCardPrimaryAction(t, c)
+	for _, a := range c.Actions {
+		if a.Action == CardActionRework {
+			return a
+		}
+	}
+	t.Fatalf("%s 卡 %s 缺少 rework 动作: %+v", c.Kind, c.ID, c.Actions)
+	return CardAction{}
 }
 
 // TestCardsQuestionParsedFromOutboxAndPinnedToDigest 覆盖真实 Runner 写 outbox → 权威 handoff 收集 →
@@ -753,8 +821,8 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	if approval.Approval.GateComplete || approval.Approval.GatePass || !approval.Approval.EvidenceRequired || approval.Approval.BlockerBlocked {
 		t.Fatalf("缺片时 approval 的 gate 布尔必须保守: %+v", approval.Approval)
 	}
-	if len(approval.Actions) != 1 || approval.Actions[0].Action != CardActionApprove || !approval.Actions[0].Enabled {
-		t.Fatalf("缺片/无 blocker 的 approval 卡应提供唯一 enabled 的 approve 动作: %+v", approval.Actions)
+	if a := manualCardPrimaryAction(t, approval); a.Action != CardActionApprove || !a.Enabled {
+		t.Fatalf("缺片/无 blocker 的 approval 卡应提供 enabled 的 approve 动作: %+v", approval.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindMerge); ok {
 		t.Fatalf("缺片/passed 前不得出现 merge 卡: %v", cardIDs(p.Cards))
@@ -806,8 +874,8 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 		merge.Merge.WorkMode != MergeModeManual || merge.Merge.MergeCommit != "" {
 		t.Fatalf("P4c 全 pass 后 merge 卡必须如实为已登记 pending/未发布: %+v", merge.Merge)
 	}
-	if len(merge.Actions) != 1 || merge.Actions[0].Action != CardActionMerge || merge.Actions[0].CommandKind != CmdPackageMerge || !merge.Actions[0].Enabled {
-		t.Fatalf("已登记 pending 的 merge 卡应提供唯一 enabled 的 merge 动作: %+v", merge.Actions)
+	if a := manualCardPrimaryAction(t, merge); a.Action != CardActionMerge || a.CommandKind != CmdPackageMerge || !a.Enabled {
+		t.Fatalf("已登记 pending 的 merge 卡应提供 enabled 的 merge 动作: %+v", merge.Actions)
 	}
 	if merge.Status != PkgPassed {
 		t.Fatalf("merge 卡状态应来自真实 pkg.Status=passed: %q", merge.Status)
@@ -918,8 +986,8 @@ func TestCardsGateProgressUnknownAfterRestart(t *testing.T) {
 	if !ok || merge.Merge == nil || !merge.Merge.Pending || merge.Merge.ExpectedDigest == "" || merge.Merge.ExpectedDigest != pkg.PendingDigest {
 		t.Fatalf("重启后 merge 卡应凭 durable pending 摘要可合并（不依赖 gate 内存）: %+v", merge)
 	}
-	if len(merge.Actions) != 1 || merge.Actions[0].Action != CardActionMerge || !merge.Actions[0].Enabled {
-		t.Fatalf("重启后已登记 pending 的 merge 卡应唯一 enabled（Gate.Known=false 不阻止凭 pending 合并）: %+v", merge.Actions)
+	if a := manualCardPrimaryAction(t, merge); a.Action != CardActionMerge || !a.Enabled {
+		t.Fatalf("重启后已登记 pending 的 merge 卡应 enabled（Gate.Known=false 不阻止凭 pending 合并）: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 		t.Fatalf("passed 包不得同时发 approval: %v", cardIDs(p.Cards))
@@ -1468,7 +1536,7 @@ func TestCardsGateKnownRequiresCandidateAndCurrentConfig(t *testing.T) {
 	if !ok || approval.Approval == nil || !approval.Approval.BlockerBlocked {
 		t.Fatalf("durable LastIssues blocker 在 Gate Known/incomplete 下也必须 BlockerBlocked=true（新 gate 不得掩盖 blocker）: %+v", approval.Approval)
 	}
-	if len(approval.Actions) != 1 || approval.Actions[0].Enabled || !strings.Contains(approval.Actions[0].Reason, "blocker") {
+	if a := manualCardPrimaryAction(t, approval); a.Enabled || !strings.Contains(a.Reason, "blocker") {
 		t.Fatalf("durable blocker 下 approve 动作必须 disabled + 真实 blocker 原因: %+v", approval.Actions)
 	}
 

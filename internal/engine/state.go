@@ -263,6 +263,10 @@ const (
 	CmdManualApprove = "manual.approve"
 	// CmdPackageMerge 携带 PackageMergePayload 对 work=manual 的已登记待验收候选执行一次真实 Git 合并。
 	CmdPackageMerge = "package.merge"
+	// CmdManualRework 携带 ManualReworkPayload 发起人工打回（P4d-2）：仅 work=manual、未发布候选；
+	// 先经 Engine 取消 helper 取消该包在飞步骤并等待 StopFacts/Scope Settled，再创建同成员 StepKindResume
+	// 续改（不耗自动打回轮次）。Command.RunID 为权威绑定，payload.RunID 可空但非空须一致。
+	CmdManualRework = "manual.rework"
 	// CmdUpdateRules 请求修改会话规则（冻结后拒绝并返回冻结值）。
 	CmdUpdateRules = "session.update-rules"
 	// CmdChangeModel 请求切换模型（冻结后拒绝并返回冻结值）。
@@ -537,9 +541,30 @@ type RunState struct {
 	Questions []QuestionRequest `json:"questions,omitempty"`
 	// ManualEvidenceRecords 是随 run 持久化的人工复核证据；CountedAsAutoPass 恒为 false，不进入自动审阅统计。
 	ManualEvidenceRecords []ManualEvidenceRecord `json:"manualEvidenceRecords,omitempty"`
-	HandoffDir            string                 `json:"handoffDir,omitempty"`
-	CreatedAt             time.Time              `json:"createdAt"`
-	Version               uint64                 `json:"version"`
+	// PendingManualRework 是一次持久化的人工打回意图（P4d-2）；每个 run 至多一个，跨重启恢复。
+	// waiting-stop-evidence/resume-queued/rework-dispatched 期间禁止同包 merge/approve；
+	// needs-human 表示停止证据/写域屏障未满足，绝不 resume 旧写者，保留墓碑/现场交人。
+	PendingManualRework *PendingManualRework `json:"pendingManualRework,omitempty"`
+	HandoffDir          string               `json:"handoffDir,omitempty"`
+	CreatedAt           time.Time            `json:"createdAt"`
+	Version             uint64               `json:"version"`
+}
+
+// PendingManualRework 是人工打回（manual.rework）的持久状态：记录授权绑定（ActionID/PackageID/CandidateSHA）、
+// 人工原因原文与真实进展。它绝不代表「已停止」或「已派发」：只有目标步骤全部终结、停证与 Scope Settled 且
+// 无 Abandoned/Unknown/在飞屏障后，才会创建同成员的 StepKindResume 并置 rework-dispatched/resume-queued。
+type PendingManualRework struct {
+	ActionID         string    `json:"actionId"`
+	PackageID        string    `json:"packageId"`
+	CandidateSHA     string    `json:"candidateSha"`
+	Reason           string    `json:"reason"`
+	Actor            string    `json:"actor"`
+	CancelledStepIDs []string  `json:"cancelledStepIds,omitempty"`
+	Status           string    `json:"status"`
+	ResumeStepID     string    `json:"resumeStepId,omitempty"`
+	Detail           string    `json:"detail,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
+	UpdatedAt        time.Time `json:"updatedAt,omitempty"`
 }
 
 // Projection 是对外只读快照，包含状态、事实、view refs 以及 can-act/disabled/reason。

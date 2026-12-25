@@ -42,17 +42,26 @@ func (e *Engine) scheduleAfterChange() {
 			i--
 			n--
 			if err := e.launchStep(st, step); err != nil {
-				step.Status = StepNeedsHuman
-				step.Err = err.Error()
-				st.NeedsHuman = true
-				st.Reason = err.Error()
-				if perr := e.persistRun(st.ID); perr != nil {
-					step.Err += "; persist launch failure: " + perr.Error()
-				}
-				// 事件路径：启动失败的消息用确定 ID 幂等写入；feed 自身失败已写 feed.failed，不改变业务归约。
-				// 若 launchStep 的 failStepLaunch 已写过同一 needs-human 消息（不同措辞），不重复追加导致 ID 冲突。
-				if !e.feedHasMessage(st.ID, "feed-system-step-needs-human-"+step.ID) {
-					_ = e.feedStepFailure(st, step, 0, 0, "")
+				if p := st.PendingManualRework; p != nil && p.ResumeStepID == step.ID && step.Kind == StepKindResume {
+					// J-1：人工打回的排队续改（resume-queued）由通用队列启动失败时，launchStep 可能已把步骤置 Running/
+					// StartedAt/attempts 并预留写域（persistRun/AppendEvent 失败）。必须与 advance 直接启动路径同源收口：
+					// abort 清理假 attempt、释放未启动写域预留、收口 StepNeedsHuman/WriteNone/Err；再走 needs-human 归约
+					// （保留 pending/墓碑，不自动重派、不重复 feed）。普通步骤/自动 rework 仍走下方通用失败分支。
+					e.abortManualResumeStep(st, step, err)
+					_ = e.markManualReworkNeedsHuman(st, st.Packages[p.PackageID], p, fmt.Sprintf("人工打回续改步骤 %s 启动失败：%v", step.ID, err))
+				} else {
+					step.Status = StepNeedsHuman
+					step.Err = err.Error()
+					st.NeedsHuman = true
+					st.Reason = err.Error()
+					if perr := e.persistRun(st.ID); perr != nil {
+						step.Err += "; persist launch failure: " + perr.Error()
+					}
+					// 事件路径：启动失败的消息用确定 ID 幂等写入；feed 自身失败已写 feed.failed，不改变业务归约。
+					// 若 launchStep 的 failStepLaunch 已写过同一 needs-human 消息（不同措辞），不重复追加导致 ID 冲突。
+					if !e.feedHasMessage(st.ID, "feed-system-step-needs-human-"+step.ID) {
+						_ = e.feedStepFailure(st, step, 0, 0, "")
+					}
 				}
 			} else {
 				progress = true
@@ -62,6 +71,9 @@ func (e *Engine) scheduleAfterChange() {
 			break
 		}
 	}
+	// P4d-2：在队列调度后推进持久的人工打回（停证/写域已满足则创建并尝试准入 StepKindResume；始终在 loop 内同步、幂等）。
+	// 覆盖 command 后、StepEvent/EvStopFacts、__step_finished/finishStep 后的自动推进；绝不在 run 外并发改状态。
+	e.advancePendingManualRework()
 }
 
 // canAdmit 判断一个步骤当前是否可准入执行（成员互斥、写域/Unknown 互斥、tombstone、依赖已发布）。

@@ -1356,7 +1356,7 @@ func TestRetryReworkAllowedAfterManualOnlyPendingBlockedByLateBlockerAndNoWrite(
 	}
 	// merge 此时仍不可用：若发 merge 卡也只能 disabled；直接 package.merge 被 blocker/状态拒绝且不移动 mission。
 	if mergeCard, ok := cardByKind(autoProj.Cards, CardKindMerge); ok {
-		if mergeCard.Merge == nil || len(mergeCard.Actions) != 1 || mergeCard.Actions[0].Enabled {
+		if mergeCard.Merge == nil || manualCardPrimaryAction(t, mergeCard).Enabled || manualCardReworkAction(t, mergeCard).Enabled {
 			t.Fatalf("blocker+pending 状态下 merge 卡不得 enabled: %+v", mergeCard)
 		}
 	}

@@ -20,9 +20,11 @@ const (
 	CardKindQuestion = "question"
 	// CardKindReview 是审阅证据与分片进度的展示卡；P4d 起可声明唯一 retry 动作（rework.retry）。
 	CardKindReview = "review"
-	// CardKindApproval 是 work=manual 下待人工复核候选卡；P4c-2 起可声明唯一 approve 动作（manual.approve）。
+	// CardKindApproval 是 work=manual 下待人工复核候选卡；P4c-2 起声明 approve 动作（manual.approve），
+	// P4d-2 起同一卡还声明 rework（manual.rework）人工打回动作，两者共存。
 	CardKindApproval = "approval"
-	// CardKindMerge 是 work=manual 下待确认/已发布合并卡；P4c-1 起待验收 pending 可声明唯一 merge 动作（package.merge）。
+	// CardKindMerge 是 work=manual 下待确认/已发布合并卡；P4c-1 起待验收 pending 可声明 merge 动作（package.merge），
+	// P4d-2 起同一卡还声明 rework（manual.rework）人工打回动作（published 时恒 disabled+真实原因）。
 	CardKindMerge = "merge"
 	// CardKindAbandon 是等待停止证据/已放弃等待的展示卡。
 	CardKindAbandon = "abandon"
@@ -34,13 +36,18 @@ const (
 	CardActionAnswer = "answer"
 	// CardActionAbandon 是放弃等待卡“放弃等待”的动作名；CommandKind 为 CmdAbandonStop（危险动作）。
 	CardActionAbandon = "abandon"
-	// CardActionApprove 是人工复核卡“人工复核放行”的动作名；CommandKind 为 CmdManualApprove（危险动作）。
+	// CardActionApprove 是人工复核卡“人工复核放行”的动作名；CommandKind 为 CmdManualApprove（危险动作），
+	// P4d-2 起与同卡的 CardActionRework 共存。
 	CardActionApprove = "approve"
-	// CardActionMerge 是合并卡“确认合并”的动作名；CommandKind 为 CmdPackageMerge（危险动作）。
+	// CardActionMerge 是合并卡“确认合并”的动作名；CommandKind 为 CmdPackageMerge（危险动作），
+	// P4d-2 起与同卡的 CardActionRework 共存。
 	CardActionMerge = "merge"
 	// CardActionRetry 是审阅卡“重试打回”的动作名；CommandKind 为 CmdRetryRework（非危险动作），
 	// 仅当打回未发生代码写入且未消耗额度时启用，复用既有 cmdRetryRework。
 	CardActionRetry = "retry"
+	// CardActionRework 是 approval/merge 卡“人工打回”的动作名（P4d-2）；CommandKind 为 CmdManualRework（危险动作），
+	// 需要 Confirmed/Reason/Actor 二次确认；只在冻结 work=manual 的人工卡上与 approve/merge 共存。
+	CardActionRework = "rework"
 )
 
 // 问题请求状态：P4a 只产生 pending；新批次到来时旧 pending 标 superseded，不删除历史。
@@ -69,8 +76,8 @@ type Card struct {
 	Approval  *ApprovalCardData `json:"approval,omitempty"`
 	Merge     *MergeCardData    `json:"merge,omitempty"`
 	Abandon   *AbandonCardData  `json:"abandon,omitempty"`
-	// Actions 只声明当前切片真实有 handler 的动作：question=answer、abandon=abandon、approval=approve、
-	// merge=merge、review=retry（P4d 复用 rework.retry）。disabled 动作必须带真实 Reason，绝不放 enabled 的占位动作。
+	// Actions 只声明当前切片真实有 handler 的动作：question=answer、abandon=abandon、approval=[approve,rework]、
+	// merge=[merge,rework]、review=retry（P4d 复用 rework.retry）。disabled 动作必须带真实 Reason，绝不放 enabled 的占位动作。
 	Actions []CardAction `json:"actions,omitempty"`
 }
 
@@ -264,9 +271,9 @@ func (e *Engine) buildRunCards(st *RunState, sess *SessionState) []Card {
 			// P4c 互斥：同包一旦发 merge 卡（passed/awaiting-acceptance/published/已登记 pending 的 needs-human，
 			// 含 merge 被 blocker/上下文缺失禁用的情形）就不再发 approval 卡；只有没有 merge 卡时才允许人工
 			// 复核放行（无 pending 的 reviewing/needs-human 缺片/过期/need-human 场景）。
-			if c, ok := buildMergeCard(st, pkg, gate); ok {
+			if c, ok := buildMergeCard(st, sess, pkg, gate); ok {
 				cards = append(cards, c)
-			} else if c, ok := buildApprovalCard(st, pkg, gate); ok {
+			} else if c, ok := buildApprovalCard(st, sess, pkg, gate); ok {
 				cards = append(cards, c)
 			}
 		}
@@ -690,6 +697,10 @@ func approvalActionClaim(st *RunState, pkg *PackageState, gate GateProgress) (bo
 	if pkg == nil {
 		return false, "工作包状态缺失，不能人工复核放行"
 	}
+	// P4d-2：该包存在 PendingManualRework（等待停证/续改中/needs-human）时，旧候选/旧 pending 已失效，禁止人工放行。
+	if why := manualReworkBlocksPackageAction(st, pkg, "人工复核放行"); why != "" {
+		return false, why
+	}
 	switch pkg.Status {
 	case PkgReviewing, PkgNeedsHuman:
 	case PkgAwaitingAcceptance:
@@ -733,6 +744,10 @@ func mergeActionClaim(st *RunState, pkg *PackageState, gate GateProgress) (bool,
 	if pkg == nil {
 		return false, "工作包状态缺失，不能确认合并"
 	}
+	// P4d-2：该包存在 PendingManualRework 时，旧候选/旧待验收绑定已失效，禁止确认合并（优先给出真实原因）。
+	if why := manualReworkBlocksPackageAction(st, pkg, "确认合并"); why != "" {
+		return false, why
+	}
 	if pkg.Status == PkgPublished {
 		return false, "工作包已发布（只读），拒绝重复合并"
 	}
@@ -771,8 +786,93 @@ func mergeActionClaim(st *RunState, pkg *PackageState, gate GateProgress) (bool,
 	return true, ""
 }
 
-func buildApprovalCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, bool) {
-	if pkg.ReviewCandidateSHA == "" {
+// manualReworkClaim 是 rework（人工打回）动作的唯一共享本地判据（P4d-2 卡片 claims 与 cmdManualRework 准入前提一致）：
+// 只读 RunState/PackageState/冻结会话（不执行 Git、不读 pending 文件）。Enabled=true 只表示本地前提满足、可尝试提交；
+// 真实 Git（HEAD==candidate、干净、AuditDiff、未合入 mission）与 StopFacts/Scope Settled 仍由 handler/推进完整重验。
+// 仅 work=manual；仅未发布的 passed/awaiting-acceptance/needs-human；已核验候选字段必须一致；受派成员绑定可解析、
+// 非只读、未锁；mission 上下文字段齐全。PendingManualRework 处于 waiting/resume-queued/rework-dispatched 时恒 disabled
+// 并给真实原因；同包 needs-human 是人工打回终态，但 handler 允许人工处理屏障后用新 ActionID（同包同候选）重试，
+// 因此不因 needs-human 直接 disabled，而是继续走同一套本地硬判据（成员锁/候选不一致/已发布等仍给真实原因）——
+// J-3：同包 needs-human 中「本地已知不可逆屏障」（Abandoned/Abandonment、StartedAt≠0 Interrupted、
+// 已取消且 WriteState 非 none）直接 disabled+真实原因，避免点一个本地必败的按钮去替换 pending/写新事件/feed；
+// 可恢复 needs-human（成员锁已解除、queued interrupted StartedAt=0、launch-failed StepNeedsHuman/WriteNone、依赖已满足）仍 Enabled。
+// 其余真实 Git/停证/Scope 屏障仍由 handler 完整重验（未修复的未知/未收口会如实拒绝或回到 needs-human）。
+// 已发布 merge 卡保留 rework=disabled+真实原因（已发布只读、无 fix base，P4d 不支持 FixFiles/新 worktree）。
+func manualReworkClaim(st *RunState, sess *SessionState, pkg *PackageState) (bool, string) {
+	if pkg == nil {
+		return false, "工作包状态缺失，不能人工打回"
+	}
+	if st == nil {
+		return false, "运行状态缺失，不能人工打回"
+	}
+	if !frozenWorkManual(st, sess) {
+		return false, "work=auto 由引擎自动收口（自动打回/合并），不提供人工打回（manual.rework 仅 work=manual）"
+	}
+	if st.Finished {
+		return false, "run 已结束（finished），不再人工打回"
+	}
+	if p := st.PendingManualRework; p != nil {
+		if p.PackageID != pkg.ID {
+			return false, fmt.Sprintf("run 已有另一工作包 %s 的人工打回待办（action %s，status %s）；一次仅支持一个 PendingManualRework", p.PackageID, p.ActionID, p.Status)
+		}
+		switch p.Status {
+		case manualReworkStatusNeedsHuman:
+			// I-2：不在此直接 disabled——继续下方 work/status/候选/成员锁/mission 上下文等本地判据；
+			// 恢复入口（新 ActionID）必须能从卡片点到；本地硬障碍仍 disabled+真实原因。
+			// J-3：本地已知不可逆屏障 disabled（必败的恢复按钮不应替换 pending/写事件）；可恢复情形继续下方判据。
+			if why := manualReworkNeedsHumanLocalBarrier(st, pkg, p); why != "" {
+				return false, fmt.Sprintf("该包人工打回（action %s）处于 needs-human 且存在本地不可逆屏障：%s", p.ActionID, why)
+			}
+		case manualReworkStatusWaiting:
+			return false, fmt.Sprintf("该包人工打回（action %s）正在等待停止证据（已取消步骤 [%s]），证毕前不可再次打回/合并/放行", p.ActionID, strings.Join(p.CancelledStepIDs, ", "))
+		default:
+			return false, fmt.Sprintf("该包人工打回（action %s）已派发续改步骤 %s（%s），不会重复派发；等待续改后的新候选重新审阅", p.ActionID, p.ResumeStepID, p.Status)
+		}
+	}
+	switch pkg.Status {
+	case PkgPublished:
+		return false, "工作包已发布（只读）：已发布候选无 fix base；P4d 不支持 FixFiles/新 worktree 修正提交，拒绝人工打回"
+	case PkgDone:
+		return false, "工作包已结束（done），不再人工打回"
+	case PkgPassed, PkgAwaitingAcceptance, PkgNeedsHuman:
+	default:
+		return false, fmt.Sprintf("当前状态 %q 不可人工打回（仅未发布的 passed/awaiting-acceptance/needs-human 可）", pkg.Status)
+	}
+	if pkg.MergeCommit != "" {
+		return false, "工作包已有 MergeCommit（已发布/已合入）：已发布候选无 fix base，P4d 不支持 FixFiles/新 worktree，拒绝人工打回"
+	}
+	if _, why := manualReworkAuthorizedCandidate(st, pkg); why != "" {
+		return false, why
+	}
+	mb, _, err := frozenMember(sess, pkg.Assignee)
+	if err != nil {
+		return false, fmt.Sprintf("无法解析人工打回成员 %s 的冻结绑定：%v", pkg.Assignee, err)
+	}
+	if isReadOnlyMember(sess, pkg.Assignee) {
+		return false, fmt.Sprintf("人工打回成员 %s 为只读角色，不能派写者续改", pkg.Assignee)
+	}
+	if mb.Locked {
+		lockReason := strings.TrimSpace(mb.LockReason)
+		if lockReason == "" {
+			lockReason = "成员存在未证实停止锁"
+		}
+		return false, fmt.Sprintf("人工打回成员 %s 存在未证实停止锁：%s；请先处理停止证据/成员锁", pkg.Assignee, lockReason)
+	}
+	if why := missionContextMissing(st); why != "" {
+		return false, why + "：无法核验候选/写域，人工打回不可用"
+	}
+	return true, ""
+}
+
+func buildApprovalCard(st *RunState, sess *SessionState, pkg *PackageState, gate GateProgress) (Card, bool) {
+	pnd := manualReworkPendingFor(st, pkg)
+	// I-2：人工打回真正派发续改时会清除 ReviewCandidateSHA/ApprovedSHA；若该包人工打回处于 needs-human，
+	// 恢复入口卡必须仍能展示已核验候选：只读回退到同包 PendingManualRework.CandidateSHA（绝不凭当前 HEAD 造候选）。
+	displayCandidate := pkg.ReviewCandidateSHA
+	if displayCandidate == "" && pnd != nil && pnd.Status == manualReworkStatusNeedsHuman {
+		displayCandidate = pnd.CandidateSHA
+	}
+	if displayCandidate == "" {
 		return Card{}, false
 	}
 	switch pkg.Status {
@@ -780,15 +880,23 @@ func buildApprovalCard(st *RunState, pkg *PackageState, gate GateProgress) (Card
 		return Card{}, false
 	}
 	// 已有完整通过的真实裁定就不应再要求人工接管；此时（若状态为 passed）由 merge 卡只读展示。
-	if gate.Known && gate.Complete {
+	if gate.Known && gate.Complete && !(pnd != nil && pnd.Status == manualReworkStatusNeedsHuman) {
 		return Card{}, false
 	}
 	enabled, claimReason := approvalActionClaim(st, pkg, gate)
 	blocked := approvalBlockerBlocked(pkg, gate)
 	title := "待人工复核"
-	summary := fmt.Sprintf("工作包 %s 尚未完整通过审查，候选 %s 可供人工复核接管（manual.approve 仅登记人工复核证据与 ManualOnly 待验收候选，不等同自动审查通过、不合并）", pkg.ID, shortSHA(pkg.ReviewCandidateSHA))
+	summary := fmt.Sprintf("工作包 %s 尚未完整通过审查，候选 %s 可供人工复核接管（manual.approve 仅登记人工复核证据与 ManualOnly 待验收候选，不等同自动审查通过、不合并）", pkg.ID, shortSHA(displayCandidate))
 	if blocked {
-		summary = fmt.Sprintf("工作包 %s 存在未通过/blocker 证据，候选 %s 不允许人工放行（需先打回/修复后重审）", pkg.ID, shortSHA(pkg.ReviewCandidateSHA))
+		summary = fmt.Sprintf("工作包 %s 存在未通过/blocker 证据，候选 %s 不允许人工放行（需先打回/修复后重审）", pkg.ID, shortSHA(displayCandidate))
+	}
+	if pnd != nil && pnd.Status == manualReworkStatusNeedsHuman {
+		detail := strings.TrimSpace(pnd.Detail)
+		if detail == "" {
+			detail = "停止证据/写域屏障未满足"
+		}
+		title = "人工打回待处理"
+		summary = fmt.Sprintf("工作包 %s 的人工打回（action %s）处于 needs-human：%s；旧候选/旧待验收绑定已失效，可处理屏障后用新动作重试人工打回（人工放行/合并当前禁用）", pkg.ID, pnd.ActionID, detail)
 	}
 	var parts []string
 	if !enabled {
@@ -805,8 +913,9 @@ func buildApprovalCard(st *RunState, pkg *PackageState, gate GateProgress) (Card
 	if !enabled {
 		actionReason = claimReason
 	}
+	rwEnabled, rwReason := manualReworkClaim(st, sess, pkg)
 	card := Card{
-		ID:        "card-approval-" + st.ID + "-" + pkg.ID + "-" + pkg.ReviewCandidateSHA,
+		ID:        "card-approval-" + st.ID + "-" + pkg.ID + "-" + displayCandidate,
 		Kind:      CardKindApproval,
 		SessionID: st.SessionID,
 		RunID:     st.ID,
@@ -817,27 +926,36 @@ func buildApprovalCard(st *RunState, pkg *PackageState, gate GateProgress) (Card
 		Reason:    reason,
 		Approval: &ApprovalCardData{
 			PackageID:        pkg.ID,
-			CandidateSHA:     pkg.ReviewCandidateSHA,
+			CandidateSHA:     displayCandidate,
 			GateComplete:     gate.Known && gate.Complete,
 			GatePass:         gate.Known && gate.Complete && gate.Approved,
 			ManualOnly:       pkg.PendingManualOnly && pkg.PendingCandidateSHA == pkg.ReviewCandidateSHA,
 			EvidenceRequired: !(gate.Known && gate.Complete && gate.Approved),
 			BlockerBlocked:   blocked,
 		},
-		Actions: []CardAction{{
-			Action: CardActionApprove, Label: "人工复核放行", CommandKind: CmdManualApprove,
-			Enabled: enabled, Reason: actionReason, Dangerous: true,
-		}},
+		Actions: []CardAction{
+			{
+				Action: CardActionApprove, Label: "人工复核放行", CommandKind: CmdManualApprove,
+				Enabled: enabled, Reason: actionReason, Dangerous: true,
+			},
+			{
+				Action: CardActionRework, Label: "人工打回", CommandKind: CmdManualRework,
+				Enabled: rwEnabled, Reason: rwReason, Dangerous: true,
+			},
+		},
 	}
 	return card, true
 }
 
-func buildMergeCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, bool) {
+func buildMergeCard(st *RunState, sess *SessionState, pkg *PackageState, gate GateProgress) (Card, bool) {
+	pnd := manualReworkPendingFor(st, pkg)
 	registered := pkg.PendingDigest != "" && pkg.PendingCandidateSHA != ""
 	switch pkg.Status {
 	case PkgPassed, PkgAwaitingAcceptance, PkgPublished:
 	case PkgNeedsHuman:
 		// 只有已登记 pending 的 needs-human（冲突/未决后保留 pending 重试）才发 merge 卡。
+		// 无 pending 字段的 needs-human 人工打回（含续改派发后清空候选字段）走 approval 卡的 PendingManualRework
+		// 候选回退作为恢复入口（见 buildApprovalCard），避免 merge 卡先发而互斥抑制恢复入口。
 		if !registered {
 			return Card{}, false
 		}
@@ -849,11 +967,26 @@ func buildMergeCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, b
 	if candidate == "" {
 		candidate = pkg.ApprovedSHA
 	}
+	if pnd != nil && pnd.CandidateSHA != "" {
+		// M-2：受理人工打回时已清 Engine Pending*/PendingCandidateSHA（ManualOnly 的 ApprovedSHA 本为空）；
+		// waiting 期间 merge 卡仍须展示人工打回所绑定的已核验候选，否则会失候选/回退误述。
+		candidate = pnd.CandidateSHA
+	}
 	enabled, claimReason := mergeActionClaim(st, pkg, gate)
 	title := "待确认合并"
 	summary := fmt.Sprintf("工作包 %s 审查通过（work=manual），等待用户确认合并", pkg.ID)
 	if registered {
 		summary = fmt.Sprintf("工作包 %s 已登记待验收候选 %s（ManualOnly=%v，work=manual），等待用户确认精确候选合并", pkg.ID, shortSHA(candidate), pkg.PendingManualOnly)
+	}
+	if pnd != nil && !published {
+		switch pnd.Status {
+		case manualReworkStatusWaiting:
+			summary = fmt.Sprintf("工作包 %s 的人工打回（action %s）正在等待停止证据（已取消步骤 [%s]）；旧待验收候选已失效，等待停证/续改期间不可确认合并", pkg.ID, pnd.ActionID, strings.Join(pnd.CancelledStepIDs, ", "))
+		case manualReworkStatusNeedsHuman:
+			summary = fmt.Sprintf("工作包 %s 的人工打回（action %s）处于 needs-human：%s；旧待验收候选已失效，当前不可确认合并", pkg.ID, pnd.ActionID, firstNonEmpty(strings.TrimSpace(pnd.Detail), "停止证据/写域屏障未满足"))
+		default:
+			summary = fmt.Sprintf("工作包 %s 的人工打回（action %s）已派发续改步骤 %s（%s）；旧待验收候选已失效，新候选需重新审阅后才能合并", pkg.ID, pnd.ActionID, pnd.ResumeStepID, pnd.Status)
+		}
 	}
 	reason := ""
 	if published {
@@ -873,6 +1006,7 @@ func buildMergeCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, b
 	if !enabled {
 		actionReason = claimReason
 	}
+	rwEnabled, rwReason := manualReworkClaim(st, sess, pkg)
 	card := Card{
 		ID:        "card-merge-" + st.ID + "-" + pkg.ID + "-" + cardSHAKey(candidate),
 		Kind:      CardKindMerge,
@@ -893,10 +1027,16 @@ func buildMergeCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, b
 			Published:      published,
 			WorkMode:       MergeModeManual,
 		},
-		Actions: []CardAction{{
-			Action: CardActionMerge, Label: "确认合并", CommandKind: CmdPackageMerge,
-			Enabled: enabled, Reason: actionReason, Dangerous: true,
-		}},
+		Actions: []CardAction{
+			{
+				Action: CardActionMerge, Label: "确认合并", CommandKind: CmdPackageMerge,
+				Enabled: enabled, Reason: actionReason, Dangerous: true,
+			},
+			{
+				Action: CardActionRework, Label: "人工打回", CommandKind: CmdManualRework,
+				Enabled: rwEnabled, Reason: rwReason, Dangerous: true,
+			},
+		},
 	}
 	return card, true
 }

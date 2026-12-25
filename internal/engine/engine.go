@@ -651,6 +651,12 @@ func (e *Engine) loadFromDisk() error {
 			}
 		}
 	}
+	// P4d-2：重启恢复后核对 PendingManualRework 与取消步骤/StopFacts/Scope：
+	// 仅当目标步骤全部终结（cancelled/queued-cancel）且停证/Settled 满足时才创建/准入续改步骤；
+	// interrupted/abandoned/unknown/未收口墓碑一律 needs-human（不自动重跑旧写者、不重复 resume）。
+	// 选择：该推进独立于 DisableAutoResumeQueued —— 历史 queued 续改步骤禁用自动恢复时已被上文转 interrupted→needs-human；
+	// 而「等待停证且停证已齐」的人工打回意图在 reopen 时仍自动 resume（不是恢复历史排队步骤，而是完成显式人工打回契约）。
+	e.advancePendingManualRework()
 	return nil
 }
 

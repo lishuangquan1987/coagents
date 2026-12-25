@@ -149,6 +149,8 @@ func (e *Engine) dispatchCommand(cmd Command) (CommandResult, error) {
 		return e.cmdManualApprove(cmd)
 	case CmdPackageMerge:
 		return e.cmdPackageMerge(cmd)
+	case CmdManualRework:
+		return e.cmdManualRework(cmd)
 	case CmdUpdateRules, CmdChangeModel, CmdChangeRole, CmdAddMember:
 		return e.cmdRefuseFrozenMutation(cmd)
 	}
@@ -882,6 +884,15 @@ func (e *Engine) cmdSubmitStep(cmd Command) (CommandResult, error) {
 	if st == nil {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: run not found for step.submit", ErrNotFound)
 	}
+	// P4d-2：该包处于 PendingManualRework 时不接受新的手工步骤（避免并行写者/覆盖人工打回状态）；同 run 其它包不受影响。
+	if st.PendingManualRework != nil && p.WorkPackageID != "" && st.PendingManualRework.PackageID == p.WorkPackageID {
+		why := manualReworkBlocksPackageAction(st, st.Packages[p.WorkPackageID], "提交该包步骤")
+		if why == "" {
+			why = fmt.Sprintf("工作包 %s 存在 PendingManualRework（action %s），暂不受理新步骤", p.WorkPackageID, st.PendingManualRework.ActionID)
+		}
+		return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: "rejected", Reason: why},
+			fmt.Errorf("%w: %s", ErrBadCommand, why)
+	}
 	member := cmd.MemberID
 	if member == "" {
 		member = p.MemberID
@@ -951,7 +962,80 @@ func (e *Engine) cmdSubmitStep(cmd Command) (CommandResult, error) {
 	if err := e.persistRun(st.ID); err != nil {
 		return CommandResult{Accepted: false}, err
 	}
+	// P4d-2：该包处于 PendingManualRework 时不接受新的手工步骤/重审阅提交（避免旧候选审阅结果/新步骤覆盖人工打回状态）。
+	// 这些路径不影响 P4d-1 review retry 判定。
 	return CommandResult{Accepted: true, RunID: st.ID, SessionID: st.SessionID, StepID: step.ID, Status: step.Status}, nil
+}
+
+// applyCancelStep 是 Engine 级取消的共享 helper（cmdCancelStep 与 manual.rework 共用）：语义与既有 step.cancel 完全相同，
+// 只修改内存/墓碑/取消请求，不持久化 run、不写 feed（由调用方在完成后 persistRun，再按需写 feed）。
+// queued 步骤从未启动：直接 Cancelled/WriteNone、无墓碑与 ScopeManager 请求（同 cmdCancelStep）；
+// running/cancelling：读/预留 tombstone、ScopeManager.RequestCancel、store run tombstone、attempts[step].cancel()。
+// 返回 changed=false 表示步骤已不在 queued/running/cancelling（终态不重复取消）。
+func (e *Engine) applyCancelStep(st *RunState, step *Step) (changed bool, reason string, err error) {
+	if step == nil {
+		return false, "", fmt.Errorf("%w: step not found", ErrNotFound)
+	}
+	if step.Status != StepRunning && step.Status != StepQueued && step.Status != StepCancelling {
+		return false, "", nil
+	}
+	intentID := scopeIntentID(step)
+	if step.Status == StepQueued {
+		// 排队步骤从未启动，不持有任何副作用或预留；取消它不应生成无法解除的墓碑。
+		step.CancelRequested = true
+		step.Status = StepCancelled
+		step.WriteState = WriteNone
+		return true, "", nil
+	}
+	// 先持久化 tombstone（store 正式 meta + BarrierStore），再请求取消；全部成功后才改内存状态。
+	// 若同一 IntentID 的 scope 墓碑已是 Cancelling，说明上次取消已越过 RequestCancel 但随后失败；
+	// 此时允许继续完成这次取消：重发 RequestCancel、重写 run 墓碑与持久化都是幂等的，且不会授予任何写入。
+	// 其它阶段仍由 reserveScopeTombstone 按原规则严格判定（启动路径继续拒绝复用 Cancelling 旧 IntentID）。
+	existingTs, hasScope, terr := e.scopes.Tombstone(intentID)
+	if terr != nil {
+		return false, "读取取消预留失败: " + terr.Error(), terr
+	}
+	if !(hasScope && existingTs.Phase == ScopePhaseCancelling) {
+		if rerr := e.reserveScopeTombstone(st, step); rerr != nil {
+			return false, "预留取消 tombstone 失败: " + rerr.Error(), fmt.Errorf("reserve scope tombstone before cancel: %w", rerr)
+		}
+		// 重新读取：reserveScopeTombstone 可能刚建立 scope 预留，也可能对无写键步骤返回空操作。
+		if _, hasScope, terr = e.scopes.Tombstone(intentID); terr != nil {
+			return false, "读取取消预留失败: " + terr.Error(), terr
+		}
+	}
+	// 只读步骤没有写域预留；仍记录并下发取消，只是没有可进入 Cancelling 的 ScopeManager 墓碑。
+	if hasScope {
+		if _, rerr := e.scopes.RequestCancel(intentID); rerr != nil {
+			return false, "持久化取消请求失败: " + rerr.Error(), fmt.Errorf("persist cancel request: %w", rerr)
+		}
+	}
+	tsReason := "取消已请求但工具/副作用停止尚未证实"
+	for _, k := range step.ActionPlan.WriteKeys.Keys {
+		if aerr := e.st.AddTombstone(st.ID, store.Tombstone{
+			ID: intentID + ":" + k.Resource, DomainKind: k.Kind, Identity: k.Identity,
+			Resource: k.Resource, Reason: tsReason, OwnerRunID: st.ID,
+		}); aerr != nil {
+			return false, "", fmt.Errorf("persist run cancel tombstone: %w", aerr)
+		}
+	}
+	if !step.ActionPlan.WriteKeys.Complete {
+		if aerr := e.st.AddTombstone(st.ID, store.Tombstone{
+			ID: intentID, DomainKind: "unknown", Identity: st.Repo, Resource: "*",
+			Reason: tsReason, OwnerRunID: st.ID,
+		}); aerr != nil {
+			return false, "", fmt.Errorf("persist run unknown tombstone: %w", aerr)
+		}
+	}
+	step.CancelRequested = true
+	step.Status = StepCancelling
+	if step.StopFacts != nil {
+		step.StopFacts.Requested = true
+	}
+	if att := e.attempts[step.ID]; att != nil && att.cancel != nil {
+		att.cancel()
+	}
+	return true, "", nil
 }
 
 func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
@@ -970,76 +1054,21 @@ func (e *Engine) cmdCancelStep(cmd Command) (CommandResult, error) {
 	if step.Status != StepRunning && step.Status != StepQueued && step.Status != StepCancelling {
 		return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
 	}
-	intentID := scopeIntentID(step)
-	if step.Status == StepQueued {
-		// 排队步骤从未启动，不持有任何副作用或预留；取消它不应生成无法解除的墓碑。
-		step.CancelRequested = true
-		step.Status = StepCancelled
-		step.WriteState = WriteNone
-		if err := e.persistRun(st.ID); err != nil {
-			return CommandResult{Accepted: false}, err
-		}
-		if feedErr := e.feedQueuedCancel(st, step); feedErr != nil {
-			// 取消已生效并持久化，仅后置 feed 失败：如实 Accepted=true + 告警，不永久缓存假失败。
-			res := CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}
-			return addFeedWarning(res, feedErr), nil
-		}
-		return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
-	}
-	// 先持久化 tombstone（store 正式 meta + BarrierStore），再请求取消；全部成功后才改内存状态。
-	// 若同一 IntentID 的 scope 墓碑已是 Cancelling，说明上次取消已越过 RequestCancel 但随后失败；
-	// 此时允许继续完成这次取消：重发 RequestCancel、重写 run 墓碑与持久化都是幂等的，且不会授予任何写入。
-	// 其它阶段仍由 reserveScopeTombstone 按原规则严格判定（启动路径继续拒绝复用 Cancelling 旧 IntentID）。
-	existingTs, hasScope, terr := e.scopes.Tombstone(intentID)
-	if terr != nil {
-		return CommandResult{Accepted: false, Reason: "读取取消预留失败: " + terr.Error()}, terr
-	}
-	if !(hasScope && existingTs.Phase == ScopePhaseCancelling) {
-		if err := e.reserveScopeTombstone(st, step); err != nil {
-			return CommandResult{Accepted: false, Reason: "预留取消 tombstone 失败: " + err.Error()},
-				fmt.Errorf("reserve scope tombstone before cancel: %w", err)
-		}
-		// 重新读取：reserveScopeTombstone 可能刚建立 scope 预留，也可能对无写键步骤返回空操作。
-		if _, hasScope, terr = e.scopes.Tombstone(intentID); terr != nil {
-			return CommandResult{Accepted: false, Reason: "读取取消预留失败: " + terr.Error()}, terr
-		}
-	}
-	// 只读步骤没有写域预留；仍记录并下发取消，只是没有可进入 Cancelling 的 ScopeManager 墓碑。
-	if hasScope {
-		if _, err := e.scopes.RequestCancel(intentID); err != nil {
-			return CommandResult{Accepted: false, Reason: "持久化取消请求失败: " + err.Error()},
-				fmt.Errorf("persist cancel request: %w", err)
-		}
-	}
-	tsReason := "取消已请求但工具/副作用停止尚未证实"
-	for _, k := range step.ActionPlan.WriteKeys.Keys {
-		if err := e.st.AddTombstone(st.ID, store.Tombstone{
-			ID: intentID + ":" + k.Resource, DomainKind: k.Kind, Identity: k.Identity,
-			Resource: k.Resource, Reason: tsReason, OwnerRunID: st.ID,
-		}); err != nil {
-			return CommandResult{Accepted: false}, fmt.Errorf("persist run cancel tombstone: %w", err)
-		}
-	}
-	if !step.ActionPlan.WriteKeys.Complete {
-		if err := e.st.AddTombstone(st.ID, store.Tombstone{
-			ID: intentID, DomainKind: "unknown", Identity: st.Repo, Resource: "*",
-			Reason: tsReason, OwnerRunID: st.ID,
-		}); err != nil {
-			return CommandResult{Accepted: false}, fmt.Errorf("persist run unknown tombstone: %w", err)
-		}
-	}
-	step.CancelRequested = true
-	step.Status = StepCancelling
-	if step.StopFacts != nil {
-		step.StopFacts.Requested = true
-	}
-	if att := e.attempts[step.ID]; att != nil && att.cancel != nil {
-		att.cancel()
+	queued := step.Status == StepQueued
+	if _, reason, aerr := e.applyCancelStep(st, step); aerr != nil {
+		return CommandResult{Accepted: false, Reason: reason}, aerr
 	}
 	if err := e.persistRun(st.ID); err != nil {
 		return CommandResult{Accepted: false}, err
 	}
-	return CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}, nil
+	res := CommandResult{Accepted: true, RunID: st.ID, StepID: step.ID, Status: step.Status}
+	if queued {
+		if feedErr := e.feedQueuedCancel(st, step); feedErr != nil {
+			// 取消已生效并持久化，仅后置 feed 失败：如实 Accepted=true + 告警，不永久缓存假失败。
+			return addFeedWarning(res, feedErr), nil
+		}
+	}
+	return res, nil
 }
 
 func findMemberRunningStep(st *RunState, m agent.MemberID) string {
@@ -1064,6 +1093,18 @@ func (e *Engine) cmdResumeStep(cmd Command) (CommandResult, error) {
 	old := st.Steps[p.StepID]
 	if old == nil {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: step %s", ErrNotFound, p.StepID)
+	}
+	// P4d-2 I-3：该包存在 PendingManualRework（waiting/resume-queued/rework-dispatched/needs-human 任意状态）时，
+	// step.resume 不得把任意旧步骤（含已 Done 的 writer/旧 cancelled）复制成新的 StepKindResume 写者：
+	// 否则等待停证期间可能抢先启动额外写者，或人工续改完成后、新审阅前又插入一个写者。必须在任何状态变更/
+	// 入队/persist 之前拒绝；rejected + ErrBadCommand（不缓存）、零新步骤/零队列/零 feed/零 ledger 改动。
+	if pnd := st.PendingManualRework; pnd != nil && old.WorkPackageID != "" && pnd.PackageID == old.WorkPackageID {
+		why := manualReworkBlocksPackageAction(st, st.Packages[old.WorkPackageID], "通过 step.resume 恢复/追加该包写者")
+		if why == "" {
+			why = fmt.Sprintf("工作包 %s 存在人工打回待办（action %s），不能通过 step.resume 恢复/追加该包写者", old.WorkPackageID, pnd.ActionID)
+		}
+		return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: "rejected", Reason: why},
+			fmt.Errorf("%w: %s", ErrBadCommand, why)
 	}
 	if old.Status == StepCancelled && !p.ExplicitCancelled {
 		return CommandResult{Accepted: false, Reason: "已取消步骤需要显式确认才能恢复，绝不自动重启"}, errors.New("resume of cancelled step requires explicit user confirmation")
@@ -1185,6 +1226,12 @@ func (e *Engine) cmdSubmitReview(cmd Command) (CommandResult, error) {
 	if pkg == nil {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: package %s", ErrNotFound, p.PackageID)
 	}
+	// P4d-2：该包存在 PendingManualRework（等待停证/续改/needs-human）时暂不受理旧候选的新审阅提交，
+	// 避免审阅结果/自动打回覆盖人工打回状态；待续改完成产生新候选后正常受理新审阅。
+	if why := manualReworkBlocksPackageAction(st, pkg, "受理审阅提交"); why != "" {
+		return CommandResult{Accepted: false, RunID: st.ID, SessionID: st.SessionID, Status: "rejected", Reason: why},
+			fmt.Errorf("%w: %s", ErrBadCommand, why)
+	}
 	// 已发布包对任何新 review 提交严格幂等：不校验/不改写 ApprovedSHA、ReviewMember、MergeCommit、Status、Reason。
 	if pkg.Status == PkgPublished {
 		return CommandResult{
@@ -1266,6 +1313,10 @@ func (e *Engine) cmdPublishPackage(cmd Command) (CommandResult, error) {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: package %s", ErrNotFound, p.PackageID)
 	}
 	pkg := st.Packages[p.PackageID]
+	// P4d-2：PendingManualRework 期间旧候选/旧 pending 已失效，legacy package.publish 也不能把旧候选标成 published。
+	if why := manualReworkBlocksPackageAction(st, pkg, "确认发布"); why != "" {
+		return CommandResult{Accepted: false, Status: "rejected", Reason: why}, fmt.Errorf("%w: %s", ErrBadCommand, why)
+	}
 	if !pkg.ReviewPassed || pkg.Status != PkgPassed {
 		return CommandResult{Accepted: false, Status: pkg.Status, Reason: "仅审查通过且未越界的包可发布合并"}, errors.New("package is not review-passed")
 	}

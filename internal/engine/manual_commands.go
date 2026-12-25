@@ -339,6 +339,10 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 	if pkg == nil {
 		return rejectManualAction(base, ErrNotFound, "找不到 run %s 的工作包 %s，拒绝人工合并", st.ID, p.PackageID)
 	}
+	// P4d-2：该包存在 PendingManualRework（等待停证/续改中/needs-human）时，旧候选/旧 pending 已失效，禁止合并。
+	if why := manualReworkBlocksPackageAction(st, pkg, "确认合并"); why != "" {
+		return rejectManualAction(base, nil, "%s", why)
+	}
 	// needs 统一把当前命令的 Actor/Reason（本地审计标签/用户理由）与真实失败原因写入 needs-human 记录。
 	needs := func(candidate, mergeSHA, reason string) (CommandResult, error) {
 		return e.manualMergeNeedsHumanResult(st, pkg, candidate, cmd.ID, mergeSHA, p.Actor, p.Reason, reason)
@@ -395,6 +399,11 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 	}
 	if !ok {
 		return rejectManualAction(base, ErrCandidateMismatch, "未找到工作包 %s 的待验收候选文件（pending-%s.json），不能仅凭 Engine 摘要合并", pkg.ID, pkg.ID)
+	}
+	if pc.Invalidated {
+		// 人工打回已使旧待验收候选失效：即使是较早/旧动作/页面旧 SHA，也不得授权合并；必须等新候选重新登记。
+		return rejectManualAction(base, ErrCandidateMismatch, "工作包 %s 的待验收候选已在人工打回中失效（原因：%s，action=%s）：拒绝合并旧候选，需等待人工打回续改后的新候选重新审阅并登记",
+			pkg.ID, pc.InvalidatedReason, pc.InvalidatedByActionID)
 	}
 	if pc.PackageID != pkg.ID || pc.RunID != st.ID || pc.CandidateSHA != pkg.PendingCandidateSHA ||
 		pc.Digest != pkg.PendingDigest || pc.ManualOnly != pkg.PendingManualOnly {
@@ -568,6 +577,10 @@ func (e *Engine) cmdManualApprove(cmd Command) (CommandResult, error) {
 	if pkg == nil {
 		return rejectManualAction(base, ErrNotFound, "找不到 run %s 的工作包 %s，拒绝人工复核放行", st.ID, p.PackageID)
 	}
+	// P4d-2：该包存在 PendingManualRework 时，旧候选/旧 pending 已失效，禁止人工复核放行（needs-human 亦不可绕过）。
+	if why := manualReworkBlocksPackageAction(st, pkg, "人工复核放行"); why != "" {
+		return rejectManualAction(base, nil, "%s", why)
+	}
 	// 证据/确认字段：ReviewedDiff/Confirmed 必须显式 true，Reason/Actor 必须非空；CandidateSHA 必须非空精确绑定。
 	if !p.ReviewedDiff {
 		return rejectManualAction(base, nil, "manual.approve 必须显式 ReviewedDiff=true（用户已复核候选差异），拒绝")
@@ -696,6 +709,8 @@ func (e *Engine) cmdManualApprove(cmd Command) (CommandResult, error) {
 	// 已 Published 的待验收文件不可被新的人工接管覆盖（可能已有真实 Git 合并，应走 package.merge 对账）。
 	if oldPC, ok, oldErr := pm.PendingCandidate(pkg.ID); oldErr != nil {
 		return e.manualApproveNeedsHumanResult(st, pkg, p.CandidateSHA, cmd.ID, "读取既有待验收候选文件失败："+oldErr.Error())
+	} else if ok && oldPC.Invalidated && oldPC.CandidateSHA == p.CandidateSHA {
+		return rejectManualAction(base, ErrCandidateMismatch, "工作包 %s 的待验收候选已在人工打回中失效（原因：%s）：拒绝以人工复核放行覆盖/复活失效记录", pkg.ID, oldPC.InvalidatedReason)
 	} else if ok && oldPC.Published {
 		return e.manualApproveNeedsHumanResult(st, pkg, p.CandidateSHA, cmd.ID,
 			fmt.Sprintf("既有待验收文件已标记 Published（mergeCommit=%q），拒绝用新的人工接管覆盖；请走 package.merge 对账既有真实合并", oldPC.MergeCommit))
