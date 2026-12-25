@@ -461,6 +461,33 @@ func buildSessionBindings(frozen []agent.FrozenRole, defaultMember agent.MemberI
 	return out
 }
 
+// sessionBindingsOf 把已冻结会话的权威成员绑定 map 还原为 driverboot.ValidateBindings 需要的切片，
+// 不修改会话、不重新解析 selector：Member/AgentID/Driver/ModelChoice 原样保留，ModelObserved 只带回
+// MemberBinding 真正保存过的 EntryVersion（实例版本；Source/SentID 未被 Engine 持久化，留空不猜），
+// SessionID 取 BackendSessionID，Cwd 取冻结绑定的 Cwd，Worktree/Lock 等运行态字段不属于会话绑定。
+// 排序按成员 ID 稳定排序，保证同一快照的校验错误顺序确定。
+func sessionBindingsOf(sess engine.SessionState) []agent.SessionBinding {
+	ids := make([]string, 0, len(sess.Bindings))
+	for id := range sess.Bindings {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]agent.SessionBinding, 0, len(ids))
+	for _, id := range ids {
+		mb := sess.Bindings[id]
+		out = append(out, agent.SessionBinding{
+			Member:        mb.MemberID,
+			AgentID:       mb.AgentID,
+			ModelChoice:   mb.Model,
+			ModelObserved: agent.ModelObserved{EntryVersion: mb.EntryVersion},
+			Driver:        mb.Driver,
+			SessionID:     agent.SessionID(mb.BackendSessionID),
+			Cwd:           mb.Cwd,
+		})
+	}
+	return out
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if v != "" {
@@ -478,6 +505,11 @@ func firstNonEmpty(values ...string) string {
 // Bindings、Dir/Cwd/Repo=dir、GroupName="coagents"、WorkMerge="manual"、MaxRounds=0；
 // UserInput 与 Prompt 均为原文（不 trim），并显式提供只读受信空写 ActionPlan（Complete=true、
 // EvidenceRef="read-only-role"、MemberID=默认成员），便于语义核对与 Engine 原子校验。
+//
+// P3c：注入 WithDriverBoot 时，buildSessionBindings 之后先经 boot.ResolveBindings 解析并校验全部启用
+// 成员的实例绑定，再用解析结果同时写 FrozenRules.Binding 与 payload.Bindings（AgentID/Driver/
+// ModelChoice/ModelObserved.EntryVersion 由 driverboot 归一）；失败直接返回错误，尚未调用 Engine、
+// 不落盘、不移除草稿。未注入 boot 时保持 P2 原样。
 func (b *Backend) buildStartPayload(target, dir, role, model, driverID, text string) (engine.StartSessionPayload, agent.MemberID, error) {
 	if dir == "" {
 		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 工作区目录为空，无法创建会话")
@@ -521,6 +553,15 @@ func (b *Backend) buildStartPayload(target, dir, role, model, driverID, text str
 	}
 	member := defaultFrozen.Member
 	bindings := buildSessionBindings(frozen, member, dir, model, driverID)
+	if b.boot != nil {
+		// 预检在调用 Engine 之前完成：失败不创建会话/run、不落盘、不移除草稿；所有启用模板（含 coder/
+		// reviewer）都参与 roles.Freeze 与这里的分辨率/校验，不因默认角色只读而跳过其它成员。
+		resolved, err := b.boot.ResolveBindings(frozen, bindings, defaultRole, member, driverID, b.instances)
+		if err != nil {
+			return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 会话 %s 的成员绑定预检失败（未创建会话，草稿保留）: %w", target, err)
+		}
+		bindings = resolved
+	}
 	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: "manual"}
 	plan := agent.ActionPlan{
 		ID: "ap-" + target + "-initial", MemberID: string(member),
@@ -674,7 +715,9 @@ func (b *Backend) reconcileStartFailure(target, sessionID string) bool {
 }
 
 // continueSession 把已冻结会话的输入映射为 session.continue。只有当前 run 空闲、默认成员只读才允许；
-// 成功只把本地 activeID 指向该会话，不本地追加消息（用户原文/结果由 Engine 权威 feed 体现）。
+// 注入 WithDriverBoot 时还要在构造 ContinuePayload 前经 boot.ValidateBindings 复核会话冻结绑定
+// （sessionBindingsOf 还原，含 EntryVersion）；复核失败不改 sess/磁盘、不产生新 run。成功只把本地
+// activeID 指向该会话，不本地追加消息（用户原文/结果由 Engine 权威 feed 体现）；始终不传 ActionPlan。
 func (b *Backend) continueSession(ep engine.Projection, target string, sess engine.SessionState, text string) error {
 	if run, ok := sessionRun(sess, ep.Runs); ok && runHasInFlightWork(run) {
 		return fmt.Errorf("workbench: 会话 %s 当前 run %s 仍在运行或排队，运行中不排队/不续聊，未发送输入；请等本轮结束后再发送", target, run.ID)
@@ -682,6 +725,13 @@ func (b *Backend) continueSession(ep engine.Projection, target string, sess engi
 	member, err := defaultReadOnlyMember(sess)
 	if err != nil {
 		return fmt.Errorf("workbench: 会话 %s 不能续聊: %w", target, err)
+	}
+	if b.boot != nil {
+		// 续聊前按冻结会话的真实绑定复核实例/证书/权限/模型（不重新解析 selector、不自动换入口）；
+		// 失败不改 sess 或磁盘、不产生新 run，由调用方保持旧会话/feed 不变。
+		if err := b.boot.ValidateBindings(sess.FrozenRules.Roles, sessionBindingsOf(sess), sess.DefaultRole, b.instances); err != nil {
+			return fmt.Errorf("workbench: 会话 %s 的绑定当前不可用，拒绝续聊: %w", target, err)
+		}
 	}
 	payloadBytes, err := json.Marshal(engine.ContinuePayload{UserInput: text, Prompt: text, MemberID: member})
 	if err != nil {

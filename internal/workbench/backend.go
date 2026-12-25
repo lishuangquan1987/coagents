@@ -16,6 +16,10 @@
 //     返回 ErrCommandNotWired；
 //   - RoleTemplates 来自 roles.LoadAll(globalDir, dir) 的真实磁盘加载（按 dir + 目录签名缓存）。
 //
+// P3c 起，注入 WithDriverBoot 时首条输入前由 driverboot.ResolveBindings 解析/校验全部启用成员的
+// 实例绑定（失败不调用 Engine、草稿保留），每次续聊前由 driverboot.ValidateBindings 复核冻结绑定；
+// M3StepDetail 的真实 step 路由如实投影该 step 的 StopFacts（Unknown 保留，不伪造停止证明）。
+//
 // 它不是默认生产后端：桌面/CLI 运行路径仍由 ui.LocalEngine 提供；P2 尚未接真实驱动（Runner 由构造
 // Engine 的调用方提供）与 cmd 装配。草稿/工作区/最近目录只存在内存，重启不保留；命令 ID 确定性生成，
 // 由 Engine 幂等账本与版本号保证重放语义。
@@ -24,9 +28,9 @@
 // Backend 自身没有常驻文件句柄；每次只读查询都重新读取 Engine 最新投影，并按 ep.Version + 相关文件
 // stat 的签名做互斥单值只读缓存（命中返回深拷贝）；文件新增/改写/截断/删除或版本变化即失效。
 //
-// 已知边界：Engine 的 RunState/Step 不携带 M1 兼容的 driver Caps、退出码、停止证明与单值模型/驱动，
-// 这些字段保守留零/空，绝不伪造；M3StepDetail 在真实 step 路由下用真实 stepID 读取，
-// 在空/合成成员范围路由（见 memberScopeStepID）下按该成员全部 step 读取（见 M3StepDetail 与 M3SessionDetail）。
+// 已知边界：Engine 的 RunState/Step 不携带 M1 兼容的 driver Caps、退出码与单值模型/驱动，
+// 这些字段保守留零/空，绝不伪造；M3StepDetail 在真实 step 路由下用真实 stepID 读取，在空/合成
+// 成员范围路由（见 memberScopeStepID）下按该成员全部 step 读取（见 M3StepDetail 与 M3SessionDetail）。
 package workbench
 
 import (
@@ -40,6 +44,8 @@ import (
 	"sync/atomic"
 
 	"coagents/internal/agent"
+	"coagents/internal/agent/discovery"
+	"coagents/internal/driverboot"
 	"coagents/internal/engine"
 	"coagents/internal/ui"
 )
@@ -85,6 +91,11 @@ type Backend struct {
 	globalDir  string
 	missionRef string
 	discovery  ui.DiscoveryProjection
+	// boot 与 instances 是 P3 驱动预检依赖：boot 非 nil 时，session.start 前用 ResolveBindings 解析
+	// 草稿绑定、session.continue 前用 ValidateBindings 复核已冻结绑定；instances 是启动时的 discovery
+	// 快照（保存深拷贝，运行期间不刷新）。boot 为 nil 时保持 P2 只读测试语义，完全不触碰绑定。
+	boot      *driverboot.Boot
+	instances []discovery.Instance
 
 	// submitMu 串行化 Submit：同一时刻只有一个命令在解析、调用 Engine 与更新本地控制面状态，
 	// 避免并发提交同一草稿重复冻结，或本地状态与 Engine 事实交错。
@@ -217,6 +228,8 @@ type backendOptions struct {
 	workspaces []string
 	discovery  ui.DiscoveryProjection
 	missionRef string
+	boot       *driverboot.Boot
+	instances  []discovery.Instance
 }
 
 // Option 配置 Backend 的可选依赖与本地控制面初值。
@@ -253,6 +266,35 @@ func WithMissionRef(ref string) Option {
 	return func(o *backendOptions) { o.missionRef = ref }
 }
 
+// WithDriverBoot 注入真实驱动 bootstrap 与启动时的发现快照：boot 非 nil 时，首条输入冻结前的
+// session.start 绑定解析（ResolveBindings）与续聊前的冻结绑定复核（ValidateBindings）由 driverboot
+// 完成，失败在调用 Engine/落盘前明确拒绝；instances 保存深拷贝。boot 为 nil（或未注入）时保持 P2
+// 只读测试语义：不解析/校验绑定，行为与 P2 完全一致。
+func WithDriverBoot(boot *driverboot.Boot, instances []discovery.Instance) Option {
+	return func(o *backendOptions) {
+		o.boot = boot
+		o.instances = cloneDiscoveryInstances(instances)
+	}
+}
+
+// cloneDiscoveryInstances 深拷贝发现实例切片及其中可变字段，避免调用方后续修改影响 Backend 保存的快照。
+func cloneDiscoveryInstances(in []discovery.Instance) []discovery.Instance {
+	if in == nil {
+		return nil
+	}
+	out := make([]discovery.Instance, len(in))
+	for i, inst := range in {
+		out[i] = inst
+		out[i].Models = append([]agent.ModelInfo(nil), inst.Models...)
+		out[i].Missing = append([]string(nil), inst.Missing...)
+		if inst.LastSeenOK != nil {
+			seen := *inst.LastSeenOK
+			out[i].LastSeenOK = &seen
+		}
+	}
+	return out
+}
+
 // New 创建绑定真实 Engine 的 Backend。eng 不能为 nil；storeRoot 是 Engine 的数据根
 // （必须与 eng.Store().Root() 相同，详情读取器据此读取 runs/<runID>/events.jsonl）。New 不修改
 // Engine，也不接管其所有权；调用方负责 eng.Close()。
@@ -279,7 +321,8 @@ func New(eng *engine.Engine, storeRoot string, opts ...Option) (*Backend, error)
 	return &Backend{
 		eng: eng, storeRoot: root, detailOpts: o.detailOpts,
 		globalDir: cleanOptionalDir(o.globalDir), missionRef: strings.TrimSpace(o.missionRef),
-		discovery:  cloneDiscovery(o.discovery),
+		discovery: cloneDiscovery(o.discovery),
+		boot:      o.boot, instances: o.instances,
 		workspaces: workspaces, recent: append([]string(nil), workspaces...),
 		drafts: map[string]*draftSession{}, roleCache: map[string]roleCatalogCacheEntry{},
 	}, nil
@@ -485,8 +528,9 @@ func (b *Backend) M3SessionFeed(sessionID string) ([]ui.Message, bool, error) {
 //
 // P1a 没有单 step 路由：live.StepID 固定为 runID+":"+memberID 的成员范围路由标记，不是真实
 // Engine step ID；因此 items 以 stepID="" 调用 DetailReader（空=该成员在该 run 的全部 step），
-// 避免拿合成标记当真实 step 查询而查不到。Caps 全 false；停止证明字段与 Unknown 字段保守留零，
-// Engine 的 M1 兼容停止事实尚未映射；Allow* 全 false 并附只读原因；本方法不调用模型、不写状态。
+// 避免拿合成标记当真实 step 查询而查不到。Caps 全 false；停止证明字段与 Unknown 字段保守留零
+// （P3c 的 StopFacts 映射只走 M3StepDetail；此 P1a 成员范围路径没有单一 step 归属，不宣称停止已证实）；
+// Allow* 全 false 并附只读原因；本方法不调用模型、不写状态。
 func (b *Backend) M3SessionDetail(runID, memberID string) (ui.DetailLiveState, ui.DetailClaims, []ui.DetailItemView) {
 	if runID == "" || memberID == "" {
 		return ui.DetailLiveState{}, ui.DetailClaims{}, nil
@@ -511,7 +555,7 @@ func (b *Backend) M3SessionDetail(runID, memberID string) (ui.DetailLiveState, u
 	// PromptStored/HasPromptRef 留 false：P1a 的 Engine 命令路径尚未调用 SealPrompt，不存在
 	// 可引用的 prompt 原件（且 live.StepID 不是真实 step ID）。
 	// ProcessTreeReaped/ClosedOutputs/ToolsStopped/EffectsStopped 与 Unknown* 留零：
-	// Engine 的停止事实是 per-step StopFacts，与 M1 兼容字段尚不完整映射，保守不宣称停止已证实。
+	// 本 P1a 成员范围路径没有单一 step 归属，保守不宣称停止已证实（P3c 映射见 M3StepDetail/stepDetailLive）。
 	return live, readOnlyDetailClaims(), b.memberDetailItems(runID, memberID)
 }
 
@@ -529,8 +573,10 @@ func (b *Backend) M3SessionDetail(runID, memberID string) (ui.DetailLiveState, u
 //   - 仅真实 step 的 PromptStored/HasPromptRef 由 DetailReader.CopyPrompt 成功与否决定；AllowViewPrompt 仅在
 //     真实 step 的 sealed prompt 可读时为 true。AllowCancel 仅在真实 step 状态为 running 时为 true 且
 //     CancelReason 为空（配合同一 step 的 cancel → step.cancel 映射）；其它状态/成员范围取消禁用并说明
-//     原因。Retry/Rework 仍为 false 并说明 P2 未接线；PauseSupported/Caps 全 false；停止证明字段保守
-//     留零（不把未映射的 StopFacts 伪装为已证实）。只读、不调模型。
+//     原因。Retry/Rework 仍为 false 并说明 P2 未接线；PauseSupported/Caps 全 false。P3c 起停止相关字段
+//     由该 step 的 StopFacts 如实映射（真实 step 路由取该 step；成员范围取代表步骤的真实 facts；
+//     M3SessionDetail 的 P1a 兼容路径仍保守留零）；无 facts 或仍有 Unknown 时保持未证实，绝不把
+//     ExitCode=0/部分证据显示为已停止。只读、不调模型。
 //
 // 只读缓存：每次先按最新投影校验 run/成员/step 归属（非法路由不会命中或写入缓存）；合法路由的缓存键
 // 包含查询参数、ep.Version、events.jsonl 与 meta.json 的 stat、prompts 目录全部条目（名称/大小/修改
@@ -1006,8 +1052,13 @@ func memberDetailMeta(run engine.RunState, step *engine.Step) ui.DetailMetaView 
 
 // stepDetailLive 组合真实投影里的 step 事实、持久事件 meta 与真实 prompt 存在性生成详情 live。
 // 成员范围（memberScope=true）沿用 P1a 的代表步骤与成员级 Abandoned 语义；真实 step 路由只认该 step
-// 自己的 CancelRequested 与 Abandoned（同成员其它 step 的放弃不污染本 step）。停止证明/Unknown/Caps
-// 保守留零：Engine StopFacts 与 M1 兼容停止字段尚未映射，绝不在没有适配证据时宣称已停止。
+// 自己的 CancelRequested 与 Abandoned（同成员其它 step 的放弃不污染本 step）。
+//
+// P3c 起把真实 step.StopFacts 如实投影：ProcessTreeReaped/ClosedOutputs 原样复制；ToolsStopped 仅在
+// 工具证据非空且 UnknownTools 为空时为真，EffectsStopped 同理；Unknown* 列表复制并驱动 Unknown 标志。
+// 成员范围路由取代表步骤的真实 StopFacts（M3SessionDetail 的 P1a 兼容路径仍不映射）。无 StopFacts 时
+// 保持零/未证实，绝不因 ExitCode=0 或证据部分存在宣称已停止；Caps 仍保守留零（workbench 未保存 step
+// 协商能力，不能把 discovery Caps 当协商结果）。
 func stepDetailLive(run engine.RunState, memberID string, step *engine.Step, routeStepID string, memberScope, promptOK bool, persisted engine.DetailMeta) ui.DetailLiveState {
 	abandoned := memberAbandoned(run, memberID)
 	if !memberScope {
@@ -1026,6 +1077,19 @@ func stepDetailLive(run engine.RunState, memberID string, step *engine.Step, rou
 	if promptOK {
 		live.PromptStored = true
 		live.HasPromptRef = true
+	}
+	if step != nil {
+		if f := step.StopFacts; f != nil {
+			live.ProcessTreeReaped = f.ProcessTreeReaped
+			live.ClosedOutputs = f.ClosedOutputs
+			live.ToolsStopped = len(f.ToolEvidence) > 0 && len(f.UnknownTools) == 0
+			live.EffectsStopped = len(f.EffectEvidence) > 0 && len(f.UnknownEffects) == 0
+			live.ToolsUnknown = len(f.UnknownTools) > 0
+			live.EffectsUnknown = len(f.UnknownEffects) > 0
+			live.UnknownTools = append([]string(nil), f.UnknownTools...)
+			live.UnknownEffects = append([]string(nil), f.UnknownEffects...)
+			live.UnknownScopes = append([]string(nil), f.UnknownScopes...)
+		}
 	}
 	return live
 }
