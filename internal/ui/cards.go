@@ -28,6 +28,9 @@ type CardCommandResult struct {
 	Duplicate bool
 	Status    string
 	Reason    string
+	// Warnings 是业务操作已生效但附属消息落盘失败等非致命告警（与 engine.CommandResult 一致）；
+	// 失败结果里也可能带有原因说明，调用方必须原样保留，不能把告警变成成功。
+	Warnings []string
 }
 
 // CardCommandSink 是交互卡片向唯一 Engine 发送命令的入口，由 Engine 适配器实现。
@@ -52,9 +55,9 @@ type QuestionCard struct {
 	Answered  bool
 	Answers   map[string]string
 
-	// 以下为 P4a 只读卡片补充字段：CardID/SessionID/StepID/MemberID 与 CardView 对应，
-	// Status 为 pending/answered/superseded；CanAnswer/AnswerReason 仅供后续 P4b 表单使用，
-	// P4a 只展示、不据此渲染任何输入或提交控件。
+	// 以下为卡片补充字段：CardID/SessionID/StepID/MemberID 与 CardView 对应，
+	// Status 为 pending/answered/superseded；CanAnswer/AnswerReason 由 P4b 的
+	// M3Controller 表单（SetCardAnswer/SubmitCardAnswer）与渲染层共同使用。
 	CardID           string
 	SessionID        string
 	StepID           string
@@ -156,7 +159,8 @@ type CardButton struct {
 	CommandKind    string
 	Enabled        bool
 	DisabledReason string
-	// Dangerous 表示该动作必须二次确认；P4a 只读阶段不会渲染任何 CardButton。
+	// Dangerous 表示该动作必须二次确认：P4b 的 abandon 只由 CardAction 打开确认面板，
+	// 由 ConfirmCardAction 在用户二次确认后才发送；其它 P4c+ 动作在 P4b 不渲染、不发送。
 	Dangerous bool
 }
 
@@ -254,8 +258,10 @@ const (
 
 // CardView 是一张只读卡片的展示快照（由实现了 M3CardsProvider 的引擎按会话提供）。
 // 它不绑定任何可变业务状态：卡片的新旧、可用性与结论完全来自 provider 字段；
-// P4a 只展示 Question/Review/Approval/Merge/Abandon 中已有的只读事实，
-// Actions 与 DraftAnswers 为 P4b/P4c 预留，本阶段不渲染按钮、输入框或提交动作。
+// P4a 展示 Question/Review/Approval/Merge/Abandon 中已有的只读事实；P4b 起
+// M3Controller 按 Card.Status/Question.CanAnswer/Actions 决定是否渲染可答控件与
+// abandon 确认入口（approve/merge/retry/rework 仍不在 P4b 渲染或发送）。
+// DraftAnswers 只承载 M3Controller 的本地回答草稿 overlay，不修改 Question.Answers 的持久值。
 type CardView struct {
 	ID        string
 	Kind      string
@@ -275,7 +281,8 @@ type CardView struct {
 	Merge     *MergeCardView
 	Abandon   *AbandonCardView
 	Actions   []CardButton
-	// DraftAnswers 是 P4b 的本地回答草稿 overlay；P4a 不维护、不展示。
+	// DraftAnswers 是 P4b 的本地回答草稿 overlay：由 M3Controller.View 把 cardDrafts 拷贝叠加到
+	// provider 卡片上得到；无草稿时保持 provider 值（workbench 恒为 nil），不写回 provider。
 	DraftAnswers map[string]string
 }
 

@@ -21,16 +21,118 @@ func m3ShouldRenderCards(cards []CardView) bool {
 	return len(cards) > 0
 }
 
-// renderM3Cards 把只读卡片按 provider 顺序渲染为独立 ant.Card。
-// P4a 只展示 Summary/Reason/只读字段文本：不读取或渲染 Actions、DraftAnswers，
-// 不创建 Button/TextInput/TextArea 等任何可操作控件（输入与动作由 P4b/P4c 接线）。
-func renderM3Cards(cards []CardView) {
-	for _, card := range cards {
-		renderM3Card(card)
+// m3CardSignals 在一次 renderM3Root 控件树生命周期内按 cardID/questionID 与 cardID/action 复用输入信号：
+// ui.Dynamic 每次 snapshot 都会重跑渲染函数，若每次新建 Signal 会丢失用户正在输入的内容与焦点。
+// 信号只保存控件当前文本，不承载业务事实；值变化通过 M3Actions 交给控制器草稿。
+type m3CardSignals struct {
+	texts          map[string]*ui.Signal[string]
+	confirmReasons map[string]*ui.Signal[string]
+	reviewedDiffs  map[string]*ui.Signal[bool]
+}
+
+func newM3CardSignals() *m3CardSignals {
+	return &m3CardSignals{
+		texts:          map[string]*ui.Signal[string]{},
+		confirmReasons: map[string]*ui.Signal[string]{},
+		reviewedDiffs:  map[string]*ui.Signal[bool]{},
 	}
 }
 
-func renderM3Card(card CardView) {
+func m3CardSignalKey(cardID, sub string) string { return cardID + "\x00" + sub }
+
+func (s *m3CardSignals) questionText(cardID, questionID string) *ui.Signal[string] {
+	key := m3CardSignalKey(cardID, questionID)
+	sig := s.texts[key]
+	if sig == nil {
+		sig = ui.NewSignal("")
+		s.texts[key] = sig
+	}
+	return sig
+}
+
+func (s *m3CardSignals) confirmReason(cardID, action string) *ui.Signal[string] {
+	key := m3CardSignalKey(cardID, action)
+	sig := s.confirmReasons[key]
+	if sig == nil {
+		sig = ui.NewSignal("")
+		s.confirmReasons[key] = sig
+	}
+	return sig
+}
+
+func (s *m3CardSignals) reviewedDiff(cardID, action string) *ui.Signal[bool] {
+	key := m3CardSignalKey(cardID, action)
+	sig := s.reviewedDiffs[key]
+	if sig == nil {
+		sig = ui.NewSignal(false)
+		s.reviewedDiffs[key] = sig
+	}
+	return sig
+}
+
+// retain 丢弃当前视图已不存在/不再渲染的卡片的输入信号，避免长会话中 map 只增不减：
+//   - 文本信号只为「pending 且可答、无 Options」的问题保留（与 renderM3QuestionControls 的输入集合一致）；
+//   - 确认原因/复核信号只为当前 pendingConfirm（View.CardConfirm 非空）保留——确认失败/陈旧时
+//     pendingConfirm 仍在、View.CardConfirm 仍非空，所以已输入原因不会被误删；
+//   - controller 的 cardDrafts/pendingConfirm 才是权威输入；信号被清后下一次渲染会按 View 重建并回填。
+func (s *m3CardSignals) retain(cards []CardView, confirm *CardConfirmView) {
+	if s == nil {
+		return
+	}
+	keepText := make(map[string]struct{})
+	for _, card := range cards {
+		if card.Kind != CardKindQuestion || card.Status != "pending" || card.Question == nil {
+			continue
+		}
+		if ok, _ := m3QuestionAnswerable(card); !ok {
+			continue
+		}
+		for _, q := range card.Question.Questions {
+			if len(q.Options) == 0 {
+				keepText[m3CardSignalKey(card.ID, q.ID)] = struct{}{}
+			}
+		}
+	}
+	for key := range s.texts {
+		if _, ok := keepText[key]; !ok {
+			delete(s.texts, key)
+		}
+	}
+	keepConfirm := ""
+	if confirm != nil {
+		keepConfirm = m3CardSignalKey(confirm.CardID, confirm.Action)
+	}
+	for key := range s.confirmReasons {
+		if key != keepConfirm {
+			delete(s.confirmReasons, key)
+		}
+	}
+	for key := range s.reviewedDiffs {
+		if key != keepConfirm {
+			delete(s.reviewedDiffs, key)
+		}
+	}
+}
+
+// renderM3Cards 按 provider 顺序渲染卡片与控制器待确认区。
+// 只读事实来自 Card 的只读字段；P4b 仅对 pending+CanAnswer 的问题卡渲染回答控件，对 Enabled 的
+// abandon 动作渲染「需确认」入口，并在 v.CardConfirm 非空时渲染二次确认区；approve/merge/retry/
+// rework 等 P4c+ 动作在 P4b 不渲染也不执行。sigs 为 nil 时临时创建（仅 RenderM3Desktop 静态快照）。
+func renderM3Cards(v M3View, actions M3Actions, sigs *m3CardSignals) {
+	if sigs == nil {
+		sigs = newM3CardSignals()
+	}
+	// 每次快照按当前 cards/confirm 清理陈旧信号 key；controller 草稿/确认才是权威输入来源。
+	sigs.retain(v.Cards, v.CardConfirm)
+	for _, card := range v.Cards {
+		renderM3Card(card, actions, sigs)
+	}
+	if v.CardConfirm != nil {
+		renderM3CardConfirm(*v.CardConfirm, actions, sigs)
+	}
+}
+
+func renderM3Card(card CardView, actions M3Actions, sigs *m3CardSignals) {
 	ant.Card(m3CardTitle(card), func() {
 		ui.Column().Style(style.Gap(4), style.Width(style.Fill)).Children(func() {
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
@@ -44,9 +146,232 @@ func renderM3Card(card CardView) {
 			if card.Reason != "" {
 				ant.Paragraph("原因："+card.Reason, ant.TextSecondary())
 			}
+			// 可回答的问题卡：题面、选项/输入与提交按钮由交互区统一渲染，不再重复只读题面行。
+			if card.Kind == CardKindQuestion && card.Status == "pending" && card.Question != nil {
+				if ok, _ := m3QuestionAnswerable(card); ok {
+					renderM3QuestionControls(card, actions, sigs)
+					return
+				}
+			}
 			for _, line := range m3CardBodyLines(card) {
 				ant.Paragraph(line)
 			}
+			// 不可回答的 pending 问题卡保留只读题面，并显示禁用的提交按钮与真实的 AnswerReason。
+			if card.Kind == CardKindQuestion && card.Status == "pending" && card.Question != nil {
+				renderM3QuestionDisabled(card)
+				return
+			}
+			if card.Kind == CardKindAbandon {
+				renderM3AbandonAction(card, actions)
+			}
+		})
+	}, ant.CardSize(ant.Small), ant.CardBordered(true))
+}
+
+// m3QuestionHeading 生成问题互动区的题目标题：包含题号（如有）与原文题面；空题面明确说明。
+// 它不拼 blocking/选项等附加文案——blocking 由独立标签表达，选项由独立按钮表达。
+func m3QuestionHeading(q QuestionSpec) string {
+	text := strings.TrimSpace(q.Text)
+	if text == "" {
+		text = "（题目文本为空）"
+	}
+	if q.ID != "" {
+		text = "[" + q.ID + "] " + text
+	}
+	return text
+}
+
+// renderM3QuestionControls 渲染可回答 pending 问题卡：每题题面+blocking 标记、选项按钮（选中态来自
+// View.Card.DraftAnswers）或自由文本输入，底部一个「提交回答」按钮调用 actions.SubmitCardAnswer。
+// 选项点击写草稿 SetCardAnswer(cardID, qID, option)；文本输入 OnChange 写原文草稿。所有 Engine
+// 校验/提交/状态变化都在控制器里发生，这里不直接调用 sink、不改任何业务状态。
+func renderM3QuestionControls(card CardView, actions M3Actions, sigs *m3CardSignals) {
+	q := card.Question
+	for _, item := range q.Questions {
+		question := item
+		ui.Column().Style(style.Gap(4)).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				ant.Paragraph(m3QuestionHeading(question))
+				if question.Blocking {
+					ant.Tag("阻塞", ant.TagWarning())
+				} else {
+					ant.Tag("可选", ant.TagCyan())
+				}
+			})
+			if len(question.Options) > 0 {
+				draft := ""
+				if card.DraftAnswers != nil {
+					draft = card.DraftAnswers[question.ID]
+				}
+				ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					for _, opt := range question.Options {
+						option := opt
+						selected := m3QuestionOptionSelected(draft, option)
+						label := option
+						if selected {
+							label = "✓ " + option
+						}
+						click := ant.OnClick(func() {
+							if actions.SetCardAnswer != nil {
+								actions.SetCardAnswer(card.ID, question.ID, option)
+							}
+						})
+						if selected {
+							ant.Button(label, ant.Primary(), click)
+						} else {
+							ant.Button(label, ant.ButtonText(), click)
+						}
+					}
+				})
+			} else {
+				sig := sigs.questionText(card.ID, question.ID)
+				// 以 View 的草稿为准同步信号：成功提交/会话切换清空草稿后，残留的输入文本也会被清掉；
+				// 用户输入时 OnChange 已先更新信号并写入控制器草稿，下一次快照两者相同，不会覆盖光标内容。
+				if want := card.DraftAnswers[question.ID]; sig.Peek() != want {
+					sig.Set(want)
+				}
+				ant.TextArea(sig, ant.TextAreaRows(2), ant.Placeholder("输入回答（原文提交）"), ant.OnChange(func() {
+					if actions.SetCardAnswer != nil {
+						actions.SetCardAnswer(card.ID, question.ID, sig.Peek())
+					}
+				}))
+			}
+		})
+	}
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Button("提交回答", ant.Primary(), ant.OnClick(func() {
+			if actions.SubmitCardAnswer != nil {
+				actions.SubmitCardAnswer(card.ID)
+			}
+		}))
+		ant.Paragraph("提交前由界面校验 blocking/选项；成功后清空草稿并等待 Engine 刷新真实状态。", ant.TextSecondary())
+	})
+}
+
+// renderM3QuestionDisabled 渲染 pending 但当前不可回答（CanAnswer=false 或 answer 动作禁用）的问题卡：
+// 不显示任何输入或可点提交，只显示禁用的「提交回答」按钮与真实禁用原因（优先 Question.AnswerReason）。
+func renderM3QuestionDisabled(card CardView) {
+	_, reason := m3QuestionAnswerable(card)
+	reason = m3NonEmpty(reason, "当前问题卡不可回答")
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Button("提交回答", ant.Primary(), ant.Disabled(true))
+		ant.Paragraph("回答不可用："+reason, ant.TextSecondary())
+	})
+}
+
+// renderM3AbandonAction 渲染 abandon 卡的 P4b 交互：只有 Engine 声明的 abandon 动作会被渲染
+// （其它动作一律忽略）；Enabled 时显示「需确认」的危险按钮，点击只调用 CardAction 打开确认区，
+// 不直接发送；disabled 时显示禁用按钮与 DisabledReason；已放弃等待卡只保留只读警告（不渲染按钮）。
+func renderM3AbandonAction(card CardView, actions M3Actions) {
+	buttons := m3P4bCardActions(card)
+	if len(buttons) == 0 {
+		return
+	}
+	btn := buttons[0]
+	label := m3NonEmpty(btn.Label, "放弃等待")
+	_, _, ready, reason := m3AbandonActionState(card)
+	if !ready {
+		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Button(label+"（需确认）", ant.Danger(), ant.Disabled(true))
+			ant.Paragraph("放弃等待不可用："+m3NonEmpty(reason, "当前动作不可用"), ant.TextSecondary())
+		})
+		return
+	}
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Button(label+"（需确认）", ant.Danger(), ant.OnClick(func() {
+			if actions.CardAction != nil {
+				actions.CardAction(card.ID, m3CardActionAbandon)
+			}
+		}))
+		ant.Paragraph("首次点击只打开确认区，不发送命令；需填写原因并再次确认。", ant.TextSecondary())
+	})
+}
+
+// m3CardConfirmTargetLines 生成确认区展示的目标摘要（纯文本、可测）：卡片标题 + StepID/成员/步骤状态。
+// 多个 abandon 卡常共用同一标题（如「等待停止证据」），必须靠 StepID/成员/步骤状态区分确认目标；
+// ConfirmCardAction 会用同一 StepID 做一致性校验，展示内容即用户实际授权的目标。
+func m3CardConfirmTargetLines(c CardConfirmView) []string {
+	lines := make([]string, 0, 2)
+	if title := strings.TrimSpace(c.Title); title != "" {
+		lines = append(lines, "目标卡片："+title)
+	}
+	parts := make([]string, 0, 3)
+	if id := strings.TrimSpace(c.StepID); id != "" {
+		parts = append(parts, "StepID："+id)
+	}
+	if member := strings.TrimSpace(c.MemberID); member != "" {
+		parts = append(parts, "成员："+member)
+	}
+	if status := strings.TrimSpace(c.StepStatus); status != "" {
+		parts = append(parts, "步骤状态："+status)
+	}
+	if len(parts) > 0 {
+		lines = append(lines, strings.Join(parts, " · "))
+	}
+	return lines
+}
+
+// renderM3CardConfirm 渲染控制器持有的危险动作确认区（P4b 仅 abandon）：Alert 警告 + 目标/命令摘要 +
+// 必填原因 TextArea（OnChange → SetConfirmReason）+ 确认/取消按钮。确认按钮只调用 ConfirmCardAction，
+// 由控制器重新校验最新卡片/动作/StepID 绑定/原因后才发送；取消只调用 CancelCardConfirm，不发任何命令。
+// target 摘要（m3CardConfirmTargetLines）必须包含 StepID/成员，避免多张同标题 abandon 卡无法分辨。
+// NeedReviewedDiff 仅未来 P4c 使用（P4b abandon 为 false，不渲染 Checkbox、不发送 ReviewedDiff）。
+func renderM3CardConfirm(confirm CardConfirmView, actions M3Actions, sigs *m3CardSignals) {
+	label := m3NonEmpty(confirm.Label, "放弃等待")
+	ant.Card("确认卡片动作："+label, func() {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ant.Alert("危险动作需要二次确认", ant.AlertType(ant.StatusWarning), ant.AlertDescription(
+				"此操作只会在点击「确认提交」后发送；取消、关闭或重渲染都不会自动确认。"))
+			for _, line := range m3CardConfirmTargetLines(confirm) {
+				ant.Paragraph(line, ant.TextStrong())
+			}
+			ant.Paragraph("动作：" + label + "（action=" + confirm.Action + "）")
+			if confirm.CommandKind != "" {
+				ant.Paragraph("确认后提交命令：" + confirm.CommandKind)
+			}
+			if confirm.Action == m3CardActionAbandon {
+				ant.Paragraph("提示：放弃等待只保留墓碑与写域阻断，不等于停止已证实；提交后是否生效以下一次 Engine 刷新为准。", ant.TextSecondary())
+				ant.Paragraph("操作者标签固定为 local-user（本地单用户审计标签，非安全身份认证）。", ant.TextSecondary())
+			}
+			if confirm.NeedReason {
+				sig := sigs.confirmReason(confirm.CardID, confirm.Action)
+				if sig.Peek() != confirm.Reason {
+					sig.Set(confirm.Reason)
+				}
+				ant.Paragraph("原因（必填，按原文提交）", ant.TextStrong())
+				ant.TextArea(sig, ant.TextAreaRows(2), ant.Placeholder("填写原因…"), ant.OnChange(func() {
+					if actions.SetConfirmReason != nil {
+						actions.SetConfirmReason(sig.Peek())
+					}
+				}))
+				if strings.TrimSpace(confirm.Reason) == "" {
+					ant.Paragraph("原因不能为空或只含空白；此时点击确认会被拒绝且不会发送。", ant.TextSecondary())
+				}
+			}
+			if confirm.NeedReviewedDiff {
+				// 仅未来 P4c 的 NeedReviewedDiff 动作会走到这里；P4b abandon 不渲染、不发送该字段。
+				sig := sigs.reviewedDiff(confirm.CardID, confirm.Action)
+				if sig.Peek() != confirm.ReviewedDiff {
+					sig.Set(confirm.ReviewedDiff)
+				}
+				ant.Checkbox(sig, "我已复核差异", ant.OnChange(func() {
+					if actions.SetReviewedDiff != nil {
+						actions.SetReviewedDiff(sig.Peek())
+					}
+				}))
+			}
+			ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				ant.Button("确认提交", ant.Danger(), ant.OnClick(func() {
+					if actions.ConfirmCardAction != nil {
+						actions.ConfirmCardAction(confirm.CardID, confirm.Action)
+					}
+				}))
+				ant.Button("取消", ant.OnClick(func() {
+					if actions.CancelCardConfirm != nil {
+						actions.CancelCardConfirm()
+					}
+				}))
+			})
 		})
 	}, ant.CardSize(ant.Small), ant.CardBordered(true))
 }

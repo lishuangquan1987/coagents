@@ -507,6 +507,15 @@ type M3Actions struct {
 	SetDraftInput  func(text string)
 	SubmitInput    func(text string) bool
 	Cancel         func()
+	// P4b 卡片交互回调：回答草稿/提交走 questions.answer，危险动作（仅 abandon）先进入控制器
+	// 内联确认区、二次确认后才发送 stop.abandon；取消确认/改原因/勾选复核不发命令。
+	SetCardAnswer     func(cardID, questionID, value string)
+	SubmitCardAnswer  func(cardID string) bool
+	CardAction        func(cardID, action string)
+	SetConfirmReason  func(text string)
+	SetReviewedDiff   func(v bool)
+	ConfirmCardAction func(cardID, action string) bool
+	CancelCardConfirm func()
 }
 
 // RenderM3Desktop 用 mygo-antdesign v2 控件把 M3View 渲染为保留模式控件树。
@@ -613,6 +622,27 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 		// 底栏取消与运行页按钮走同一 RunAction 校验：非 running/无按钮状态时拒绝且不发送 cancel 命令。
 		in.Cancel = func() { _ = c.RunAction(DetailActionCancel) }
 	}
+	if in.SetCardAnswer == nil {
+		in.SetCardAnswer = c.SetCardAnswer
+	}
+	if in.SubmitCardAnswer == nil {
+		in.SubmitCardAnswer = c.SubmitCardAnswer
+	}
+	if in.CardAction == nil {
+		in.CardAction = c.CardAction
+	}
+	if in.SetConfirmReason == nil {
+		in.SetConfirmReason = c.SetConfirmReason
+	}
+	if in.SetReviewedDiff == nil {
+		in.SetReviewedDiff = c.SetReviewedDiff
+	}
+	if in.ConfirmCardAction == nil {
+		in.ConfirmCardAction = c.ConfirmCardAction
+	}
+	if in.CancelCardConfirm == nil {
+		in.CancelCardConfirm = c.CancelCardConfirm
+	}
 	return in
 }
 
@@ -640,6 +670,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	modelSig := ui.NewSignal(initial.Model)
 	promptSig := ui.NewSignal(initial.DraftInput)
 	filterSig := ui.NewSignal("all")
+	// 卡片输入信号在整棵控件树生命周期内复用（不是每次 snapshot 新建），避免 ui.Dynamic
+	// 重跑时丢失自由文本回答/确认原因；值由 View 的草稿/确认快照同步，变化经 M3Actions 回控制器。
+	cardSigs := newM3CardSignals()
 
 	snapshot := func() M3View {
 		if rev != nil {
@@ -764,7 +797,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
 						return
 					}
-					renderM3ChatPanel(snapshot(), actions)
+					renderM3ChatPanel(snapshot(), actions, cardSigs)
 				})
 				ui.Dynamic(func() {
 					v := snapshot()
@@ -861,7 +894,7 @@ func m3SessionLabel(s SessionView) string {
 	return label
 }
 
-func renderM3ChatPanel(v M3View, actions M3Actions) {
+func renderM3ChatPanel(v M3View, actions M3Actions, cardSigs *m3CardSignals) {
 	ui.Column().Style(style.Grow(1), style.Gap(8)).Children(func() {
 		// 成员头像横条：点击头像打开该成员详情。
 		if len(v.Members) > 0 {
@@ -883,10 +916,11 @@ func renderM3ChatPanel(v M3View, actions M3Actions) {
 				}
 			})
 		}
-		// 只读卡片区：位于成员头像条之后、群聊消息流之前；无卡时完全不建节点。
-		// P4a 不在此渲染任何按钮、输入框或确认面板（Actions/DraftAnswers 由 P4b/P4c 接线）。
-		if m3ShouldRenderCards(v.Cards) {
-			renderM3Cards(v.Cards)
+		// 卡片区：位于成员头像条之后、群聊消息流之前；无卡且无待确认区时完全不建节点
+		// （无「空卡片」占位）。P4b 仅渲染 pending+CanAnswer 问题回答控件与 abandon 二次确认入口；
+		// 其它 P4c/P4d 动作不渲染、不发送。
+		if m3ShouldRenderCards(v.Cards) || v.CardConfirm != nil {
+			renderM3Cards(v, actions, cardSigs)
 		}
 		ant.Card("群聊消息流", func() {
 			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(380)).Children(func() {

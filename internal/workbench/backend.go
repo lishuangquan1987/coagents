@@ -75,6 +75,7 @@ var (
 	_ ui.M3StepDetailProvider  = (*Backend)(nil)
 	_ ui.M3StepPromptSource    = (*Backend)(nil)
 	_ ui.M3CardsProvider       = (*Backend)(nil)
+	_ ui.CardCommandSink       = (*Backend)(nil)
 	_ interface {
 		M3SessionDetail(runID, memberID string) (ui.DetailLiveState, ui.DetailClaims, []ui.DetailItemView)
 	} = (*Backend)(nil)

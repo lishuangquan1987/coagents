@@ -105,7 +105,9 @@ const (
 )
 
 // m3P4CardsFixture 每次返回一份全新的五类卡（顺序故意不是 Engine 的固定种类顺序，用于验证保 provider 顺序）。
-// Actions/DraftAnswers 填了哨兵值，用于验证只读渲染不展示它们。
+// Actions/DraftAnswers 填了哨兵值，用于验证「只读事实文本」helper 不展示动作 label 或 provider 草稿：
+// P4b 起 abandon 的 Enabled 危险动作是唯一合法交互（只打开确认，不直接发送）；merge/approve 的 Enabled
+// 动作仍属 P4c、必须被 P4b 忽略；question 的 CanAnswer=false 必须保持只读（可答语义见 m3_p4b_actions_test.go）。
 func m3P4CardsFixture() []CardView {
 	return []CardView{
 		{
@@ -708,7 +710,7 @@ func TestM3CardsReadOnlyTextNeverClaimsUnprovenState(t *testing.T) {
 		}
 	})
 
-	t.Run("question shows text options blocking answers but never inputs or actions", func(t *testing.T) {
+	t.Run("question with CanAnswer false stays read-only and never creates P4b inputs or actions", func(t *testing.T) {
 		card := m3P4CardsFixture()[1]
 		text := m3CardDisplayText(card)
 		for _, want := range []string{
@@ -724,13 +726,40 @@ func TestM3CardsReadOnlyTextNeverClaimsUnprovenState(t *testing.T) {
 			m3P4ActionSentinel, "提交回答", "输入框", m3P4DraftSentinel,
 		} {
 			if strings.Contains(text, banned) {
-				t.Fatalf("P4a question 卡不得显示动作/输入/草稿 %q：\n%s", banned, text)
+				t.Fatalf("CanAnswer=false 的问题卡只读文本不得显示动作 label/输入/草稿 %q：\n%s", banned, text)
 			}
+		}
+		// P4b 语义：CanAnswer=false（即使只有 disabled 的 answer 动作）不得渲染可答控件，且只读文本
+		// helper 永远不承担交互；可答控件只在 m3QuestionAnswerable=true 时由 renderM3QuestionControls 创建。
+		if ok, why := m3QuestionAnswerable(card); ok || !strings.Contains(why, "P4a") {
+			t.Fatalf("CanAnswer=false 的问题卡不得可答，应展示 AnswerReason：ok=%v why=%q", ok, why)
+		}
+		if got := m3P4bCardActions(card); len(got) != 0 {
+			t.Fatalf("问题卡的 answer 不得渲染为额外动作按钮（只由提交控件承载）：%+v", got)
+		}
+		// 同一张卡改成 P4b 合法可答状态后，控制器谓词放行，但仍不额外渲染 answer 动作按钮；
+		// 实际输入/提交控件由 renderM3QuestionControls（OnChange→SetCardAnswer、OnClick→SubmitCardAnswer）
+		// 渲染，交互路径由 m3_p4b_actions_test.go 的 fake CardCommandSink 覆盖。
+		answerable := m3P4CardsFixture()[1]
+		answerable.Question.CanAnswer = true
+		answerable.Question.AnswerReason = ""
+		answerable.Actions[0].Enabled = true
+		answerable.Actions[0].DisabledReason = ""
+		answerable.DraftAnswers = nil
+		if ok, why := m3QuestionAnswerable(answerable); !ok {
+			t.Fatalf("pending+CanAnswer=true+answer enabled 应可回答：%s", why)
+		}
+		if got := m3P4bCardActions(answerable); len(got) != 0 {
+			t.Fatalf("可答问题卡的 answer 不应重复渲染为动作按钮：%+v", got)
+		}
+		if got := m3CardDisplayText(answerable); strings.Contains(got, m3P4ActionSentinel) {
+			t.Fatalf("只读文本 helper 不得因可答而包含动作 label：\n%s", got)
 		}
 
 		card.Question.Answered = true
 		card.Question.Status = "answered"
 		card.Status = "answered"
+		card.Question.AnswerReason = "问题已回答，仅只读展示"
 		card.Question.Answers = map[string]string{"q1": "方案A", "q2": "补充说明原文", "extra": "额外回答"}
 		card.DraftAnswers = map[string]string{"q1": "DRAFT-IGNORED"}
 		text = m3CardDisplayText(card)
@@ -743,6 +772,12 @@ func TestM3CardsReadOnlyTextNeverClaimsUnprovenState(t *testing.T) {
 		}
 		if strings.Contains(text, "DRAFT-IGNORED") || strings.Contains(text, m3P4ActionSentinel) {
 			t.Fatalf("回答只读展示不得混入草稿或动作：\n%s", text)
+		}
+		if ok, why := m3QuestionAnswerable(card); ok || !strings.Contains(why, "已回答") {
+			t.Fatalf("answered 卡不得再可答：ok=%v why=%q", ok, why)
+		}
+		if got := m3P4bCardActions(card); len(got) != 0 {
+			t.Fatalf("answered 问题卡不得渲染任何 P4b 动作：%+v", got)
 		}
 	})
 
@@ -775,6 +810,25 @@ func TestM3CardsReadOnlyTextNeverClaimsUnprovenState(t *testing.T) {
 					t.Fatalf("卡片 %s 的只读文本不得包含 %q：\n%s", card.ID, banned, text)
 				}
 			}
+			// P4b 只渲染 P4b 白名单动作：本夹具只有 abandon 的 Enabled 危险动作可交互（且只打开确认）；
+			// merge/approve 的 Enabled 动作仍不得被当作 P4b 动作渲染。
+			actions := m3P4bCardActions(card)
+			if card.ID == "card-abandon-run-1-step-w" {
+				if len(actions) != 1 || actions[0].Action != "abandon" || actions[0].CommandKind != "stop.abandon" || !actions[0].Dangerous {
+					t.Fatalf("P4b abandon 卡应渲染唯一的需确认 abandon 入口：%+v", actions)
+				}
+				continue
+			}
+			if len(actions) != 0 {
+				t.Fatalf("卡片 %s 不应在 P4b 渲染任何可交互动作：%+v", card.ID, actions)
+			}
+		}
+		// P4b 起 provider 草稿由 View overlay 后供回答控件显示，但绝不能被当成持久 Answers 展示；
+		// 只读文本 helper 仍不读取 DraftAnswers。
+		card := m3P4CardsFixture()[1]
+		card.DraftAnswers = map[string]string{"q1": "P4B-DRAFT-SENTINEL"}
+		if got := m3CardDisplayText(card); strings.Contains(got, "P4B-DRAFT-SENTINEL") {
+			t.Fatalf("只读文本 helper 不得展示草稿：\n%s", got)
 		}
 	})
 

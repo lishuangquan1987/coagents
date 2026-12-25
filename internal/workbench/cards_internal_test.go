@@ -198,14 +198,14 @@ func wantFullCardView() ui.CardView {
 			{Action: "answer", Label: "提交回答", CommandKind: "questions.answer", Enabled: true, DisabledReason: "", Dangerous: false},
 			{Action: "merge", Label: "确认合并", CommandKind: "package.merge", Enabled: false, DisabledReason: "尚未登记待验收候选", Dangerous: true},
 		},
-		// DraftAnswers 是 P4a 不使用的 UI 本地草稿：映射结果必须保持 nil。
+		// DraftAnswers 是 M3Controller 维护的 UI 本地草稿：workbench 映射不填，必须保持 nil（由 View overlay）。
 		DraftAnswers: nil,
 	}
 }
 
 // TestCardViewFromEngineMapsAllFields 逐字段断言全量映射：顶层 12 个通用字段、Question（含题面/
 // 选项被复制、Answers、Answered 等扩展字段）、Review（Issues 与 Gate 各切片、矛盾值原样）、
-// Approval、Merge、Abandon 与 Actions（Reason→DisabledReason、Dangerous），以及 DraftAnswers 留空。
+// Approval、Merge、Abandon 与 Actions（Reason→DisabledReason、Dangerous），以及 workbench 不填的 DraftAnswers。
 func TestCardViewFromEngineMapsAllFields(t *testing.T) {
 	src := fullEngineCard()
 	got := cardViewFromEngine(src)

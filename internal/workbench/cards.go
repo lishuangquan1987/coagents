@@ -1,6 +1,8 @@
 package workbench
 
 import (
+	"context"
+	"fmt"
 	"strings"
 
 	"coagents/internal/engine"
@@ -36,9 +38,93 @@ func (b *Backend) M3Cards(sessionID string) ([]ui.CardView, error) {
 	return out, nil
 }
 
+// SubmitCardCommand 实现 ui.CardCommandSink：把 P4b 交互卡片命令转成一条 engine.Command 交给
+// 真实 Engine。P4b 白名单仅 questions.answer 与 stop.abandon：manual.approve/package.merge/
+// rework.retry/manual.rework/retry/rework/未知或空 Kind 一律返回包装 ErrCommandNotWired 的错误，
+// 不调用 Engine，也不改任何投影或本地状态（旧 Submit 的白名单同样不因 P4 扩张）。
+//
+// 语义：
+//   - cmd.ID 是调用方确定的幂等键（actionID），为空时直接拒绝，绝不自动生成新 ID；
+//   - RunID 与 SessionID 必须非空（TrimSpace 后）：Engine 以 RunID 绑定目标步骤/请求，空值没有可绑定的
+//     目标（Engine 也会拒绝），空 SessionID 无法表达当前活动会话；两者为空时在调用 Engine 前以普通错误
+//     拒绝（零回执），不与「未接线」的 ErrCommandNotWired 混淆；
+//   - stop.abandon 在提交前还会核对 RunID 确实存在于 Engine 投影作为纵深防御（Engine 的 cmdAbandonStop
+//     已严格按 RunID/StepID 绑定）；不存在则零回执拒绝（包装 engine.ErrNotFound，不调 Engine）；
+//     questions.answer 由 Engine 严格按 RunID 绑定并自行以真实 Status/Reason 拒绝，保持透传；
+//   - SessionID/RunID/Kind/Payload 原样透传（Engine 以 RunID 为权威，SessionID 由 controller 填当前会话）；
+//   - 与 P2 Submit 共用 b.submitMu 串行，且不持 b.mu 调用 Engine（避免锁序反转）；
+//   - ctx 只用于提交前/等锁后的取消检查；Engine.Submit 同步且不接受 ctx，提交后不回滚；
+//   - 经 submitEngineCommand 提交（仅对「缓存失败重复」换一次 attempt ID，同 P2 I1），再用
+//     finishCommand 把 Accepted=false/err 如实返回：不把失败变成功、不吞错误；已接受命令的
+//     Warnings 记录到 lastWarning（成功且无告警时清空），并原样放进返回结果；
+//   - 不本地更新任何业务状态、卡片、草稿或回执，答案/放弃结果完全由下一次 Engine 投影刷新体现。
+func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui.CardCommandResult, error) {
+	out := ui.CardCommandResult{CommandID: cmd.ID}
+	switch cmd.Kind {
+	case engine.CmdQuestionAnswer:
+	case engine.CmdAbandonStop:
+	default:
+		return out, fmt.Errorf("%w: 卡片命令 kind=%q 尚未接线（P4b 仅支持 questions.answer/stop.abandon）", ErrCommandNotWired, cmd.Kind)
+	}
+	if strings.TrimSpace(cmd.ID) == "" {
+		// 空/纯空白 ID 连可回执的命令身份都没有：返回零回执，不回显空白 ID，绝不自动生成。
+		return ui.CardCommandResult{}, fmt.Errorf("%w: 卡片命令 kind=%q 的 ID 不能为空（actionID 必须由调用方确定，workbench 不生成）", ErrCommandNotWired, cmd.Kind)
+	}
+	if strings.TrimSpace(cmd.RunID) == "" {
+		// 空 RunID 绝不能透传给 Engine：卡片命令必须显式绑定目标 run（Engine 也会严格拒绝空 RunID）。
+		return ui.CardCommandResult{}, fmt.Errorf("workbench: 卡片命令 id=%q kind=%q 缺少 RunID（Engine 以 RunID 绑定目标 run，拒绝回退活动 run）", cmd.ID, cmd.Kind)
+	}
+	if strings.TrimSpace(cmd.SessionID) == "" {
+		// SessionID 由 controller 填当前活动会话；空值无法证明卡片归属，不得把空会话当合法绑定。
+		return ui.CardCommandResult{}, fmt.Errorf("workbench: 卡片命令 id=%q kind=%q 缺少 SessionID（必须由调用方填当前活动会话）", cmd.ID, cmd.Kind)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return out, fmt.Errorf("workbench: 卡片命令 kind=%q 提交前已取消，未发送: %w", cmd.Kind, err)
+		}
+	}
+
+	b.submitMu.Lock()
+	defer b.submitMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return out, fmt.Errorf("workbench: 卡片命令 kind=%q 等待串行提交期间已取消，未发送: %w", cmd.Kind, err)
+		}
+	}
+	// Engine 的 cmdAbandonStop 已严格按 RunID/StepID 绑定；workbench 仍在只读投影中预先核对 RunID 确实
+	// 存在作为纵深防御（避免把未知目标的命令送进 Engine；也保持回执前零副作用）。不存在则零回执拒绝
+	// （包装 engine.ErrNotFound，不冒充未接线）。空/空白 RunID 已在上方拒绝；questions.answer 由 Engine
+	// handler 严格按 RunID 绑定并自行以真实 Status/Reason 拒绝，故保持原样透传。
+	if cmd.Kind == engine.CmdAbandonStop {
+		if _, ok := b.eng.Projection().Runs[cmd.RunID]; !ok {
+			return ui.CardCommandResult{}, fmt.Errorf("workbench: 卡片命令 kind=%q 的 RunID %q 不存在，未发送（拒绝回退活动 run）: %w", cmd.Kind, cmd.RunID, engine.ErrNotFound)
+		}
+	}
+	res, err := b.submitEngineCommand(engine.Command{
+		ID: cmd.ID, SessionID: cmd.SessionID, RunID: cmd.RunID, Kind: cmd.Kind, Payload: cmd.Payload,
+	})
+	out = ui.CardCommandResult{
+		CommandID: res.CommandID,
+		Accepted:  res.Accepted,
+		Duplicate: res.Duplicate,
+		Status:    res.Status,
+		Reason:    res.Reason,
+		Warnings:  append([]string(nil), res.Warnings...),
+	}
+	if out.CommandID == "" {
+		// 未进入 ledger 的 ErrBadCommand（如未知 Kind/payload 解析失败）会丢掉 res.CommandID；
+		// 回执仍标明调用方这次提交的 ID，便于定位失败命令，不代表 Engine 已接受或登记。
+		out.CommandID = cmd.ID
+	}
+	if cerr := b.finishCommand("card command "+cmd.Kind, res, err); cerr != nil {
+		return out, cerr
+	}
+	return out, nil
+}
+
 // cardViewFromEngine 把一张 Engine 卡片逐字段、深拷贝地映射为 UI 只读视图。
 // 未知 Kind 也保留通用字段；对应 Kind 的嵌套结构为 nil 时结果同样为 nil，不合成占位数据。
-// DraftAnswers 是 P4a 不使用的 UI 本地草稿，始终留空。
+// DraftAnswers 是 M3Controller 维护的 UI 本地草稿，workbench 映射不填、始终留空（由 UI overlay）。
 func cardViewFromEngine(c engine.Card) ui.CardView {
 	out := ui.CardView{
 		ID:        c.ID,
@@ -176,8 +262,8 @@ func gateProgressViewFromEngine(g engine.GateProgress) ui.GateProgressView {
 	return out
 }
 
-// cardButtonsFromEngine 映射后续切片才启用的动作声明：Action/Label/CommandKind/Enabled 原样复制，
-// DisabledReason 取 Engine 的 Reason，Dangerous 原样保留；P4a 的 Engine 目前总是返回空集合。
+// cardButtonsFromEngine 映射 Engine 按真实 claims 下发的动作声明：Action/Label/CommandKind/Enabled 原样复制，
+// DisabledReason 取 Engine 的 Reason，Dangerous 原样保留；是否属于 P4b 白名单/能否渲染由 UI 决定。
 func cardButtonsFromEngine(actions []engine.CardAction) []ui.CardButton {
 	if actions == nil {
 		return nil
