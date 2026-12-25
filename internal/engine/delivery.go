@@ -30,28 +30,27 @@ func NewAgentRunner(agents map[string]agent.Agent) *AgentRunner {
 }
 
 // Run 调用对应 agent.Agent.Run，将流式事件转发到 emit，并汇总终结 StepResult。
+// 若 agent 实现 FactsAgent/LastStopFactsAgent，则只采纳 ObservedAt 非零的停止事实到
+// StepResult.StopFacts；Delivered/ReviewRaw 不由 Runner 伪造。
 // 未配置写域准入门时拒绝启动（fail-closed），绝不静默放行真实驱动执行。
 func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
 	if r.Gate == nil {
 		return StepResult{WriteState: WriteUnknown},
 			fmt.Errorf("AgentRunner 未配置写域准入门（scope admission gate），拒绝启动步骤 %s", spec.ID)
 	}
+	// 只认精确 AgentID 或显式的 "default" 回退；只有一个 agent 不等于它可以被任意未知 AgentID 借用。
 	ag := r.Agents[spec.AgentID]
 	if ag == nil {
 		ag = r.Agents["default"]
-	}
-	if ag == nil && len(r.Agents) == 1 {
-		for _, a := range r.Agents {
-			ag = a
-		}
 	}
 	if ag == nil {
 		return StepResult{ErrKind: "", WriteState: WriteUnknown}, errors.New("no agent registered for agentID " + spec.AgentID)
 	}
 	evCh := make(chan agent.Event, 128)
 	type runOutcome struct {
-		res agent.Result
-		err error
+		res   agent.Result
+		err   error
+		facts *agent.StopFacts
 	}
 	done := make(chan runOutcome, 1)
 	rolePrompt := firstNonEmpty(spec.RolePrompt, spec.Prompt)
@@ -61,7 +60,7 @@ func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEven
 		}
 	}
 	go func() {
-		res, err := ag.Run(ctx, agent.Request{
+		req := agent.Request{
 			SessionID: spec.BackendSessionID, MemberID: string(spec.MemberID),
 			Cwd: firstNonEmpty(spec.Worktree, spec.Cwd), Prompt: spec.Prompt,
 			Role: agent.RoleSpec{
@@ -75,9 +74,32 @@ func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEven
 			// IntentID 仅在本步确实持有写域预留时非空（launchStep 填充），无预留步骤传空避免误判。
 			RunID: spec.RunID, IntentID: spec.ScopeIntentID,
 			RepoIdentity: spec.RepoIdentity, Plan: spec.ActionPlan, Gate: r.Gate,
-		}, evCh)
+		}
+		var (
+			res   agent.Result
+			err   error
+			facts *agent.StopFacts
+		)
+		if fa, ok := ag.(agent.FactsAgent); ok {
+			// 驱动直接报告本轮停止事实；只有真正观测到（ObservedAt 非零）才采纳，
+			// 零值/NewStopFacts() 的前置拒绝不得伪装成「已观测」。
+			var f agent.StopFacts
+			res, f, err = fa.RunWithFacts(ctx, req, evCh)
+			if !f.ObservedAt.IsZero() {
+				facts = &f
+			}
+		} else {
+			res, err = ag.Run(ctx, req, evCh)
+			// 只提供 LastStopFacts 的驱动（ACP）在 Run 结束后取回本轮事实；
+			// 驱动须在 Run 开始时重置，避免把上一次取消的旧事实带进本轮。
+			if la, ok := ag.(agent.LastStopFactsAgent); ok {
+				if f := la.LastStopFacts(); !f.ObservedAt.IsZero() {
+					facts = &f
+				}
+			}
+		}
 		close(evCh)
-		done <- runOutcome{res: res, err: err}
+		done <- runOutcome{res: res, err: err, facts: facts}
 	}()
 	var finalText string
 	writeState := WriteUnknown
@@ -112,7 +134,7 @@ func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEven
 	resOut := StepResult{
 		SessionID: o.res.SessionID, Final: firstNonEmpty(o.res.Final, finalText),
 		Err: finalErr, ErrKind: o.res.ErrKind, ExitCode: o.res.ExitCode,
-		WriteState: writeState, Cwd: spec.Cwd,
+		WriteState: writeState, Cwd: spec.Cwd, StopFacts: o.facts,
 	}
 	if ctx.Err() != nil {
 		resOut.WriteState = WriteUnknown
@@ -710,6 +732,11 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		}
 		raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
 		if len(raw) == 0 {
+			// 真实 reviewer 常把 review.json 写到 outbox 而不放 Final/ReviewRaw；
+			// 这里只在 collectStepOutbox 已校验过的产物上回退，非法 outbox 已在上面被拒绝。
+			raw = outboxReviewIfPresent(meta.Artifacts)
+		}
+		if len(raw) == 0 {
 			raw = []byte(ev.Final)
 		}
 		res, verr := verdict.ValidateReview(raw)
@@ -736,6 +763,11 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		pkg := st.Packages[step.WorkPackageID]
 		if pkg != nil {
 			raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
+			if len(raw) == 0 {
+				// 同 repair：reviewer 的 outbox review.json 已过 collectStepOutbox 的 schema 校验；
+				// 没有该产物时再按既有逻辑回退 ev.Final，交 applyReview 校验。
+				raw = outboxReviewIfPresent(meta.Artifacts)
+			}
 			if len(raw) == 0 && ev.Final != "" {
 				raw = []byte(ev.Final)
 			}
