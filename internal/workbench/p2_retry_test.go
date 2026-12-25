@@ -2,6 +2,7 @@ package workbench_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -390,5 +391,78 @@ func TestP2CancelTransientFailureRetrySucceeds(t *testing.T) {
 	}
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("取消失败重试不得重复执行步骤：Runner 应恰调用 1 次，实际 %d", got)
+	}
+}
+
+// TestP2StartFeedFailureReconcilesDraftWithFrozenSession 覆盖「session.start 返回错误但 Engine 保留
+// 冻结 needs-human 会话」的 workbench 行为（首条输入 feed 写失败，与 session.continue 同约定）：
+// store hook 在 Freeze 快照写前把新 run 的 feed.jsonl 换成目录 → 首次 submit-input 返回错误；
+// 断言 Runner 0 次、Engine 确有 ws-1 冻结会话与 needs-human run/step；Backend Projection 显示该真实
+// 冻结会话（active=ws-1、仅此一个会话、Run.Status=needs-human）。草稿已从本地草稿表删除由同包 internal
+// 测试 TestP2SubmitInputFeedFailureConsumesSupersededDraftAndKeepsOthers 直接断言（外部 Projection 会
+// 跳过同 ID 草稿，无法单独证明删除发生）。
+func TestP2StartFeedFailureReconcilesDraftWithFrozenSession(t *testing.T) {
+	var hits atomic.Int64
+	f := newFixtureWithRunner(t, &hits, continueAwareRunner(&hits))
+	b := p2Backend(t, f,
+		workbench.WithGlobalDir(t.TempDir()),
+		workbench.WithWorkspaces(f.repo),
+		workbench.WithMissionRef("refs/heads/main"),
+	)
+	if err := b.Submit(ui.Command{Kind: "open-workspace", Workspace: f.repo}); err != nil {
+		t.Fatalf("open-workspace: %v", err)
+	}
+	raw := "首条输入 feed 写失败后仍须显示真实 needs-human 会话\n"
+	feedPath := filepath.Join(f.storeRoot, "runs", "ws-1-run-1", "feed.jsonl")
+	var injectHits atomic.Int64
+	f.st.SetHooks(store.Hooks{BeforeRename: func(path string) error {
+		if !strings.Contains(filepath.ToSlash(path), "/snapshots/") {
+			return nil
+		}
+		if injectHits.Add(1) != 1 {
+			return nil
+		}
+		if err := os.Remove(feedPath); err != nil {
+			return fmt.Errorf("workbench test: 注入 feed 写失败（移除空 feed.jsonl）: %w", err)
+		}
+		if err := os.MkdirAll(feedPath, 0o700); err != nil {
+			return fmt.Errorf("workbench test: 注入 feed 写失败（目录占用）: %w", err)
+		}
+		return nil
+	}})
+	err := b.Submit(ui.Command{Kind: "submit-input", SessionID: "ws-1", Text: raw})
+	f.st.SetHooks(store.Hooks{})
+	if err == nil {
+		t.Fatal("首条输入 feed 写失败时 SubmitInput 必须返回错误，不得表现为成功")
+	}
+	if got := injectHits.Load(); got != 1 {
+		t.Fatalf("feed 写失败注入应恰命中目标 run 的 snapshot 写前钩子一次，实际 %d", got)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("feed 写失败不得启动 Runner，实际调用 %d 次", got)
+	}
+
+	ep := f.eng.Projection()
+	sess, ok := ep.Sessions["ws-1"]
+	if !ok || !sess.Frozen || len(sess.RunIDs) != 1 || sess.RunIDs[0] != "ws-1-run-1" {
+		t.Fatalf("Engine 应保留本次冻结会话 ws-1 与首个 run：%+v", ep.Sessions)
+	}
+	run, ok := ep.Runs["ws-1-run-1"]
+	if !ok || !run.NeedsHuman || run.State != "needs-human" || len(run.StepOrder) != 1 {
+		t.Fatalf("Engine run 应如实为 needs-human 且含首步：%+v", ep.Runs)
+	}
+	if s := run.Steps[run.StepOrder[0]]; s == nil || s.Status != engine.StepNeedsHuman || s.CancelRequested {
+		t.Fatalf("首步应如实为 needs-human 且未请求取消：%+v", s)
+	}
+
+	// workbench 对账：草稿已真实冻结为 Engine 会话，Projection 只能显示这一个真实会话（active=ws-1），
+	// 并保留 needs-human 事实；不把仍留着的草稿显示成可编辑草稿。
+	p := b.Projection()
+	if p.ActiveSessionID != "ws-1" || len(p.Sessions) != 1 {
+		t.Fatalf("feed 写失败后 Projection 应只有一个真实冻结会话 ws-1（active=ws-1）：active=%q sessions=%+v", p.ActiveSessionID, p.Sessions)
+	}
+	s := p2FindSession(t, p, "ws-1")
+	if !s.Frozen || s.Closed || s.Run == nil || s.Run.RunID != "ws-1-run-1" || s.Run.Status != "needs-human" {
+		t.Fatalf("Projection 应映射真实冻结 needs-human 会话/run，而不是未冻结草稿：%+v", s)
 	}
 }

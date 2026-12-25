@@ -587,7 +587,11 @@ func runHasInFlightWork(run engine.RunState) bool {
 //   - target 是 Engine 冻结会话：当前 run 有在飞/排队步骤时拒绝（运行中不排队/不续聊）；默认成员须只读；
 //     payload {UserInput:原文, Prompt:原文, MemberID:默认成员} 经 session.continue 发起新 run（不传写计划）；
 //   - target 是未关闭本地草稿：按 roles.LoadAll+roles.Freeze 构建 session.start（首条输入原文 + 首步），
-//     成功后才移除草稿并把 active 指向 Engine 返回的会话 ID；失败（含写角色拒绝）草稿保留可改；
+//     成功后才移除草稿并把 active 指向 Engine 返回的会话 ID；失败（含写角色拒绝）草稿保留可改。
+//     唯一例外是 session.start 返回错误但 Engine 实际已保留冻结 needs-human 会话（首条输入 feed 写失败
+//     的约定降级结果）：此时本地草稿已被真实 Engine 会话取代，reconcileStartFailure 移除被遮蔽的陈旧草稿
+//     并对齐活动会话；后续输入按该真实冻结会话的既有 session.continue 语义处理（不排队、只读默认角色，
+//     不是把 needs-human 重新当可编辑草稿）；命令仍返回原错误，不伪造成功、不改 Engine；
 //   - target 既非草稿也非 Engine 会话：报 ui.ErrNoSession/明确错误。
 func (b *Backend) submitInput(cmd ui.Command) error {
 	text := cmd.Text
@@ -633,6 +637,7 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 		SessionID: target, Kind: engine.CmdSessionStart, Payload: payloadBytes,
 	})
 	if cerr := b.finishCommand("submit-input", res, err); cerr != nil {
+		b.reconcileStartFailure(target, res.SessionID)
 		return cerr
 	}
 	b.mu.Lock()
@@ -644,6 +649,28 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+// reconcileStartFailure 在 session.start 返回错误后做本地对账：若 Engine 投影确已出现本次新建的冻结会话
+// （唯一已知路径是首条输入 feed 写失败——Engine 保留 needs-human 会话/run/step、Accepted=false/
+// feed-write-failed 且不启 Runner），则移除被它取代的本地草稿并把 activeID 指向该真实会话，避免留下
+// 一个被同 ID Engine 会话永久遮蔽的陈旧草稿；返回是否对账。后续输入走真实冻结会话的既有 session.continue
+// 语义（本函数不改变 continue 的路由或 needs-human 策略）。Engine 已回滚的普通失败（投影无此会话）不动草稿；
+// 不修改 Engine、不伪造成功，调用方仍返回原错误。
+func (b *Backend) reconcileStartFailure(target, sessionID string) bool {
+	if sessionID == "" {
+		sessionID = target
+	}
+	ep := b.eng.Projection()
+	if _, ok := ep.Sessions[sessionID]; !ok {
+		return false
+	}
+	b.mu.Lock()
+	delete(b.drafts, target)
+	b.removeDraftOrderLocked(target)
+	b.activeID = sessionID
+	b.mu.Unlock()
+	return true
 }
 
 // continueSession 把已冻结会话的输入映射为 session.continue。只有当前 run 空闲、默认成员只读才允许；
