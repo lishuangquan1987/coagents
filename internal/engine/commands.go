@@ -145,6 +145,10 @@ func (e *Engine) dispatchCommand(cmd Command) (CommandResult, error) {
 		return e.cmdAbandonStop(cmd)
 	case CmdQuestionAnswer:
 		return e.cmdQuestionAnswer(cmd)
+	case CmdManualApprove:
+		return e.cmdManualApprove(cmd)
+	case CmdPackageMerge:
+		return e.cmdPackageMerge(cmd)
 	case CmdUpdateRules, CmdChangeModel, CmdChangeRole, CmdAddMember:
 		return e.cmdRefuseFrozenMutation(cmd)
 	}

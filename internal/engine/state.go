@@ -22,7 +22,8 @@ const (
 	StepAbandoned   = "abandoned"
 )
 
-// 工作包调度与闭环状态。published 表示审查通过且已确认合入当前 mission 分支。
+// 工作包调度与闭环状态。published 表示已确认合入当前 mission 分支；
+// awaiting-acceptance 表示人工复核接管已登记 ManualOnly 待验收候选、尚未确认合并。
 const (
 	PkgPending        = "pending"
 	PkgRunning        = "running"
@@ -30,9 +31,12 @@ const (
 	PkgReviewing      = "reviewing"
 	PkgReworking      = "reworking"
 	PkgPassed         = "passed"
-	PkgPublished      = "published"
-	PkgDone           = "done"
-	PkgNeedsHuman     = "needs-human"
+	// PkgAwaitingAcceptance 仅由 manual.approve 登记 ManualOnly 待验收候选后使用：ReviewPassed 保持 false，
+	// 等待用户再用 package.merge 确认合并；不计入自动审查通过。
+	PkgAwaitingAcceptance = "awaiting-acceptance"
+	PkgPublished          = "published"
+	PkgDone               = "done"
+	PkgNeedsHuman         = "needs-human"
 )
 
 // 步骤业务类型，决定执行完成后的归约路径。
@@ -254,6 +258,10 @@ const (
 	CmdAbandonStop = "stop.abandon"
 	// CmdQuestionAnswer 携带 QuestionAnswerPayload 回答该 run 的 pending 问题，并在同一 run 为原提问成员续步。
 	CmdQuestionAnswer = "questions.answer"
+	// CmdManualApprove 携带 ManualApprovePayload 登记人工复核接管的 ManualOnly 待验收候选（不合并、不计入自动通过）。
+	CmdManualApprove = "manual.approve"
+	// CmdPackageMerge 携带 PackageMergePayload 对 work=manual 的已登记待验收候选执行一次真实 Git 合并。
+	CmdPackageMerge = "package.merge"
 	// CmdUpdateRules 请求修改会话规则（冻结后拒绝并返回冻结值）。
 	CmdUpdateRules = "session.update-rules"
 	// CmdChangeModel 请求切换模型（冻结后拒绝并返回冻结值）。
@@ -493,6 +501,12 @@ type PackageState struct {
 	ReviewShards []ReviewShardSpec `json:"reviewShards,omitempty"`
 	// AutoBlockedReason 记录最近一次自动合并阻断原因；后续自动合并成功且 run 级原因仍等于它时才清理对应 NeedsHuman。
 	AutoBlockedReason string `json:"autoBlockedReason,omitempty"`
+	// PendingDigest 是 work=manual 下已登记待验收候选的 PendingCandidate.Digest；空表示未登记 pending。
+	PendingDigest string `json:"pendingDigest,omitempty"`
+	// PendingCandidateSHA 是已登记待验收候选的精确提交 SHA（优先于 ApprovedSHA 作为合并卡候选绑定）。
+	PendingCandidateSHA string `json:"pendingCandidateSha,omitempty"`
+	// PendingManualOnly 为 true 表示该 pending 仅凭人工复核证据登记（ManualOnly），不得冒充自动审查通过。
+	PendingManualOnly bool `json:"pendingManualOnly,omitempty"`
 }
 
 // RunState 是一次 run 的执行与包/步骤状态。
@@ -518,10 +532,12 @@ type RunState struct {
 	StepOrder    []string                 `json:"stepOrder"`
 	Abandonments []Abandonment            `json:"abandonments,omitempty"`
 	// Questions 是该 run 已从权威 handoff 解析并持久化的问题批次；重启后仍可只读展示待答/已回答。
-	Questions  []QuestionRequest `json:"questions,omitempty"`
-	HandoffDir string            `json:"handoffDir,omitempty"`
-	CreatedAt  time.Time         `json:"createdAt"`
-	Version    uint64            `json:"version"`
+	Questions []QuestionRequest `json:"questions,omitempty"`
+	// ManualEvidenceRecords 是随 run 持久化的人工复核证据；CountedAsAutoPass 恒为 false，不进入自动审阅统计。
+	ManualEvidenceRecords []ManualEvidenceRecord `json:"manualEvidenceRecords,omitempty"`
+	HandoffDir            string                 `json:"handoffDir,omitempty"`
+	CreatedAt             time.Time              `json:"createdAt"`
+	Version               uint64                 `json:"version"`
 }
 
 // Projection 是对外只读快照，包含状态、事实、view refs 以及 can-act/disabled/reason。

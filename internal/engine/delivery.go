@@ -711,8 +711,19 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 	if step.ReadOnly || (step.WriteState == WriteNone && !step.CancelRequested) {
 		e.tryReleaseScope(st, step)
 	}
-	// 若该包已经审查通过或 published 且无其它在飞写步骤，释放已完成写步骤的预留写域
-	if pkg := st.Packages[step.WorkPackageID]; pkg != nil && (pkg.Status == PkgPassed || pkg.Status == PkgPublished) {
+	// 若该包已经 published（work=auto 下 legacy passed 亦沿用旧行为）且无其它在飞写步骤，释放已完成写步骤的预留写域。
+	// work=manual 的 PkgPassed/AwaitingAcceptance 仍等待用户确认合并：写域必须保留到 completeManualMerge 成功后释放，
+	// 否则冲突/未决/重试时无法保留现场（P4c）；manual-only 的 awaiting-acceptance 更不得误放行。
+	releaseDoneWriters := false
+	if pkg := st.Packages[step.WorkPackageID]; pkg != nil {
+		switch pkg.Status {
+		case PkgPublished:
+			releaseDoneWriters = true
+		case PkgPassed:
+			releaseDoneWriters = !frozenWorkManual(st, e.sessions[st.SessionID])
+		}
+	}
+	if pkg := st.Packages[step.WorkPackageID]; pkg != nil && releaseDoneWriters {
 		for _, s := range st.Steps {
 			if s.WorkPackageID == pkg.ID && s.Status == StepDone && !s.CancelRequested && !s.ReadOnly {
 				e.tryReleaseScope(st, s)

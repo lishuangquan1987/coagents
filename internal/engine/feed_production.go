@@ -611,6 +611,17 @@ func (e *Engine) feedAutoMergeNeedsHuman(st *RunState, pkg *PackageState, reason
 	return e.appendFeedMessage(st, m, string(pkg.Assignee))
 }
 
+// feedManualMergeNeedsHuman 记录 work=manual 人工确认合并未完成需人工的系统事实；措辞不称自动合并，
+// 原因来自真实合并/写域/对账结果，不写未核验的 merge: ref。
+func (e *Engine) feedManualMergeNeedsHuman(st *RunState, pkg *PackageState, reason string) error {
+	body := fmt.Sprintf("工作包 %s 人工确认合并需人工处理：%s", pkg.ID, reason)
+	stepID := packageFeedStepRef(st, pkg)
+	refs := feedRefs(stepID, "detail:"+st.ID)
+	m := FeedProjector{}.System(st.ID, "manual-merge-needs-human", body, refs)
+	m = feedMessageWithID(m, fmt.Sprintf("feed-system-manual-merge-needs-human-%s-r%d-%s", pkg.ID, pkg.ReworkRounds, feedFactHash(reason, stepID)))
+	return e.appendFeedMessage(st, m, string(pkg.Assignee))
+}
+
 // feedQueuedCancel 记录排队步骤从未启动即被取消（无 Runner 执行，不产生步骤终结事件）。
 func (e *Engine) feedQueuedCancel(st *RunState, step *Step) error {
 	body := fmt.Sprintf("步骤 %s（成员 %s，类型 %s）在排队阶段已取消，未启动执行", step.ID, step.MemberID, step.Kind)

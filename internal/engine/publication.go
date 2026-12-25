@@ -184,6 +184,10 @@ type PublicationRequest struct {
 	ClosedWriteKeys     []string
 	ManualEvidence      *ManualReviewEvidence
 	ExpectedMissionHead string // 可选：期望的合并前 mission HEAD（用于钉住基点）
+	// Actor/Reason 可选：人工合并命令的本地审计算子标签与用户理由（由 Engine 从 Command/Payload 填入并写入
+	// merge 审计事件；自动路径为空，不写入事件以免改变既有自动事件字段）。
+	Actor  string
+	Reason string
 }
 
 // PublicationDecision 是发布门禁或合并执行的结果。
@@ -741,7 +745,11 @@ type ManualWorkRequest struct {
 	ManualEvidence   *ManualReviewEvidence
 	UnresolvedScopes []string
 	StopFacts        []agent.StopFacts
-	Confirmed        bool
+	// ClosedWriteIntents/ClosedWriteKeys 与自动路径同义：仅允许这些本 run 已完成写者预留的未释放写键
+	// 落在候选 owns/成员 outbox 白名单内通过发布写域屏障，其它未闭合/Unknown/Cancelling 仍阻断。
+	ClosedWriteIntents []string
+	ClosedWriteKeys    []string
+	Confirmed          bool
 }
 
 // ManualApproveWork 按用户绑定的精确 candidateSHA/expectedDigest/actionID 合并一次。
@@ -770,22 +778,22 @@ func (m *PublicationManager) ManualApproveWork(ctx context.Context, req ManualWo
 	if unres := m.unresolvedScopeReason(req.UnresolvedScopes, req.StopFacts); unres != "" {
 		return PublicationDecision{Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: pc.CandidateSHA, Reason: unres}, nil
 	}
-	if m.scope != nil {
-		dec := m.scope.Admit(ScopeRequest{
-			Kind: "publish", RunID: m.runID, Member: "publication",
-			Write:  DomainSet{Complete: true, Keys: ownDomainKeys(m.repo, pc.Owns)},
-			Frozen: ScopePermission{Sandbox: "workspace-write"},
-		})
-		if !dec.Allowed {
-			return PublicationDecision{Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: pc.CandidateSHA, Reason: "写域屏障未闭合：" + strings.Join(dec.Reasons, "; ")}, nil
-		}
-	}
 	pubReq := PublicationRequest{
 		RunID: m.runID, PackageID: req.PackageID,
 		CandidateSHA: pc.CandidateSHA, ApprovedSHA: pc.CandidateSHA,
 		BaseOID: pc.ReviewedBase, Owns: pc.Owns, RuleDigest: pc.RuleDigest,
 		MissionDir: req.MissionDir, MissionRef: req.MissionRef,
 		Branch: req.Branch, MemberWorktree: req.MemberWorktree,
+		ClosedWriteIntents: append([]string(nil), req.ClosedWriteIntents...),
+		ClosedWriteKeys:    append([]string(nil), req.ClosedWriteKeys...),
+	}
+	if m.scope != nil {
+		// 与自动路径一致使用 admitPublishScope：声明了 ClosedWriteIntents 时仅放宽本包已完成写者预留的
+		// 未释放写键（未声明时内部回退等价 plain Admit），仍阻断其它未闭合/Unknown/Cancelling 写域。
+		dec := m.admitPublishScope(pubReq)
+		if !dec.Allowed {
+			return PublicationDecision{Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: pc.CandidateSHA, Reason: "写域屏障未闭合：" + strings.Join(dec.Reasons, "; ")}, nil
+		}
 	}
 	dec, mErr := m.executeMergeLocked(ctx, pubReq, MergeModeManual, req.ActionID, pc.RuleDigest)
 	if dec.Merged {
@@ -811,6 +819,40 @@ func (m *PublicationManager) loadPendingLocked(pkgID string) (PendingCandidate, 
 		return PendingCandidate{}, false, err
 	}
 	return pc, true, nil
+}
+
+// markPendingPublished 在 Engine 对账补齐发布状态后同步待验收文件：仅当文件仍绑定同一候选时写入
+// Published+MergeCommit（幂等）；已被新候选取代或绑定不同 mergeCommit 时拒绝覆盖并返回错误。
+func (m *PublicationManager) markPendingPublished(pkgID, candidate, mergeSHA string) error {
+	if mergeSHA == "" || !isHexGitOID(mergeSHA) {
+		return errors.New("markPendingPublished 需要真实 mergeCommit OID")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pc, ok, err := m.loadPendingLocked(pkgID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if pc.CandidateSHA != candidate {
+		// 待验收文件已被新候选取代：旧合并结果不写回新文件。
+		return nil
+	}
+	if pc.Published {
+		if pc.MergeCommit == "" {
+			pc.MergeCommit = mergeSHA
+			return m.savePendingLocked(pc)
+		}
+		if pc.MergeCommit != mergeSHA {
+			return fmt.Errorf("待验收文件已发布为 mergeCommit %s，与本次对账结果 %s 不一致", pc.MergeCommit, mergeSHA)
+		}
+		return nil
+	}
+	pc.Published = true
+	pc.MergeCommit = mergeSHA
+	return m.savePendingLocked(pc)
 }
 
 // MainMergeRequest 描述把 mission 合回工作区主分支的请求。
@@ -1289,7 +1331,10 @@ func frozenRunMerge(st *RunState, sess *SessionState) (FrozenMerge, error) {
 const autoMergeTimeout = 60 * time.Second
 
 // publishPassedPackage 在真实收齐闸门 Approved 后按冻结 work 策略处理发布：
-//   - work=manual：保持既有 PkgPassed，等用户显式确认，不触碰 Git；
+//   - work=manual 且真实 gated pass：保持 PkgPassed/ReviewPassed，并用与自动路径相同的权威请求登记 durable
+//     pending 候选（PublishWork 的 manual 分支只 registerPending，不合并，mission 不动）；上下文不足则停在
+//     PkgPassed 并写真实原因，不登记 pending；
+//   - work=manual 且无 gates（旧单审路径）：保持既有 PkgPassed/reason 行为，不登记 pending、不触碰 Git；
 //   - work=auto 且无真实收齐分片裁定（gate 为空）：保守停在 PkgPassed 并写明未接入/未收齐审阅分片；
 //   - work=auto 且裁定真实：先核对规范 MissionRef/已创建 mission 上下文，按候选 merge-base 计算审计基点，
 //     校验全部冻结只读审阅分片/精确候选/干净写者 worktree，随后调用 PublicationManager.AutoMergeWork；
@@ -1301,6 +1346,13 @@ func (e *Engine) publishPassedPackage(st *RunState, pkg *PackageState, reviewer 
 	if err != nil {
 		pkg.Reason = "审查通过（NormalizedVerdict=pass）；冻结 merge 配置无法解析，保守停在 passed 不自动合并: " + err.Error()
 		return nil
+	}
+	if fm.Work == MergeModeManual {
+		if gate == nil {
+			// 旧单审路径没有真实 ReviewGate 收齐裁定：保持既有 reason 与行为，不登记 pending、不触碰 Git。
+			return nil
+		}
+		return e.registerManualGatedPassPending(st, pkg, reviewer, gate, fragments)
 	}
 	if fm.Work != MergeModeAuto {
 		return nil
@@ -1379,6 +1431,75 @@ func (e *Engine) publishPassedPackage(st *RunState, pkg *PackageState, reviewer 
 		reason += "（已产生/疑似 merge commit: " + dec.MergeSHA + "，需人工对账）"
 	}
 	return e.markAutoMergeNeedsHuman(st, pkg, reason)
+}
+
+// registerManualGatedPassPending 处理 work=manual 的真实 gated pass：用与自动路径一致的权威
+// PublicationRequest（真实候选 HEAD/干净度/独立只读分片/审计基点/闭合写域）登记 durable 待验收候选。
+// 只有 PublishWork 明确返回 ManualOnly=false 的 PendingCandidate 才写 Engine Pending* 字段；任何证据不足或登记
+// 未成功都留在 PkgPassed 并写真实原因，清空 Pending*，不假称可合并、不触碰 mission。
+func (e *Engine) registerManualGatedPassPending(st *RunState, pkg *PackageState, reviewer agent.MemberID, gate *GateSummary, fragments []ReviewFragment) error {
+	const passReason = "审查通过（NormalizedVerdict=pass）"
+	clearPending := func() {
+		pkg.PendingDigest = ""
+		pkg.PendingCandidateSHA = ""
+		pkg.PendingManualOnly = false
+	}
+	fail := func(reason string) error {
+		clearPending()
+		pkg.Reason = passReason + "；work=manual 未登记待验收候选：" + reason
+		return nil
+	}
+	if gate == nil || !gate.Complete || !gate.Pass || gate.Artifact == "" || gate.Artifact != pkg.ApprovedSHA {
+		return fail("缺少完整收齐且绑定当前 ApprovedSHA 的真实 ReviewGate 裁定（GateSummary 不完整）")
+	}
+	if len(pkg.ReviewShards) == 0 || len(fragments) == 0 || len(fragments) != len(pkg.ReviewShards) {
+		return fail(fmt.Sprintf("收齐分片数 %d 与必需槽位 %d 不匹配（或未配置分片）", len(fragments), len(pkg.ReviewShards)))
+	}
+	repo, missionRef, err := e.validateRunMissionBinding(st)
+	if err != nil {
+		return fail(err.Error())
+	}
+	sess := e.sessions[st.SessionID]
+	fm, err := frozenRunMerge(st, sess)
+	if err != nil {
+		return fail("冻结 merge 配置无法解析: " + err.Error())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), autoMergeTimeout)
+	defer cancel()
+	// MissionDir/BaseOID 缺失或 MissionDir 不是可用 Git 工作树时不登记 pending：否则 merge 卡会 enabled 而
+	// package.merge 必然在「MissionDir 不能为空/无法合并」处失败，等于登记了一个不可执行的待验收候选。
+	if why := verifyMissionContext(ctx, repo, missionRef, st); why != "" {
+		return fail(why + "：mission 工作树/基点不可用，保守留在 passed 且不登记待验收候选")
+	}
+	req, gateReason := e.prepareAutoMergeRequest(ctx, st, pkg, reviewer, gate, fragments)
+	if gateReason != "" {
+		return fail(gateReason)
+	}
+	pm, err := e.publicationManagerForRun(st, sess, fm, repo, missionRef)
+	if err != nil {
+		return fail("发布管理器初始化失败: " + err.Error())
+	}
+	// 新候选通过时旧候选的 Engine pending 摘要自然失效：先清掉，登记成功后再写新值，失败时保持空。
+	clearPending()
+	dec, err := pm.PublishWork(ctx, req)
+	if err != nil {
+		return fail("登记待验收候选失败: " + err.Error())
+	}
+	if dec.Status != PublishPending || dec.Pending == nil || dec.Pending.CandidateSHA != req.CandidateSHA ||
+		dec.Pending.Digest == "" || dec.Pending.ManualOnly {
+		reason := dec.Reason
+		if reason == "" {
+			reason = "status=" + dec.Status
+		}
+		return fail("登记待验收候选未成功（" + reason + "）")
+	}
+	pkg.PendingDigest = dec.Pending.Digest
+	pkg.PendingCandidateSHA = dec.Pending.CandidateSHA
+	pkg.PendingManualOnly = false
+	pkg.Status = PkgPassed
+	pkg.Reason = passReason + "；work=manual 已登记待验收候选（" + shortSHA(dec.Pending.CandidateSHA) +
+		"，digest " + shortSHA(dec.Pending.Digest) + "），等待用户确认合并"
+	return nil
 }
 
 // prepareAutoMergeRequest 从真实收齐且 Approved 的 ReviewGate 裁定与 run 上下文构造自动合并请求。
@@ -1734,9 +1855,9 @@ func (e *Engine) markAutoMergeNeedsHuman(st *RunState, pkg *PackageState, reason
 	return mergeFeedError(evErr, feedErr)
 }
 
-// appendPublishedMergeEventOnce 追加唯一的“自动发布成功”审计事件；重放/对账时按 packageId+mergeCommit+status
-// 去重，避免崩溃恢复补记产生重复发布事件。
-func (e *Engine) appendPublishedMergeEventOnce(st *RunState, pkg *PackageState, actionID, candidate, mergeSHA string) error {
+// appendPublishedMergeEventOnce 追加唯一的“发布成功”审计事件；重放/对账时按 mode+packageId+mergeCommit+status
+// 去重，避免崩溃恢复补记产生重复发布事件，也避免 auto/manual 两种发布事实互相吞并。
+func (e *Engine) appendPublishedMergeEventOnce(st *RunState, pkg *PackageState, actionID, candidate, mergeSHA, mode, actor, reason string) error {
 	js, err := e.st.ReadEvents(st.ID)
 	if err != nil {
 		return fmt.Errorf("读取 run 审计事件失败: %w", err)
@@ -1749,18 +1870,29 @@ func (e *Engine) appendPublishedMergeEventOnce(st *RunState, pkg *PackageState, 
 		if json.Unmarshal(rec.Data, &data) != nil {
 			continue
 		}
-		if data["status"] == "published" && data["packageId"] == pkg.ID && data["mergeCommit"] == mergeSHA {
+		if data["status"] == "published" && data["packageId"] == pkg.ID && data["mergeCommit"] == mergeSHA && data["mode"] == mode {
 			return nil
 		}
 	}
+	body := "auto merge package published to mission"
+	if mode == MergeModeManual {
+		body = "manual merge package published to mission"
+	}
+	data := map[string]any{
+		"actionId": actionID, "packageId": pkg.ID, "candidateSha": candidate,
+		"mergeCommit": mergeSHA, "status": "published", "mode": mode,
+	}
+	if actor != "" {
+		data["actor"] = actor
+	}
+	if reason != "" {
+		data["reason"] = reason
+	}
 	if _, err := e.st.AppendEvent(st.ID, store.EventRecord{
-		Kind: "merge", MemberID: string(pkg.Assignee), Body: "auto merge package published to mission",
-		Data: mustJSON(map[string]any{
-			"actionId": actionID, "packageId": pkg.ID, "candidateSha": candidate,
-			"mergeCommit": mergeSHA, "status": "published", "mode": "auto",
-		}),
+		Kind: "merge", MemberID: string(pkg.Assignee), Body: body,
+		Data: mustJSON(data),
 	}); err != nil {
-		return fmt.Errorf("追加自动合并审计事件失败: %w", err)
+		return fmt.Errorf("追加合并发布审计事件失败: %w", err)
 	}
 	return nil
 }
@@ -1779,7 +1911,7 @@ func (e *Engine) completeAutoMerge(st *RunState, pkg *PackageState, req Publicat
 		st.NeedsHuman = false
 		st.Reason = ""
 	}
-	evErr := e.appendPublishedMergeEventOnce(st, pkg, req.ActionID, req.CandidateSHA, mergeSHA)
+	evErr := e.appendPublishedMergeEventOnce(st, pkg, req.ActionID, req.CandidateSHA, mergeSHA, MergeModeAuto, "", "")
 	perr := e.persistRun(st.ID)
 	if perr != nil {
 		return errors.Join(perr, evErr)
@@ -1789,6 +1921,47 @@ func (e *Engine) completeAutoMerge(st *RunState, pkg *PackageState, req Publicat
 	}
 	feedErr := e.feedMergePublished(st, pkg, mergeSHA, req.CandidateSHA, false)
 	return mergeFeedError(evErr, feedErr)
+}
+
+// completeManualMerge 在真实人工确认 merge 已核实后落盘发布状态，再释放本包已完成写者预留。
+// gate-pass 保持 ReviewPassed=true 与 ApprovedSHA 原值；ManualOnly 候选严格保持 ReviewPassed=false 且不写
+// ApprovedSHA（人工证据不是自动审查通过）。事件按 mode=manual 幂等去重，feedMergePublished(manual=true)
+// 只有 verifiedManualMergeSHA 真实核验通过才写「已合入」。事件/feed 失败在业务已落盘时只作为 warnings 返回；
+// persistRun 失败才返回 error（Git 已产生真实合并，绝不回滚，由重放对账补状态）。
+func (e *Engine) completeManualMerge(st *RunState, pkg *PackageState, req PublicationRequest, mergeSHA string, closedSteps []*Step, actionID string) (warnings []string, err error) {
+	if mergeSHA == "" || !isHexGitOID(mergeSHA) {
+		return nil, fmt.Errorf("completeManualMerge 需要真实 merge commit OID，实际 %q", mergeSHA)
+	}
+	oldAutoReason := pkg.AutoBlockedReason
+	reviewPassed := pkg.ReviewPassed
+	pkg.MergeCommit = mergeSHA
+	pkg.Status = PkgPublished
+	pkg.AutoBlockedReason = ""
+	if pkg.PendingManualOnly || !reviewPassed {
+		// 人工接管不是自动通过：ReviewPassed 严格保持 false，ApprovedSHA 不冒充自动批准。
+		pkg.ReviewPassed = false
+		pkg.ApprovedSHA = ""
+		pkg.Reason = "人工复核接管（ManualOnly，不计入自动审查通过）；已由人工确认合入 mission: " + mergeSHA
+	} else {
+		pkg.Reason = "审查通过（NormalizedVerdict=pass）；已由人工确认合入 mission: " + mergeSHA
+	}
+	if oldAutoReason != "" && st.NeedsHuman && st.Reason == oldAutoReason {
+		st.NeedsHuman = false
+		st.Reason = ""
+	}
+	if evErr := e.appendPublishedMergeEventOnce(st, pkg, actionID, req.CandidateSHA, mergeSHA, MergeModeManual, req.Actor, req.Reason); evErr != nil {
+		warnings = append(warnings, "合并已写入 Git，但发布审计事件未落盘: "+evErr.Error())
+	}
+	if perr := e.persistRun(st.ID); perr != nil {
+		return warnings, perr
+	}
+	for _, s := range closedSteps {
+		e.tryReleaseScope(st, s)
+	}
+	if feedErr := e.feedMergePublished(st, pkg, mergeSHA, req.CandidateSHA, true); feedErr != nil {
+		warnings = append(warnings, feedOutcomeWarning(feedErr))
+	}
+	return warnings, nil
 }
 
 // autoAuditFileName 与 worktree.intentFilePath 使用同一安全字符映射，定位本动作的 publication 审计文件。
@@ -1920,6 +2093,10 @@ func (e *Engine) invalidateReviewCandidateForNewHead(st *RunState, pkg *PackageS
 	pkg.ReviewCandidateSHA = ""
 	pkg.LastIssues = nil
 	pkg.ReviewPassed = false
+	// 旧候选的待验收摘要不再代表新 HEAD：清掉 Engine pending 绑定，旧 pending 文件/动作不可再授权合并。
+	pkg.PendingDigest = ""
+	pkg.PendingCandidateSHA = ""
+	pkg.PendingManualOnly = false
 	if e.reviewGates != nil {
 		delete(e.reviewGates, reviewGateKey(st.ID, pkg.ID))
 	}
@@ -2094,6 +2271,14 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.ApprovedSHA = ""
 		pkg.ReviewPassed = false
 		pkg.ReviewMember = ""
+	}
+	if pkg.PendingCandidateSHA != "" && pkg.PendingCandidateSHA != cand {
+		// 已切换到新候选（且旧批准候选未已合入 mission）：旧 pending 摘要不得再挂在新候选/旧卡上，旧 digest 自然失效；
+		// 待验收文件仍留在审计目录，但 Engine pending 字段清空后 package.merge 不会接受它。
+		// 若旧批准候选已合入 mission，上方已先 fail 保留 pending 供 package.merge 对账，这里不会清掉证据。
+		pkg.PendingDigest = ""
+		pkg.PendingCandidateSHA = ""
+		pkg.PendingManualOnly = false
 	}
 	if candidateChanged {
 		// 候选已切换：旧候选的 blocker/未通过结论不得再被 review/approval 卡当作当前证据；

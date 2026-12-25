@@ -20,20 +20,24 @@ const (
 	CardKindQuestion = "question"
 	// CardKindReview 是审阅证据与分片进度的只读展示卡。
 	CardKindReview = "review"
-	// CardKindApproval 是 work=manual 下可人工复核候选的只读展示卡（P4a 不启用动作）。
+	// CardKindApproval 是 work=manual 下待人工复核候选卡；P4c-2 起可声明唯一 approve 动作（manual.approve）。
 	CardKindApproval = "approval"
-	// CardKindMerge 是 work=manual 下待确认/已发布合并的只读展示卡（P4a 不登记 pending）。
+	// CardKindMerge 是 work=manual 下待确认/已发布合并卡；P4c-1 起待验收 pending 可声明唯一 merge 动作（package.merge）。
 	CardKindMerge = "merge"
 	// CardKindAbandon 是等待停止证据/已放弃等待的展示卡。
 	CardKindAbandon = "abandon"
 )
 
-// 卡片动作名（P4b 冻结）：UI/workbench 按 Action + CommandKind 匹配，不解析 Label。
+// 卡片动作名（P4b/P4c 冻结）：UI/workbench 按 Action + CommandKind 匹配，不解析 Label。
 const (
 	// CardActionAnswer 是问题卡“提交回答”的动作名；CommandKind 为 CmdQuestionAnswer。
 	CardActionAnswer = "answer"
 	// CardActionAbandon 是放弃等待卡“放弃等待”的动作名；CommandKind 为 CmdAbandonStop（危险动作）。
 	CardActionAbandon = "abandon"
+	// CardActionApprove 是人工复核卡“人工复核放行”的动作名；CommandKind 为 CmdManualApprove（危险动作）。
+	CardActionApprove = "approve"
+	// CardActionMerge 是合并卡“确认合并”的动作名；CommandKind 为 CmdPackageMerge（危险动作）。
+	CardActionMerge = "merge"
 )
 
 // 问题请求状态：P4a 只产生 pending；新批次到来时旧 pending 标 superseded，不删除历史。
@@ -62,8 +66,8 @@ type Card struct {
 	Approval  *ApprovalCardData `json:"approval,omitempty"`
 	Merge     *MergeCardData    `json:"merge,omitempty"`
 	Abandon   *AbandonCardData  `json:"abandon,omitempty"`
-	// Actions 只声明当前切片真实有 handler 的动作：P4b 仅 pending 问题（answer）与等待停止（abandon）；
-	// review/approval/merge 在 P4c/P4d 前仍恒为空，绝不放 enabled 的占位动作。
+	// Actions 只声明当前切片真实有 handler 的动作：question=answer、abandon=abandon、approval=approve、
+	// merge=merge；review 仍恒为空（无 handler）。disabled 动作必须带真实 Reason，绝不放 enabled 的占位动作。
 	Actions []CardAction `json:"actions,omitempty"`
 }
 
@@ -254,10 +258,12 @@ func (e *Engine) buildRunCards(st *RunState, sess *SessionState) []Card {
 			cards = append(cards, c)
 		}
 		if manual {
-			if c, ok := buildApprovalCard(st, pkg, gate); ok {
+			// P4c 互斥：同包一旦发 merge 卡（passed/awaiting-acceptance/published/已登记 pending 的 needs-human，
+			// 含 merge 被 blocker/上下文缺失禁用的情形）就不再发 approval 卡；只有没有 merge 卡时才允许人工
+			// 复核放行（无 pending 的 reviewing/needs-human 缺片/过期/need-human 场景）。
+			if c, ok := buildMergeCard(st, pkg, gate); ok {
 				cards = append(cards, c)
-			}
-			if c, ok := buildMergeCard(st, pkg); ok {
+			} else if c, ok := buildApprovalCard(st, pkg, gate); ok {
 				cards = append(cards, c)
 			}
 		}
@@ -526,12 +532,12 @@ func reviewIssuesForCard(pkg *PackageState, gate GateProgress) []agent.Issue {
 	return cloneIssues(pkg.LastIssues)
 }
 
-func approvalBlockerBlocked(pkg *PackageState, gate GateProgress) bool {
-	// Gate 仍已知时只信当前 Gate 的失败/blocker 证据：旧候选残留的 LastIssues 不得误拒新候选。
-	if gate.Known {
-		return len(gate.FailedShards) > 0 || gate.Status == string(GateBlocked)
+// durableBlockerBlocked 报告 durable LastIssues 中是否仍有 blocker（唯一失败的 fail 语义由 blocker 承载）。
+// 它是人工放行/合并的安全判据：不能因为之后收到新 gate（incomplete/approved）或重启丢掉 gate 内存就被忽略。
+func durableBlockerBlocked(pkg *PackageState) bool {
+	if pkg == nil {
+		return false
 	}
-	// Gate 已丢失（重启/候选变化）时，durable LastIssues 的 blocker 是唯一可用的保守阻断证据。
 	for _, iss := range pkg.LastIssues {
 		if iss.Severity == "blocker" {
 			return true
@@ -540,30 +546,137 @@ func approvalBlockerBlocked(pkg *PackageState, gate GateProgress) bool {
 	return false
 }
 
+// approvalBlockerBlocked 是人工放行/合并的唯一 blocker 判据：当前已知 gate 的 FailedShards/GateBlocked
+// **或** durable LastIssues 仍有 blocker 都阻断。review 卡展示仍可用 reviewIssuesForCard（只按当前 gate 展示
+// issues），但展示策略不得削弱本安全判据：known/incomplete 新 gate 不能掩盖同候选遗留的 durable blocker。
+func approvalBlockerBlocked(pkg *PackageState, gate GateProgress) bool {
+	if gate.Known && (len(gate.FailedShards) > 0 || gate.Status == string(GateBlocked)) {
+		return true
+	}
+	return durableBlockerBlocked(pkg)
+}
+
+// approvalActionClaim 是 manual.approve 的唯一共享判据（卡片 claims 与 cmdManualApprove 共用）：只依据本地已知状态
+// （durable PackageState + 当前 gate 进度，不执行 Git）。Enabled=true 只表示本地前提满足、可尝试提交；真实 Git/
+// 所有权/写域/审计仍由 handler 完整重验。handler 先检查同一判据再重验真实 Git，故不会出现 enabled 但必拒。
+func approvalActionClaim(st *RunState, pkg *PackageState, gate GateProgress) (bool, string) {
+	if pkg == nil {
+		return false, "工作包状态缺失，不能人工复核放行"
+	}
+	switch pkg.Status {
+	case PkgReviewing, PkgNeedsHuman:
+	case PkgAwaitingAcceptance:
+		return false, "该候选已登记待验收候选（awaiting-acceptance），请通过 package.merge 确认合并，不再重复人工复核放行"
+	case PkgPassed:
+		return false, "审查已通过（passed），请通过 package.merge 确认合并，不再需要人工复核放行"
+	case PkgPublished:
+		return false, "工作包已发布，不再需要人工复核放行"
+	case PkgDone:
+		return false, "工作包已结束（done），不再需要人工复核放行"
+	default:
+		return false, fmt.Sprintf("当前状态 %q 不可人工复核放行（仅 reviewing/needs-human 可）", pkg.Status)
+	}
+	if pkg.ReviewCandidateSHA == "" {
+		return false, "没有经真实分片提交核验的候选 ReviewCandidateSHA，不能凭当前 HEAD 授权人工放行"
+	}
+	if pkg.ReviewPassed {
+		return false, "已审查通过（ReviewPassed=true），人工放行只用于未通过候选；请通过 package.merge 确认合并"
+	}
+	if approvalBlockerBlocked(pkg, gate) {
+		return false, "存在 blocker/失败分片（当前 gate 失败证据或 durable LastIssues blocker），人工放行不能覆盖（请先打回/修复后重审）"
+	}
+	if why := missionContextMissing(st); why != "" {
+		return false, why + "：无法核验候选/审计基点/写域，人工放行不可用"
+	}
+	if pkg.PendingDigest != "" && pkg.PendingCandidateSHA == pkg.ReviewCandidateSHA {
+		return false, "该候选已登记待验收（pending），请通过 package.merge 确认合并；未决/冲突时先处理阻塞再重试合并，不重复人工接管"
+	}
+	if gate.Known && gate.Complete && gate.Approved {
+		return false, "已有完整通过的真实分片裁定（gate complete/approved），应通过 package.merge 确认合并，不能以人工证据替代自动通过"
+	}
+	return true, ""
+}
+
+// mergeActionClaim 是 package.merge 的唯一共享本地判据（卡片 claims 与 cmdPackageMerge 共用）：只读 durable
+// PackageState + 当前 gate 的失败/blocker 证据，不执行 Git、不读 pending 文件。Enabled=true 表示本地已知前提满足、
+// 可尝试提交；handler 还会严格核对 payload 精确 SHA/digest、pending 文件/摘要一致、冻结 work=manual、真实 Git
+// 祖先/对账、闭合写域与未决屏障，任何一项不满足都拒绝或 needs-human，绝不 enabled 后空操作。
+// blocker（当前失败分片/GateBlocked 或 durable LastIssues blocker）与本地已知 mission 上下文缺失均恒禁用。
+func mergeActionClaim(st *RunState, pkg *PackageState, gate GateProgress) (bool, string) {
+	if pkg == nil {
+		return false, "工作包状态缺失，不能确认合并"
+	}
+	if pkg.Status == PkgPublished {
+		return false, "工作包已发布（只读），拒绝重复合并"
+	}
+	// mission 上下文缺失是本地已知的硬前提：即使尚未登记 pending 也应如实说明根因（与 gated pass 登记失败原因一致）。
+	if why := missionContextMissing(st); why != "" {
+		return false, why + "：不能确认合并（MissionDir/BaseOID/Repo/MissionRef 未就绪或已丢失）"
+	}
+	// blocker 是最高优先级安全判据：只要当前 gate 失败证据或 durable LastIssues blocker 仍在，无论 pending/状态
+	// 是否一致都先以真实 blocker 原因禁用（防止其它一致性拒绝掩盖 blocker，或 blocker 后 gate 重建被忽略）。
+	if approvalBlockerBlocked(pkg, gate) {
+		return false, "存在 blocker/失败分片（当前 gate 失败证据或 durable LastIssues blocker），人工确认合并不能覆盖；请先打回/修复后重审或重新收齐通过"
+	}
+	if pkg.PendingDigest == "" || pkg.PendingCandidateSHA == "" {
+		return false, "尚未登记待验收候选，不可合并；需经真实分片闸门通过或 manual.approve 登记 durable pending"
+	}
+	switch pkg.Status {
+	case PkgPassed, PkgAwaitingAcceptance, PkgNeedsHuman:
+	default:
+		return false, fmt.Sprintf("当前状态 %q 不可人工确认合并（仅已登记 pending 的 passed/awaiting-acceptance/needs-human 可）", pkg.Status)
+	}
+	if pkg.PendingManualOnly {
+		if pkg.ReviewPassed {
+			return false, "人工待验收候选不应标为自动审查通过（ReviewPassed=true 状态不一致），拒绝合并"
+		}
+		if pkg.Status == PkgPassed {
+			return false, "ManualOnly 候选应处于 awaiting-acceptance 或 needs-human（当前 passed 不一致），拒绝合并"
+		}
+	} else {
+		if !pkg.ReviewPassed {
+			return false, "待验收候选缺少真实审查通过记录（ReviewPassed=false），拒绝自动合并"
+		}
+		if pkg.ApprovedSHA == "" || pkg.ApprovedSHA != pkg.PendingCandidateSHA {
+			return false, "ApprovedSHA 与已登记待验收候选不一致（或为空），拒绝合并"
+		}
+	}
+	return true, ""
+}
+
 func buildApprovalCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, bool) {
 	if pkg.ReviewCandidateSHA == "" {
 		return Card{}, false
 	}
 	switch pkg.Status {
-	case PkgPassed, PkgPublished, PkgDone:
+	case PkgPassed, PkgAwaitingAcceptance, PkgPublished, PkgDone:
 		return Card{}, false
 	}
 	// 已有完整通过的真实裁定就不应再要求人工接管；此时（若状态为 passed）由 merge 卡只读展示。
 	if gate.Known && gate.Complete {
 		return Card{}, false
 	}
+	enabled, claimReason := approvalActionClaim(st, pkg, gate)
 	blocked := approvalBlockerBlocked(pkg, gate)
 	title := "待人工复核"
-	summary := fmt.Sprintf("工作包 %s 尚未完整通过审查，候选 %s 可供人工复核（当前只读）", pkg.ID, shortSHA(pkg.ReviewCandidateSHA))
+	summary := fmt.Sprintf("工作包 %s 尚未完整通过审查，候选 %s 可供人工复核接管（manual.approve 仅登记人工复核证据与 ManualOnly 待验收候选，不等同自动审查通过、不合并）", pkg.ID, shortSHA(pkg.ReviewCandidateSHA))
 	if blocked {
-		summary = fmt.Sprintf("工作包 %s 存在未通过/blocker 证据，候选 %s 不允许直接人工放行（当前只读）", pkg.ID, shortSHA(pkg.ReviewCandidateSHA))
+		summary = fmt.Sprintf("工作包 %s 存在未通过/blocker 证据，候选 %s 不允许人工放行（需先打回/修复后重审）", pkg.ID, shortSHA(pkg.ReviewCandidateSHA))
 	}
-	reason := "P4c 尚未接线：人工复核放行（manual.approve）未实现，当前只读，不提供可执行动作"
+	var parts []string
+	if !enabled {
+		parts = append(parts, claimReason)
+	}
 	if blocked {
-		reason += "；gate 或 LastIssues 存在 blocker/失败分片，人工放行亦不允许覆盖"
+		parts = append(parts, "gate 或 LastIssues 存在 blocker/失败分片，人工放行不允许覆盖")
 	}
 	if !gate.Known {
-		reason += "；本进程无该候选的真实分片裁定，GateComplete/GatePass 按未知为 false"
+		parts = append(parts, "本进程无该候选的真实分片裁定，GateComplete/GatePass 按未知为 false")
+	}
+	reason := strings.Join(parts, "；")
+	actionReason := ""
+	if !enabled {
+		actionReason = claimReason
 	}
 	card := Card{
 		ID:        "card-approval-" + st.ID + "-" + pkg.ID + "-" + pkg.ReviewCandidateSHA,
@@ -580,32 +693,58 @@ func buildApprovalCard(st *RunState, pkg *PackageState, gate GateProgress) (Card
 			CandidateSHA:     pkg.ReviewCandidateSHA,
 			GateComplete:     gate.Known && gate.Complete,
 			GatePass:         gate.Known && gate.Complete && gate.Approved,
-			ManualOnly:       false,
+			ManualOnly:       pkg.PendingManualOnly && pkg.PendingCandidateSHA == pkg.ReviewCandidateSHA,
 			EvidenceRequired: !(gate.Known && gate.Complete && gate.Approved),
 			BlockerBlocked:   blocked,
 		},
+		Actions: []CardAction{{
+			Action: CardActionApprove, Label: "人工复核放行", CommandKind: CmdManualApprove,
+			Enabled: enabled, Reason: actionReason, Dangerous: true,
+		}},
 	}
 	return card, true
 }
 
-func buildMergeCard(st *RunState, pkg *PackageState) (Card, bool) {
-	if pkg.Status != PkgPassed && pkg.Status != PkgPublished {
+func buildMergeCard(st *RunState, pkg *PackageState, gate GateProgress) (Card, bool) {
+	registered := pkg.PendingDigest != "" && pkg.PendingCandidateSHA != ""
+	switch pkg.Status {
+	case PkgPassed, PkgAwaitingAcceptance, PkgPublished:
+	case PkgNeedsHuman:
+		// 只有已登记 pending 的 needs-human（冲突/未决后保留 pending 重试）才发 merge 卡。
+		if !registered {
+			return Card{}, false
+		}
+	default:
 		return Card{}, false
 	}
 	published := pkg.Status == PkgPublished
-	candidate := pkg.ApprovedSHA
+	candidate := pkg.PendingCandidateSHA
+	if candidate == "" {
+		candidate = pkg.ApprovedSHA
+	}
+	enabled, claimReason := mergeActionClaim(st, pkg, gate)
 	title := "待确认合并"
 	summary := fmt.Sprintf("工作包 %s 审查通过（work=manual），等待用户确认合并", pkg.ID)
-	reason := "尚未登记待验收候选（P4c 接线）；当前只读展示，不可合并"
+	if registered {
+		summary = fmt.Sprintf("工作包 %s 已登记待验收候选 %s（ManualOnly=%v，work=manual），等待用户确认精确候选合并", pkg.ID, shortSHA(candidate), pkg.PendingManualOnly)
+	}
+	reason := ""
 	if published {
 		title = "已发布（只读）"
-		summary = fmt.Sprintf("工作包 %s 已发布（work=manual）", pkg.ID)
-		reason = ""
+		summary = fmt.Sprintf("工作包 %s 已发布（work=manual）：mergeCommit %s", pkg.ID, pkg.MergeCommit)
 		if pkg.MergeCommit == "" {
 			reason = "状态为 published，但没有 MergeCommit 记录（旧 package.publish 只做状态确认）；不能据此确认存在真实 Git 合并提交"
+		} else {
+			reason = "已发布（只读）：不再提供可执行的合并动作，拒绝重复合并"
 		}
-	} else if candidate == "" {
-		reason += "；未记录 ApprovedSHA，无法绑定精确候选"
+	} else if !enabled {
+		reason = claimReason
+	} else if pkg.Status == PkgNeedsHuman {
+		reason = pkg.Reason
+	}
+	actionReason := ""
+	if !enabled {
+		actionReason = claimReason
 	}
 	card := Card{
 		ID:        "card-merge-" + st.ID + "-" + pkg.ID + "-" + cardSHAKey(candidate),
@@ -620,13 +759,17 @@ func buildMergeCard(st *RunState, pkg *PackageState) (Card, bool) {
 		Merge: &MergeCardData{
 			PackageID:      pkg.ID,
 			CandidateSHA:   candidate,
-			ExpectedDigest: "",
-			Pending:        false,
-			ManualOnly:     false,
+			ExpectedDigest: pkg.PendingDigest,
+			Pending:        registered,
+			ManualOnly:     pkg.PendingManualOnly,
 			MergeCommit:    pkg.MergeCommit,
 			Published:      published,
 			WorkMode:       MergeModeManual,
 		},
+		Actions: []CardAction{{
+			Action: CardActionMerge, Label: "确认合并", CommandKind: CmdPackageMerge,
+			Enabled: enabled, Reason: actionReason, Dangerous: true,
+		}},
 	}
 	return card, true
 }

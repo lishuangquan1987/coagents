@@ -138,30 +138,52 @@ func cardIDs(cards []Card) []string {
 	return out
 }
 
-// assertCardsClaimsP4b 固化 P4b 的卡片 claims 承诺：
+// assertCardsClaimsP4b 固化 P4b/P4c 的卡片 claims 承诺（保留函数名以最小化调用点改动）：
 //   - question：只有 pending 才声明 answer 动作；可答 ⇔ CanAnswer=true 且唯一 answer 动作 enabled；
 //     pending 不可答 → CanAnswer=false + AnswerReason 非空 + 唯一 disabled answer 动作（Reason 一致）；
 //     answered/superseded → CanAnswer=false + AnswerReason 非空 + Actions 为空，绝不提供再次回答入口。
 //   - abandon：只有真实取消且墓碑仍 cancelling、未放弃、停止未证实的等待步骤才 enabled（危险动作）；
 //     其余一律 disabled + 真实 Reason；已 Abandoned/StopProven 绝不 enabled。
-//   - review/approval/merge 尚未接线（P4c/P4d）：Actions 必须为空；绝不启用未实现动作。
+//   - review 仍恒无 action（只读）；approval 唯一危险 approve（manual.approve）；merge 唯一危险 merge（package.merge）。
+//     enabled 动作必须无 Reason，disabled 动作必须有真实 Reason；已发布/无 pending/blocker/完整通过等绝不 enabled。
 func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 	t.Helper()
+	manualCardsByPkg := map[string]map[string]bool{}
+	markManualCard := func(c Card) {
+		if c.PackageID == "" {
+			return
+		}
+		if manualCardsByPkg[c.PackageID] == nil {
+			manualCardsByPkg[c.PackageID] = map[string]bool{}
+		}
+		manualCardsByPkg[c.PackageID][c.Kind] = true
+		if manualCardsByPkg[c.PackageID][CardKindApproval] && manualCardsByPkg[c.PackageID][CardKindMerge] {
+			t.Fatalf("P4c 互斥违例：包 %s 同时发 approval 与 merge 卡", c.PackageID)
+		}
+	}
 	for _, c := range cards {
 		for _, a := range c.Actions {
 			switch a.Action {
 			case CardActionAnswer, CardActionAbandon:
+			case CardActionApprove:
+				if a.CommandKind != CmdManualApprove || a.Label != "人工复核放行" || !a.Dangerous {
+					t.Fatalf("P4c approval 动作必须是 dangerous 的 manual.approve/「人工复核放行」: %+v", a)
+				}
+			case CardActionMerge:
+				if a.CommandKind != CmdPackageMerge || a.Label != "确认合并" || !a.Dangerous {
+					t.Fatalf("P4c merge 动作必须是 dangerous 的 package.merge/「确认合并」: %+v", a)
+				}
 			default:
-				t.Fatalf("P4b 卡片 %s 声明了未接线动作 %q: %+v", c.ID, a.Action, a)
+				t.Fatalf("P4b/P4c 卡片 %s 声明了未知/未接线动作 %q: %+v", c.ID, a.Action, a)
 			}
 			if a.CommandKind == "" || a.Label == "" {
-				t.Fatalf("P4b 卡片 %s 的动作 %q 缺少 CommandKind/Label: %+v", c.ID, a.Action, a)
+				t.Fatalf("P4b/P4c 卡片 %s 的动作 %q 缺少 CommandKind/Label: %+v", c.ID, a.Action, a)
 			}
 			if !a.Enabled && strings.TrimSpace(a.Reason) == "" {
-				t.Fatalf("P4b 卡片 %s 的禁用动作 %q 缺少真实 Reason: %+v", c.ID, a.Action, a)
+				t.Fatalf("P4b/P4c 卡片 %s 的禁用动作 %q 缺少真实 Reason: %+v", c.ID, a.Action, a)
 			}
 			if a.Enabled && a.Reason != "" {
-				t.Fatalf("P4b 卡片 %s 的 enabled 动作 %q 不应带 Reason: %+v", c.ID, a.Action, a)
+				t.Fatalf("P4b/P4c 卡片 %s 的 enabled 动作 %q 不应带 Reason: %+v", c.ID, a.Action, a)
 			}
 		}
 		switch c.Kind {
@@ -229,9 +251,63 @@ func assertCardsClaimsP4b(t *testing.T, cards []Card) {
 					t.Fatalf("disabled abandon 卡 %s 应声明一个 disabled abandon 动作: %+v", c.ID, c.Actions)
 				}
 			}
-		case CardKindReview, CardKindApproval, CardKindMerge:
+		case CardKindReview:
 			if len(c.Actions) != 0 {
-				t.Fatalf("P4b 尚未接线 %s 卡 %s 的动作，必须为空: %+v", c.Kind, c.ID, c.Actions)
+				t.Fatalf("review 卡 %s 只读，不得声明任何动作: %+v", c.ID, c.Actions)
+			}
+		case CardKindApproval:
+			markManualCard(c)
+			if c.Approval == nil {
+				t.Fatalf("approval 卡 %s 缺少 Approval 详情", c.ID)
+			}
+			if c.Status == PkgAwaitingAcceptance {
+				t.Fatalf("awaiting-acceptance 包 %s 不得再发 approval 卡（已登记 pending，走 merge）", c.ID)
+			}
+			if len(c.Actions) != 1 || c.Actions[0].Action != CardActionApprove || c.Actions[0].CommandKind != CmdManualApprove || !c.Actions[0].Dangerous || c.Actions[0].Label != "人工复核放行" {
+				t.Fatalf("approval 卡 %s 必须恰好声明一个 dangerous 的 approve/manual.approve 动作: %+v", c.ID, c.Actions)
+			}
+			a := c.Actions[0]
+			if a.Enabled {
+				if c.Approval.GateComplete && c.Approval.GatePass {
+					t.Fatalf("已有完整通过 gate 的 approval 卡 %s 不得 enable approve: %+v", c.ID, c.Approval)
+				}
+				if c.Approval.BlockerBlocked {
+					t.Fatalf("blocker 阻断的 approval 卡 %s 不得 enable approve: %+v", c.ID, c.Approval)
+				}
+				if c.Status != PkgReviewing && c.Status != PkgNeedsHuman {
+					t.Fatalf("approval 卡 %s 仅在 reviewing/needs-human 可 enable approve: status=%s", c.ID, c.Status)
+				}
+			}
+		case CardKindMerge:
+			markManualCard(c)
+			if c.Merge == nil {
+				t.Fatalf("merge 卡 %s 缺少 Merge 详情", c.ID)
+			}
+			if len(c.Actions) != 1 || c.Actions[0].Action != CardActionMerge || c.Actions[0].CommandKind != CmdPackageMerge || !c.Actions[0].Dangerous || c.Actions[0].Label != "确认合并" {
+				t.Fatalf("merge 卡 %s 必须恰好声明一个 dangerous 的 merge/package.merge 动作: %+v", c.ID, c.Actions)
+			}
+			a := c.Actions[0]
+			if c.Merge.Pending && c.Merge.ExpectedDigest == "" {
+				t.Fatalf("merge 卡 %s 声明 Pending=true 但 ExpectedDigest 为空: %+v", c.ID, c.Merge)
+			}
+			if !c.Merge.Pending && (c.Merge.ExpectedDigest != "" || c.Merge.ManualOnly) {
+				t.Fatalf("merge 卡 %s 未登记 pending 却带摘要: %+v", c.ID, c.Merge)
+			}
+			if a.Enabled {
+				if !c.Merge.Pending || c.Merge.CandidateSHA == "" || c.Merge.WorkMode != MergeModeManual {
+					t.Fatalf("merge 卡 %s enable merge 必须已登记 pending 且绑定候选/work=manual: %+v", c.ID, c.Merge)
+				}
+				if c.Merge.Published || c.Status == PkgPublished {
+					t.Fatalf("已发布 merge 卡 %s 不得 enable merge: %+v", c.ID, c.Merge)
+				}
+				switch c.Status {
+				case PkgPassed, PkgAwaitingAcceptance, PkgNeedsHuman:
+				default:
+					t.Fatalf("merge 卡 %s 仅在 passed/awaiting-acceptance/needs-human 可 enable merge: status=%s", c.ID, c.Status)
+				}
+			}
+			if c.Merge.Published && c.Merge.MergeCommit == "" && strings.TrimSpace(a.Reason) == "" {
+				t.Fatalf("已发布但无 MergeCommit 的 merge 卡 %s 必须给出真实原因: %+v", c.ID, c)
 			}
 		default:
 			if len(c.Actions) != 0 {
@@ -642,7 +718,7 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	if gate.Reason == "" || !strings.Contains(gate.Reason, "未收齐") {
 		t.Fatalf("缺片原因应明确: %q", gate.Reason)
 	}
-	// 缺片 + work=manual + 已验证候选：有 approval 卡（只读）但绝无 merge 卡，也没有任何 enabled action。
+	// 缺片 + work=manual + 已验证候选：approval 卡可人工复核放行（唯一 approve 动作），但绝无 merge 卡。
 	approval, ok := cardByKind(p.Cards, CardKindApproval)
 	if !ok || approval.Approval == nil {
 		t.Fatalf("缺片 candidate 应展示只读 approval 卡: %v", cardIDs(p.Cards))
@@ -652,6 +728,9 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	}
 	if approval.Approval.GateComplete || approval.Approval.GatePass || !approval.Approval.EvidenceRequired || approval.Approval.BlockerBlocked {
 		t.Fatalf("缺片时 approval 的 gate 布尔必须保守: %+v", approval.Approval)
+	}
+	if len(approval.Actions) != 1 || approval.Actions[0].Action != CardActionApprove || !approval.Actions[0].Enabled {
+		t.Fatalf("缺片/无 blocker 的 approval 卡应提供唯一 enabled 的 approve 动作: %+v", approval.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindMerge); ok {
 		t.Fatalf("缺片/passed 前不得出现 merge 卡: %v", cardIDs(p.Cards))
@@ -664,7 +743,8 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	}
 	p = e.Projection()
 	pkg = pkgFromProj(p, runID, "WP-1")
-	if !pkg.ReviewPassed || pkg.Status != PkgPassed || pkg.ApprovedSHA != cand || pkg.ReviewCandidateSHA != cand || pkg.ReviewMember != "reviewer.main" {
+	if !pkg.ReviewPassed || pkg.Status != PkgPassed || pkg.ApprovedSHA != cand || pkg.ReviewCandidateSHA != cand || pkg.ReviewMember != "reviewer.main" ||
+		pkg.PendingDigest == "" || pkg.PendingCandidateSHA != cand || pkg.PendingManualOnly {
 		t.Fatalf("全 pass 后 durable 字段应如实: %+v", pkg)
 	}
 	review, ok = cardByKind(p.Cards, CardKindReview)
@@ -697,12 +777,13 @@ func TestCardsReviewProgressNeverClaimsCompleteWithoutGate(t *testing.T) {
 	if merge.ID != "card-merge-"+runID+"-WP-1-"+cand || merge.Merge.CandidateSHA != cand {
 		t.Fatalf("merge 卡应绑定已批准候选: %+v", merge.Merge)
 	}
-	if merge.Merge.Pending || merge.Merge.ExpectedDigest != "" || merge.Merge.Published || merge.Merge.ManualOnly ||
+	if !merge.Merge.Pending || merge.Merge.ExpectedDigest != pkg.PendingDigest || merge.Merge.ExpectedDigest == "" ||
+		merge.Merge.Published || merge.Merge.ManualOnly ||
 		merge.Merge.WorkMode != MergeModeManual || merge.Merge.MergeCommit != "" {
-		t.Fatalf("P4a 未登记 pending，merge 卡字段必须保真为未登记/未发布: %+v", merge.Merge)
+		t.Fatalf("P4c 全 pass 后 merge 卡必须如实为已登记 pending/未发布: %+v", merge.Merge)
 	}
-	if !strings.Contains(merge.Reason, "尚未登记待验收候选") || !strings.Contains(merge.Reason, "P4c") || !strings.Contains(merge.Reason, "不可合并") {
-		t.Fatalf("P4a merge 卡必须写明未登记/不可合并的真实原因: %q", merge.Reason)
+	if len(merge.Actions) != 1 || merge.Actions[0].Action != CardActionMerge || merge.Actions[0].CommandKind != CmdPackageMerge || !merge.Actions[0].Enabled {
+		t.Fatalf("已登记 pending 的 merge 卡应提供唯一 enabled 的 merge 动作: %+v", merge.Actions)
 	}
 	if merge.Status != PkgPassed {
 		t.Fatalf("merge 卡状态应来自真实 pkg.Status=passed: %q", merge.Status)
@@ -810,8 +891,11 @@ func TestCardsGateProgressUnknownAfterRestart(t *testing.T) {
 	}
 	assertNoGateFakeCompleteText(t, p.Cards)
 	merge, ok := cardByKind(p.Cards, CardKindMerge)
-	if !ok || merge.Merge == nil || merge.Merge.Pending || merge.Merge.ExpectedDigest != "" || merge.Reason == "" {
-		t.Fatalf("重启后 merge 卡仍应如实为未登记只读: %+v", merge)
+	if !ok || merge.Merge == nil || !merge.Merge.Pending || merge.Merge.ExpectedDigest == "" || merge.Merge.ExpectedDigest != pkg.PendingDigest {
+		t.Fatalf("重启后 merge 卡应凭 durable pending 摘要可合并（不依赖 gate 内存）: %+v", merge)
+	}
+	if len(merge.Actions) != 1 || merge.Actions[0].Action != CardActionMerge || !merge.Actions[0].Enabled {
+		t.Fatalf("重启后已登记 pending 的 merge 卡应唯一 enabled（Gate.Known=false 不阻止凭 pending 合并）: %+v", merge.Actions)
 	}
 	if _, ok := cardByKind(p.Cards, CardKindApproval); ok {
 		t.Fatalf("passed 包不得同时发 approval: %v", cardIDs(p.Cards))
@@ -1357,8 +1441,11 @@ func TestCardsGateKnownRequiresCandidateAndCurrentConfig(t *testing.T) {
 		t.Fatalf("Known=true 的 Summary 应是当前 durable 摘要且不带历史前缀: %q", card.Summary)
 	}
 	approval, ok := cardByKind(e.buildCards(), CardKindApproval)
-	if !ok || approval.Approval == nil || approval.Approval.BlockerBlocked {
-		t.Fatalf("Gate Known 且未 blocked 时不得因旧 LastIssues blocker 置 BlockerBlocked: %+v", approval.Approval)
+	if !ok || approval.Approval == nil || !approval.Approval.BlockerBlocked {
+		t.Fatalf("durable LastIssues blocker 在 Gate Known/incomplete 下也必须 BlockerBlocked=true（新 gate 不得掩盖 blocker）: %+v", approval.Approval)
+	}
+	if len(approval.Actions) != 1 || approval.Actions[0].Enabled || !strings.Contains(approval.Actions[0].Reason, "blocker") {
+		t.Fatalf("durable blocker 下 approve 动作必须 disabled + 真实 blocker 原因: %+v", approval.Actions)
 	}
 
 	// 候选不一致（旧闸门不得给新候选背书）→ Known=false、Shards 空、Reason 指向候选。
@@ -1764,8 +1851,8 @@ func TestCardsReviewDoesNotCarryOldIssuesToNewCandidate(t *testing.T) {
 		t.Fatalf("c2 全 pass 后 approval 应与 merge 互斥: %v", cardIDs(p.Cards))
 	}
 	merge, ok := cardByKind(p.Cards, CardKindMerge)
-	if !ok || merge.Merge == nil || merge.Merge.CandidateSHA != c2 || merge.Merge.Pending {
-		t.Fatalf("c2 全 pass 后应只绑 c2 的只读 merge 卡: %+v", merge.Merge)
+	if !ok || merge.Merge == nil || merge.Merge.CandidateSHA != c2 || !merge.Merge.Pending || merge.Merge.ExpectedDigest != pkg.PendingDigest {
+		t.Fatalf("c2 全 pass 后应只绑 c2 且 pending 已登记的 merge 卡: %+v", merge.Merge)
 	}
 	assertCardsClaimsP4b(t, p.Cards)
 
@@ -1806,8 +1893,9 @@ func TestCardsReviewDoesNotCarryOldIssuesToNewCandidate(t *testing.T) {
 	if _, ok := cardByKind(p2.Cards, CardKindApproval); ok {
 		t.Fatalf("重开后 passed 包不得发 approval: %v", cardIDs(p2.Cards))
 	}
-	if _, ok := cardByKind(p2.Cards, CardKindMerge); !ok {
-		t.Fatalf("重开后 manual passed 应保留只读 merge 卡: %v", cardIDs(p2.Cards))
+	mergeP2, ok := cardByKind(p2.Cards, CardKindMerge)
+	if !ok || mergeP2.Merge == nil || !mergeP2.Merge.Pending || mergeP2.Merge.CandidateSHA != c2 || mergeP2.Merge.ExpectedDigest == "" {
+		t.Fatalf("重开后 manual passed 应保留 durable pending 的 merge 卡: %v", cardIDs(p2.Cards))
 	}
 	assertCardsClaimsP4b(t, p2.Cards)
 	if calls != 0 {
@@ -1977,9 +2065,10 @@ func TestCardsGateInitFailureDoesNotEmitReviewResultCard(t *testing.T) {
 	}
 }
 
-// TestCardsReviewIssueDefenseFollowsCurrentGate 直接固化卡片层防御：
-// Gate 已知且非 blocked 时旧 LastIssues（即使含 blocker）不得进入 Review.Issues 或 approval.BlockerBlocked；
-// GateBlocked 当前失败证据可用；Gate 未知时 durable LastIssues 只作为保守历史证据。
+// TestCardsReviewIssueDefenseFollowsCurrentGate 直接固化卡片层防御（P4c 起展示与安全判据分离）：
+//   - 展示：Gate 已知且非 blocked 时旧 LastIssues 不进入 Review.Issues；GateBlocked/未知时作为历史/当前证据展示。
+//   - 安全：durable LastIssues blocker 恒阻断 approval/merge（Known=true 的 incomplete/approved/need-human
+//     新裁定不得掩盖它）；Known 的 FailedShards/GateBlocked 也独立阻断；无 blocker 的已知非 blocked gate 不误拦。
 func TestCardsReviewIssueDefenseFollowsCurrentGate(t *testing.T) {
 	oldBlocker := []agent.Issue{{ID: "B-OLD", Severity: "blocker", Title: "旧候选 blocker"}}
 	for _, status := range []string{string(GateApproved), string(GateIncomplete), string(GateNeedHuman)} {
@@ -1987,8 +2076,11 @@ func TestCardsReviewIssueDefenseFollowsCurrentGate(t *testing.T) {
 		if got := reviewIssuesForCard(&PackageState{LastIssues: oldBlocker}, gate); len(got) != 0 {
 			t.Fatalf("Known 且 %s 时不得把旧 LastIssues 当当前 issues: %+v", status, got)
 		}
-		if approvalBlockerBlocked(&PackageState{LastIssues: oldBlocker}, gate) {
-			t.Fatalf("Known 且 %s 时不得因旧 LastIssues blocker 置 BlockerBlocked", status)
+		if !approvalBlockerBlocked(&PackageState{LastIssues: oldBlocker}, gate) {
+			t.Fatalf("Known 且 %s 的新裁定不得掩盖 durable LastIssues blocker（approval/merge 必须仍阻断）", status)
+		}
+		if approvalBlockerBlocked(&PackageState{}, gate) {
+			t.Fatalf("无 blocker 的 Known 且 %s 非失败 gate 不得误拦 approval/merge", status)
 		}
 	}
 	blockedGate := GateProgress{Known: true, Status: string(GateBlocked), FailedShards: []string{"sh-1"}}
@@ -1997,6 +2089,10 @@ func TestCardsReviewIssueDefenseFollowsCurrentGate(t *testing.T) {
 	}
 	if !approvalBlockerBlocked(&PackageState{}, blockedGate) {
 		t.Fatal("Known 且 GateBlocked/FailedShards 时 approval 必须 BlockerBlocked=true")
+	}
+	failedOnly := GateProgress{Known: true, Status: string(GateIncomplete), FailedShards: []string{"sh-2"}}
+	if !approvalBlockerBlocked(&PackageState{}, failedOnly) {
+		t.Fatal("Known 且存在 FailedShards 时即使 status 非 blocked 也必须阻断")
 	}
 	unknownGate := GateProgress{Known: false, Status: "unknown"}
 	if got := reviewIssuesForCard(&PackageState{LastIssues: oldBlocker}, unknownGate); len(got) != 1 || got[0].ID != "B-OLD" {
