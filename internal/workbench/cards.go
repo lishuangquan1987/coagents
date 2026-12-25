@@ -38,10 +38,10 @@ func (b *Backend) M3Cards(sessionID string) ([]ui.CardView, error) {
 	return out, nil
 }
 
-// SubmitCardCommand 实现 ui.CardCommandSink：把 P4b/P4c 交互卡片命令转成一条 engine.Command 交给
-// 真实 Engine。白名单仅 questions.answer、stop.abandon（P4b）、manual.approve、package.merge（P4c）：
-// rework.retry/manual.rework/retry/rework/未知或空 Kind 一律返回包装 ErrCommandNotWired 的错误，
-// 不调用 Engine，也不改任何投影或本地状态（旧 Submit 的白名单同样不因 P4 扩张）。
+// SubmitCardCommand 实现 ui.CardCommandSink：把 P4b/P4c/P4d-1 交互卡片命令转成一条 engine.Command
+// 交给真实 Engine。白名单仅 questions.answer、stop.abandon（P4b）、manual.approve、package.merge（P4c）、
+// rework.retry（P4d-1 review retry）：manual.rework/retry/rework/未知或空 Kind 一律返回包装
+// ErrCommandNotWired 的错误，不调用 Engine，也不改任何投影或本地状态（旧 Submit 的白名单同样不因 P4 扩张）。
 //
 // 语义：
 //   - cmd.ID 是调用方确定的幂等键（actionID），为空时直接拒绝，绝不自动生成新 ID；
@@ -54,8 +54,9 @@ func (b *Backend) M3Cards(sessionID string) ([]ui.CardView, error) {
 //   - SessionID/RunID/Kind/Payload 原样透传（Engine 以 RunID 为权威，SessionID 由 controller 填当前会话）；
 //   - 与 P2 Submit 共用 b.submitMu 串行，且不持 b.mu 调用 Engine（避免锁序反转）；
 //   - ctx 只用于提交前/等锁后的取消检查；Engine.Submit 同步且不接受 ctx，提交后不回滚；
-//   - questions.answer/stop.abandon 经 submitEngineCommand 提交（仅对「缓存失败重复」换一次 attempt ID，
-//     同 P2 I1）；manual.approve/package.merge 是危险的真实 Git/人工放行动作，**禁用**该自动换 ID 重试，
+//   - questions.answer/stop.abandon/rework.retry 经 submitEngineCommand 提交（仅对「缓存失败重复」换一次
+//     attempt ID，同 P2 I1）：rework.retry 是非危险、可安全重放的快速重试命令，允许该兜底重试；
+//     manual.approve/package.merge 是危险的真实 Git/人工放行动作，**禁用**该自动换 ID 重试，
 //     只用原 actionID 调一次 b.eng.Submit，由 Engine 的 ledger/对账按原 ID 处理（绝不凭新 ID 重放）。
 //     再用 finishCommand 把 Accepted=false/err 如实返回：不把失败变成功、不吞错误；已接受命令的
 //     Warnings 记录到 lastWarning（成功且无告警时清空），并原样放进返回结果；
@@ -67,8 +68,9 @@ func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui
 	case engine.CmdAbandonStop:
 	case engine.CmdManualApprove:
 	case engine.CmdPackageMerge:
+	case engine.CmdRetryRework:
 	default:
-		return out, fmt.Errorf("%w: 卡片命令 kind=%q 尚未接线（P4c 仅支持 questions.answer/stop.abandon/manual.approve/package.merge）", ErrCommandNotWired, cmd.Kind)
+		return out, fmt.Errorf("%w: 卡片命令 kind=%q 尚未接线（已支持 questions.answer/stop.abandon/manual.approve/package.merge/rework.retry；manual.rework 等仍未接线）", ErrCommandNotWired, cmd.Kind)
 	}
 	if strings.TrimSpace(cmd.ID) == "" {
 		// 空/纯空白 ID 连可回执的命令身份都没有：返回零回执，不回显空白 ID，绝不自动生成。
@@ -98,9 +100,9 @@ func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui
 	// Engine 的 cmdAbandonStop 已严格按 RunID/StepID 绑定；workbench 仍在只读投影中预先核对 RunID 确实
 	// 存在作为纵深防御（避免把未知目标的命令送进 Engine；也保持回执前零副作用）。不存在则零回执拒绝
 	// （包装 engine.ErrNotFound，不冒充未接线）。空/空白 RunID 已在上方拒绝；questions.answer 由 Engine
-	// handler 严格按 RunID 绑定并自行以真实 Status/Reason 拒绝，故保持原样透传。manual.approve/
-	// package.merge 也由 Engine handler 严格按 RunID 与真实 Git/状态重验后以真实 Status/Reason 拒绝，
-	// 保持原样透传、不在此伪造任何预判。
+	// handler 严格按 RunID 绑定并自行以真实 Status/Reason 拒绝，故保持原样透传。rework.retry/
+	// manual.approve/package.merge 也由 Engine handler 严格按 RunID 与真实状态（manual 动作还含真实
+	// Git）重验后以真实 Status/Reason 拒绝，保持原样透传、不在此伪造任何预判。
 	if cmd.Kind == engine.CmdAbandonStop {
 		if _, ok := b.eng.Projection().Runs[cmd.RunID]; !ok {
 			return ui.CardCommandResult{}, fmt.Errorf("workbench: 卡片命令 kind=%q 的 RunID %q 不存在，未发送（拒绝回退活动 run）: %w", cmd.Kind, cmd.RunID, engine.ErrNotFound)
@@ -139,12 +141,15 @@ func (b *Backend) SubmitCardCommand(ctx context.Context, cmd ui.CardCommand) (ui
 }
 
 // cardCommandUsesCachedFailureRetry 报告某卡片命令是否允许复用 submitEngineCommand 的「已缓存失败结果
-// 重复时换一次新 attempt ID 重试」。questions.answer/stop.abandon 保持 P4b 语义允许；manual.approve/
-// package.merge 属危险动作，必须始终以调用方确定的同一 actionID 提交并由 Engine 按原 ID 对账/幂等，返回 false。
+// 重复时换一次新 attempt ID 重试」。**仅** manual.approve/package.merge 属危险动作返回 false（必须始终
+// 以调用方确定的同一 actionID 提交并由 Engine 按原 ID 对账/幂等）；questions.answer/stop.abandon（P4b）
+// 与 rework.retry（P4d-1 非危险、可安全重放）返回 true。
 func cardCommandUsesCachedFailureRetry(kind string) bool {
 	switch kind {
 	case engine.CmdManualApprove, engine.CmdPackageMerge:
 		return false
+	case engine.CmdQuestionAnswer, engine.CmdAbandonStop, engine.CmdRetryRework:
+		return true
 	default:
 		return true
 	}

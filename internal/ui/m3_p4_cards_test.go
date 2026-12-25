@@ -106,8 +106,9 @@ const (
 
 // m3P4CardsFixture 每次返回一份全新的五类卡（顺序故意不是 Engine 的固定种类顺序，用于验证保 provider 顺序）。
 // Actions/DraftAnswers 填了哨兵值，用于验证「只读事实文本」helper 不展示动作 label 或 provider 草稿：
-// P4c 下 merge→merge、approval→approve、abandon→abandon 的 Enabled 危险动作是合法交互（首次点击只打开
-// 确认，不直接发送）；question 的 CanAnswer=false 必须保持只读（可答语义见 m3_p4b_actions_test.go）。
+// merge→merge、approval→approve、abandon→abandon 的 Enabled 危险动作是合法交互（首次点击只打开确认，
+// 不直接发送）；review→retry 是 P4d-1 非危险直发动作（不进入确认）；question 的 CanAnswer=false 必须
+// 保持只读（可答语义见 m3_p4b_actions_test.go）。
 func m3P4CardsFixture() []CardView {
 	return []CardView{
 		{
@@ -178,6 +179,10 @@ func m3P4CardsFixture() []CardView {
 					},
 				},
 			},
+			Actions: []CardButton{{
+				Action: "retry", Label: m3P4ActionSentinel + "重试打回", CommandKind: "rework.retry",
+				Enabled: true, Dangerous: false,
+			}},
 		},
 		{
 			ID: "card-approval-run-1-pkg-c", Kind: CardKindApproval, SessionID: "s1", RunID: "run-1", PackageID: "pkg-c",
@@ -810,22 +815,26 @@ func TestM3CardsReadOnlyTextNeverClaimsUnprovenState(t *testing.T) {
 					t.Fatalf("卡片 %s 的只读文本不得包含 %q：\n%s", card.ID, banned, text)
 				}
 			}
-			// P4c 只渲染各卡型唯一白名单危险动作：merge→merge、approval→approve、abandon→abandon
-			//（首次点击只打开确认）；question/review 没有可渲染的卡片动作按钮。
+			// 各卡型只渲染唯一已接线动作：merge→merge、approval→approve、abandon→abandon（危险，首次
+			// 点击只打开确认）；review→retry（P4d-1 非危险直发）；question 没有可渲染的卡片动作按钮。
 			actions := m3CardRenderActions(card)
-			want := map[string]struct{ action, kind string }{
-				"card-merge-run-1-pkg-a":    {"merge", "package.merge"},
-				"card-approval-run-1-pkg-c": {"approve", "manual.approve"},
-				"card-abandon-run-1-step-w": {"abandon", "stop.abandon"},
+			want := map[string]struct {
+				action, kind string
+				dangerous    bool
+			}{
+				"card-merge-run-1-pkg-a":             {"merge", "package.merge", true},
+				"card-approval-run-1-pkg-c":          {"approve", "manual.approve", true},
+				"card-abandon-run-1-step-w":          {"abandon", "stop.abandon", true},
+				"card-review-run-1-pkg-b-incomplete": {"retry", "rework.retry", false},
 			}
 			if exp, ok := want[card.ID]; ok {
-				if len(actions) != 1 || actions[0].Action != exp.action || actions[0].CommandKind != exp.kind || !actions[0].Dangerous {
-					t.Fatalf("P4c 卡片 %s 应渲染唯一的需确认 %s 入口：%+v", card.ID, exp.action, actions)
+				if len(actions) != 1 || actions[0].Action != exp.action || actions[0].CommandKind != exp.kind || actions[0].Dangerous != exp.dangerous {
+					t.Fatalf("卡片 %s 应渲染唯一的 %s 入口（dangerous=%v）：%+v", card.ID, exp.action, exp.dangerous, actions)
 				}
 				continue
 			}
 			if len(actions) != 0 {
-				t.Fatalf("卡片 %s 不应在 P4c 渲染任何可交互动作：%+v", card.ID, actions)
+				t.Fatalf("卡片 %s 不应渲染任何可交互动作：%+v", card.ID, actions)
 			}
 		}
 		// P4b 起 provider 草稿由 View overlay 后供回答控件显示，但绝不能被当成持久 Answers 展示；

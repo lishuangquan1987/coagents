@@ -119,12 +119,14 @@ func m3P4bAbandonCard() CardView {
 	}
 }
 
-// m3P4bUnwiredActionCards 模拟服务端把 merge/approve（P4c，现已接线）与 retry/rework（P4d，仍未接线）
-// 动作全部标 Enabled=true：P4c 只渲染/确认 merge→merge、approve→approve；P4d retry/rework 不渲染/不确认/不发送。
-func m3P4bUnwiredActionCards() []CardView {
+// m3P4bMixedActionCards 模拟服务端在一张卡上混发多种动作且全部标 Enabled=true：
+//   - merge/approve/abandon 是 P4c 危险动作，只渲染/确认各自卡型的唯一白名单动作；
+//   - review 的 retry 是 P4d-1 已接线的非危险动作（渲染唯一 retry、点击直接同步发送 rework.retry）；
+//   - manual.rework/unknown 仍未接线，不渲染、不确认、不发送；review 的 retry 也不会作为危险动作渲染。
+func m3P4bMixedActionCards() []CardView {
 	return []CardView{
 		{
-			ID: "card-merge-unwired", Kind: CardKindMerge, SessionID: "s1", RunID: "run-1", PackageID: "pkg-a",
+			ID: "card-merge-mixed", Kind: CardKindMerge, SessionID: "s1", RunID: "run-1", PackageID: "pkg-a",
 			Status: "pending", Title: "待确认合并",
 			Merge: &MergeCardView{PackageID: "pkg-a", CandidateSHA: "cand-merge", ExpectedDigest: "digest-merge", Pending: true, WorkMode: "manual"},
 			Actions: []CardButton{{
@@ -132,7 +134,7 @@ func m3P4bUnwiredActionCards() []CardView {
 			}},
 		},
 		{
-			ID: "card-approval-unwired", Kind: CardKindApproval, SessionID: "s1", RunID: "run-1", PackageID: "pkg-b",
+			ID: "card-approval-mixed", Kind: CardKindApproval, SessionID: "s1", RunID: "run-1", PackageID: "pkg-b",
 			Status: "need-human", Title: "待人工复核",
 			Approval: &ApprovalCardView{PackageID: "pkg-b", CandidateSHA: "cand-approval", EvidenceRequired: true},
 			Actions: []CardButton{{
@@ -140,11 +142,12 @@ func m3P4bUnwiredActionCards() []CardView {
 			}},
 		},
 		{
-			ID: "card-review-unwired", Kind: CardKindReview, SessionID: "s1", RunID: "run-1", PackageID: "pkg-c",
+			ID: "card-review-mixed", Kind: CardKindReview, SessionID: "s1", RunID: "run-1", PackageID: "pkg-c",
 			Status: "incomplete", Title: "审阅结论", Review: &ReviewCardView{Verdict: "incomplete"},
 			Actions: []CardButton{
-				{Action: "retry", Label: "重试", CommandKind: "rework.retry", Enabled: true},
+				{Action: "retry", Label: "重试打回", CommandKind: "rework.retry", Enabled: true},
 				{Action: "rework", Label: "打回", CommandKind: "manual.rework", Enabled: true, Dangerous: true},
+				{Action: "unknown", Label: "未知", CommandKind: "whatever", Enabled: true, Dangerous: true},
 			},
 		},
 	}
@@ -967,7 +970,8 @@ func TestM3ConfirmFailureKeepsConfirmAndRealNotice(t *testing.T) {
 }
 
 // TestM3CardActionOnlyP4bWhitelistAndEnabled 覆盖 CardAction 的防御边界：
-// 已接线白名单仅 abandon；merge/approve/retry/rework/answer 即使 Enabled=true 也不建确认/不发命令；
+// 已接线危险动作 abandon/approve/merge 首次点击只建确认、不发命令；review retry（P4d-1）直接发送且
+// 只渲染唯一非危险动作；manual.rework/unknown/answer 即使 Enabled=true 也不建确认/不发命令；
 // disabled abandon 给真实原因；Abandoned/CommandKind 不符/缺 StepID 均拒绝；不存在的卡/动作拒绝。
 func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	abandoned := m3P4bAbandonCard()
@@ -993,14 +997,14 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	noStep.StepID = ""
 	noStep.Abandon.StepID = ""
 
-	cards := append([]CardView{m3P4bAbandonCard(), abandoned, disabled, mismatch, noStep}, m3P4bUnwiredActionCards()...)
+	cards := append([]CardView{m3P4bAbandonCard(), abandoned, disabled, mismatch, noStep}, m3P4bMixedActionCards()...)
 	f := newM3P4bFake(cards...)
 	c := NewM3Controller(f)
 
-	// P4d 未接线动作（retry/rework）即使 Enabled=true 也不确认、不发送。
+	// P4d 未接线动作（manual.rework）与未知动作即使 Enabled=true 也不确认、不发送。
 	for _, tc := range []struct{ cardID, action, want string }{
-		{"card-review-unwired", "retry", "P4d 未接线"},
-		{"card-review-unwired", "rework", "P4d 未接线"},
+		{"card-review-mixed", "rework", "P4d 未接线"},
+		{"card-review-mixed", "unknown", "P4d 未接线"},
 	} {
 		c.CardAction(tc.cardID, tc.action)
 		if c.View().CardConfirm != nil {
@@ -1012,8 +1016,8 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	}
 	// P4c 已接线的 merge/approve：Enabled 时首次 CardAction 也只建立确认、不发送；Cancel 后无残留。
 	for _, tc := range []struct{ cardID, action, kind string }{
-		{"card-merge-unwired", "merge", "package.merge"},
-		{"card-approval-unwired", "approve", "manual.approve"},
+		{"card-merge-mixed", "merge", "package.merge"},
+		{"card-approval-mixed", "approve", "manual.approve"},
 	} {
 		c.CardAction(tc.cardID, tc.action)
 		confirm := c.View().CardConfirm
@@ -1027,8 +1031,8 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 		t.Fatalf("CardAction 只建立确认，不得调用 sink：%+v", f.commandCopies())
 	}
 	for _, tc := range []struct{ cardID, action, kind string }{
-		{"card-merge-unwired", "merge", "package.merge"},
-		{"card-approval-unwired", "approve", "manual.approve"},
+		{"card-merge-mixed", "merge", "package.merge"},
+		{"card-approval-mixed", "approve", "manual.approve"},
 	} {
 		card := m3TestViewCard(t, c.View(), tc.cardID)
 		got := m3CardRenderActions(card)
@@ -1036,8 +1040,10 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 			t.Fatalf("P4c 应渲染 %s 的 %s 动作：%+v", tc.cardID, tc.action, got)
 		}
 	}
-	if card := m3TestViewCard(t, c.View(), "card-review-unwired"); len(m3CardRenderActions(card)) != 0 {
-		t.Fatalf("P4d retry/rework 动作仍不得渲染：%+v", m3CardRenderActions(card))
+	// P4d-1：review 卡只渲染唯一非危险 retry（rework.retry）；manual.rework/unknown 不渲染。
+	reviewMixed := m3TestViewCard(t, c.View(), "card-review-mixed")
+	if got := m3CardRenderActions(reviewMixed); len(got) != 1 || got[0].Action != "retry" || got[0].CommandKind != "rework.retry" || got[0].Dangerous {
+		t.Fatalf("review 卡应只渲染唯一非危险 retry：%+v", got)
 	}
 
 	// 不存在的卡/动作。
@@ -1629,13 +1635,14 @@ func TestM3CardActionConfirmMinimalAbandonCardWithoutPayload(t *testing.T) {
 	}
 }
 
-// TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls 用纯 helper 检查 P4b 渲染边界：
-// 仅 pending+CanAnswer（且未声明 disabled answer 动作）的问题卡可交互，仅 abandon 动作可渲染；
-// 其它 P4c/P4d/未知动作即使 Enabled=true 也不渲染；禁用原因来自真实字段；草稿/选项 helper 按原文/trim 口径。
+// TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls 用纯 helper 检查渲染边界：
+// 仅 pending+CanAnswer（且未声明 disabled answer 动作）的问题卡可交互；approval→approve、merge→merge、
+// abandon→abandon（危险需确认）；review→retry（P4d-1 非危险，Enabled 才可点）；manual.rework/未知动作
+// 即使 Enabled=true 也不渲染；禁用原因来自真实字段；草稿/选项 helper 按原文/trim 口径。
 func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 	fixture := m3P4CardsFixture()
-	// P4a 夹具：P4c 下 approval 的 approve、merge 的 merge、abandon 的 abandon 都是合法需确认交互；
-	// question（CanAnswer=false）与 review 仍无原生动作按钮。
+	// 夹具：approval 的 approve、merge 的 merge、abandon 的 abandon 是合法需确认交互；
+	// review 的 retry 是 P4d-1 合法非危险直发交互；question（CanAnswer=false）无原生动作按钮。
 	for i, card := range fixture {
 		got := m3CardRenderActions(card)
 		switch card.ID {
@@ -1651,9 +1658,13 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 			if len(got) != 1 || got[0].Action != "abandon" || got[0].CommandKind != "stop.abandon" || !got[0].Dangerous {
 				t.Fatalf("fixture[%d] abandon 卡应渲染唯一的 abandon 动作：%+v", i, got)
 			}
+		case "card-review-run-1-pkg-b-incomplete":
+			if len(got) != 1 || got[0].Action != "retry" || got[0].CommandKind != "rework.retry" || got[0].Dangerous {
+				t.Fatalf("fixture[%d] review 卡应渲染唯一的非危险 retry 动作：%+v", i, got)
+			}
 		default:
 			if len(got) != 0 {
-				t.Fatalf("fixture[%d] %q 不应渲染任何 P4b/P4c 动作按钮：%+v", i, card.ID, got)
+				t.Fatalf("fixture[%d] %q 不应渲染任何卡片动作按钮：%+v", i, card.ID, got)
 			}
 		}
 	}
@@ -1692,21 +1703,25 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 		t.Fatalf("CanAnswer=false 应展示 AnswerReason：ok=%v why=%q", ok, why)
 	}
 
-	// P4c 已接线：merge/approve 动作渲染；P4d retry/rework 即使 Enabled=true 也不渲染。
-	for _, card := range m3P4bUnwiredActionCards() {
+	// 已接线动作渲染：merge/approve 危险动作；review 只渲染 retry（非危险直发），manual.rework/unknown 不渲染。
+	for _, card := range m3P4bMixedActionCards() {
 		got := m3CardRenderActions(card)
 		switch card.ID {
-		case "card-merge-unwired":
+		case "card-merge-mixed":
 			if len(got) != 1 || got[0].Action != "merge" {
 				t.Fatalf("merge 卡的 P4c merge 动作应渲染：%+v", got)
 			}
-		case "card-approval-unwired":
+		case "card-approval-mixed":
 			if len(got) != 1 || got[0].Action != "approve" {
 				t.Fatalf("approval 卡的 P4c approve 动作应渲染：%+v", got)
 			}
+		case "card-review-mixed":
+			if len(got) != 1 || got[0].Action != "retry" || got[0].CommandKind != "rework.retry" || got[0].Dangerous {
+				t.Fatalf("review 卡的 P4d-1 retry 动作应渲染，manual.rework/unknown 不渲染：%+v", got)
+			}
 		default:
 			if len(got) != 0 {
-				t.Fatalf("%q 的 P4d/未接线动作不得渲染：%+v", card.ID, got)
+				t.Fatalf("%q 的未接线动作不得渲染：%+v", card.ID, got)
 			}
 		}
 	}

@@ -118,8 +118,9 @@ func (s *m3CardSignals) retain(cards []CardView, confirm *CardConfirmView) {
 // 只读事实来自 Card 的只读字段；P4b 对 pending+CanAnswer 的问题卡渲染回答控件；P4c 对 approval 的
 // approve、merge 的 merge、abandon 的 abandon 渲染「需确认」入口（首次点击只走 actions.CardAction
 // 建立确认，不发送），并在 v.CardConfirm 非空时渲染二次确认区（异步提交期间按 v.CardSubmitting 禁用
-// 按钮/输入并显示「正在提交…（等待 Engine 合并结果）」）；answer 由问题提交控件承载；retry/rework/未知
-// 动作不渲染也不执行。sigs 为 nil 时临时创建（仅 RenderM3Desktop 静态快照）。
+// 按钮/输入并显示「正在提交…（等待 Engine 合并结果）」）；P4d-1 对 review 的 retry 渲染非危险直发按钮
+// （不显示「需确认」，点击直接走 actions.CardAction 同步提交 rework.retry）；answer 由问题提交控件承载；
+// manual.rework/未知动作不渲染也不执行。sigs 为 nil 时临时创建（仅 RenderM3Desktop 静态快照）。
 func renderM3Cards(v M3View, actions M3Actions, sigs *m3CardSignals) {
 	if sigs == nil {
 		sigs = newM3CardSignals()
@@ -167,6 +168,8 @@ func renderM3Card(card CardView, submitting *CardSubmittingView, actions M3Actio
 				return
 			}
 			switch card.Kind {
+			case CardKindReview:
+				renderM3CardRetryAction(card, actions)
 			case CardKindApproval, CardKindMerge, CardKindAbandon:
 				renderM3CardDangerAction(card, submitting, actions)
 			}
@@ -265,8 +268,39 @@ func renderM3QuestionDisabled(card CardView) {
 	})
 }
 
+// renderM3CardRetryAction 渲染 review 卡的 P4d-1 retry（rework.retry）入口：只取 m3CardRenderActions
+// 允许的唯一 retry 动作；retry 是非危险动作，不显示「需确认」，点击直接调用 actions.CardAction(card.ID,
+// btn.Action) 由控制器同步发送，不建确认区。Enabled 且绑定完整时显示可点按钮（label 优先用 Engine 的
+// btn.Label）；disabled 时显示禁用按钮 + 真实 DisabledReason（为空用通用禁用文案）；Enabled 但缺绑定/
+// 无动作/错误 CommandKind 不渲染。这里只接线回调，不直接调用 sink、不改任何业务状态。
+func renderM3CardRetryAction(card CardView, actions M3Actions) {
+	buttons := m3CardRenderActions(card)
+	if len(buttons) == 0 {
+		return
+	}
+	btn := buttons[0]
+	label := m3NonEmpty(btn.Label, m3CardActionLabel(btn.Action))
+	if btn.Enabled {
+		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Button(label, ant.Primary(), ant.OnClick(func() {
+				if actions.CardAction != nil {
+					actions.CardAction(card.ID, btn.Action)
+				}
+			}))
+			ant.Paragraph("点击后直接提交重试打回，结果以 Engine 刷新为准。", ant.TextSecondary())
+		})
+		return
+	}
+	_, _, reason := m3RetryActionState(card)
+	reason = m3NonEmpty(reason, btn.DisabledReason, m3RetryDisabledFallbackReason)
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Button(label, ant.Disabled(true))
+		ant.Paragraph("重试打回不可用："+reason, ant.TextSecondary())
+	})
+}
+
 // renderM3CardDangerAction 渲染 approval/merge/abandon 卡的 P4c 危险动作入口：每张卡只取该卡型唯一
-// 支持的 Engine 动作（approve/merge/abandon），其它动作（answer/retry/rework/未知）一律不渲染；
+// 支持的 Engine 动作（approve/merge/abandon），其它动作（answer/retry/manual.rework/未知）一律不渲染；
 // 状态校验通过时显示「需确认」按钮，点击只调用 actions.CardAction(card.ID, action) 打开确认区，绝不
 // 直接发送或自动勾选 ReviewedDiff；disabled 时显示禁用按钮与真实原因（无原因或目标不完整不显示按钮）；
 // 已放弃/已发布/审批已终结的卡只读展示（m3CardRenderActions 返回空）。

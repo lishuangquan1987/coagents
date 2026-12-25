@@ -430,7 +430,8 @@ func TestM3P4cActionIDsStableAndCoverBindings(t *testing.T) {
 // TestM3P4cActionRejectsUnavailableOrUnwired 验证：
 //   - approve 仅接受 approval 卡 + approve 动作；缺失 Approval/空候选/包不一致/已终结只读/disabled 真实原因；
 //   - merge 仅接受 merge 卡 + merge 动作；未登记/已发布/WorkMode=auto/空摘要/包不一致/disabled 真实原因；
-//   - P4d retry/rework/unknown 即使 Enabled 也不确认、不发送、不渲染；answer 仍只经 SubmitCardAnswer；
+//   - manual.rework/unknown 即使 Enabled 也不确认、不发送、不渲染；answer 仍只经 SubmitCardAnswer；
+//   - P4d-1 review retry 是独立非危险直发路径（只渲染唯一非危险 retry，不由 P4c 危险确认入口处理）；
 //   - 渲染助手：disabled 带真实原因才渲染禁用按钮，Enabled 但目标不完整/已发布/已终结不显示可点按钮。
 func TestM3P4cActionRejectsUnavailableOrUnwired(t *testing.T) {
 	cases := []struct {
@@ -619,26 +620,39 @@ func TestM3P4cActionRejectsUnavailableOrUnwired(t *testing.T) {
 		t.Fatalf("work=auto 的 merge 即使误标 Enabled 也不得渲染可点按钮：%+v", got)
 	}
 
-	// P4d retry/rework/未知动作：即使 Enabled 也不确认、不发送、不渲染；answer 仍只引导 SubmitCardAnswer。
+	// manual.rework/未知动作：即使 Enabled 也不确认、不发送、不渲染；answer 仍只引导 SubmitCardAnswer。
 	unwired := CardView{
 		ID: "card-review-p4d", Kind: CardKindReview, SessionID: "s1", RunID: "run-1", PackageID: "pkg-c",
 		Status: "incomplete", Title: "审阅结论", Review: &ReviewCardView{Verdict: "incomplete"},
 		Actions: []CardButton{
-			{Action: "retry", Label: "重试", CommandKind: "rework.retry", Enabled: true},
 			{Action: "rework", Label: "打回", CommandKind: "manual.rework", Enabled: true, Dangerous: true},
 			{Action: "unknown", Label: "未知", CommandKind: "whatever", Enabled: true, Dangerous: true},
 		},
 	}
 	f := newM3P4bFake(unwired, m3P4bQuestionCard())
 	c := NewM3Controller(f)
-	for _, action := range []string{"retry", "rework", "unknown"} {
+	for _, action := range []string{"rework", "unknown"} {
 		c.CardAction(unwired.ID, action)
 		if v := c.View(); v.CardConfirm != nil || !strings.Contains(v.Notice, "P4d 未接线") {
-			t.Fatalf("P4d/未知动作 %q 不得设确认，应 Notice 未接线：confirm=%+v notice=%q", action, v.CardConfirm, v.Notice)
+			t.Fatalf("未接线/未知动作 %q 不得设确认，应 Notice 未接线：confirm=%+v notice=%q", action, v.CardConfirm, v.Notice)
 		}
 	}
 	if got := m3CardRenderActions(unwired); len(got) != 0 {
-		t.Fatalf("P4d/未知动作不得渲染按钮：%+v", got)
+		t.Fatalf("未接线/未知动作不得渲染按钮：%+v", got)
+	}
+	// P4d-1：review 卡上 enabled 的 retry 是唯一非危险直发动作（只渲染 retry；不显示需确认）。
+	retryable := CardView{
+		ID: "card-review-retry", Kind: CardKindReview, SessionID: "s1", RunID: "run-1", PackageID: "pkg-c",
+		Status: "incomplete", Title: "审阅结论", Review: &ReviewCardView{Verdict: "incomplete"},
+		Actions: []CardButton{
+			{Action: "retry", Label: "重试打回", CommandKind: "rework.retry", Enabled: true},
+			{Action: "rework", Label: "打回", CommandKind: "manual.rework", Enabled: true, Dangerous: true},
+			{Action: "unknown", Label: "未知", CommandKind: "whatever", Enabled: true, Dangerous: true},
+		},
+	}
+	if got := m3CardRenderActions(retryable); len(got) != 1 || got[0].Action != "retry" ||
+		got[0].CommandKind != "rework.retry" || got[0].Dangerous {
+		t.Fatalf("review 卡应只渲染唯一非危险 retry 动作：%+v", got)
 	}
 	// answer 动作仍然只经 SubmitCardAnswer。
 	c.CardAction("card-q-1", "answer")

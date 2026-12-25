@@ -922,7 +922,8 @@ func renderM3ChatPanel(v M3View, actions M3Actions, cardSigs *m3CardSignals) {
 		}
 		// 卡片区：位于成员头像条之后、群聊消息流之前；无卡且无待确认区时完全不建节点
 		// （无「空卡片」占位）。P4b 渲染 pending+CanAnswer 问题回答控件；P4c 渲染 approval/merge/
-		// abandon 的需确认入口与二次确认区；retry/rework 等 P4d 动作不渲染、不发送。
+		// abandon 的需确认入口与二次确认区；P4d-1 渲染 review 的非危险 retry 直发按钮（不进入确认区）；
+		// manual.rework 等未接线动作不渲染、不发送。
 		if m3ShouldRenderCards(v.Cards) || v.CardConfirm != nil {
 			renderM3Cards(v, actions, cardSigs)
 		}
