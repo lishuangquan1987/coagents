@@ -7,7 +7,7 @@
 
 ## 0. 立即读这份「先做什么」（2026-12-25 傍晚，P4a/P4b 完成后，当前权威）
 
-1. **仓库现场**：分支 `feat/coagents-plan`。Round 8 提交依次为 `6b87f47`（P4a UI）、`65ac233`（P4a Engine）、`df518fb`（P4a workbench）、`2105b36`（P4b Engine）、`885aebd`（P4b 客户端），再到本交接/文档提交。**origin 同步状态以 `git rev-parse HEAD origin/feat/coagents-plan` 为准**：Round 8 末两次 `git push` 因网络连接中止失败，若仍 ahead 请重试 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String`（前一轮 origin 在 `f6db7eb`）。接手先 `git status --short --branch`、`git log --oneline -10` 确认。
+1. **仓库现场**：分支 `feat/coagents-plan`。Round 8 提交依次为 `6b87f47`（P4a UI）、`65ac233`（P4a Engine）、`df518fb`（P4a workbench）、`2105b36`（P4b Engine）、`885aebd`（P4b 客户端），再到本交接/文档提交。**origin 同步状态以 `git rev-parse HEAD origin/feat/coagents-plan` 为准**：Round 8 末多次 `git push` 因网络连接中止/无法连接 github.com:443 失败（实现提交后两次、文档提交后多次），若仍 ahead 请重试 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String`（前一轮 origin 在 `f6db7eb`）。接手先 `git status --short --branch`、`git log --oneline -10` 确认。
 2. **先读**：本文件 §7（Round 8 P4a/P4b 详情、验证、已知边界、下一步）→ `docs/superpowers/p4-cards-plan.md` §3.4/§3.5（P4c/P4d）、§4.3/§4.4/§4.5（命令/幂等/权限）、§5（UI）、§7（风险/开放决定）→ `docs/design.md` §23（P4 落地记录）→ 需要 P3 细节查 §6/`p3-runner-plan.md`。初始总计划 `docs/superpowers/plans/2026-12-23-implementation.md`。
 3. **环境命令前缀（PowerShell 每次必设）**：
    ```powershell
@@ -158,7 +158,7 @@
 
 ## 3. 接续顺序（2026-12-25 傍晚，P4a/P4b 完成后更新）
 
-1. **先确认现场**：`git status --short --branch` 应 clean；先核对 `git rev-parse HEAD origin/feat/coagents-plan`（Round 8 末 push 两次遇网络中止；若 ahead 重试）。`git log --oneline -10` 应见 §0/§7.1 的 P4a/P4b 提交与本次交接/文档提交。先跑 `go vet ./...`、`go build ./...` 作为起始基线（Round 8 只做 scoped vet/build 与包级测试，未跑全仓/交叉，见 §7.2）。
+1. **先确认现场**：`git status --short --branch` 应 clean；先核对 `git rev-parse HEAD origin/feat/coagents-plan`（Round 8 末多次 push 遇网络中止/无法连接；若 ahead 重试）。`git log --oneline -10` 应见 §0/§7.1 的 P4a/P4b 提交与本次交接/文档提交。先跑 `go vet ./...`、`go build ./...` 作为起始基线（Round 8 只做 scoped vet/build 与包级测试，未跑全仓/交叉，见 §7.2）。
 2. **下一步：P4c → P4d → P5/P6**（`docs/superpowers/p4-cards-plan.md` §3.4/§3.5/§4.3-§4.5/§5/§7；详见 §7.5）：
    - **P4c-1 `package.merge`**：`work=manual`、精确 SHA/digest/Confirmed/Actor；真实 Git 合并一次；发布/写域释放/依赖放行/崩溃对账；`work=auto` 不人工放行；冲突/越界/未决写域停 needs-human 保留现场；不改 `package.publish` 语义。
    - **P4c-2 `manual.approve`**：只登记 `ManualOnly` pending、不计自动 pass、不合并；只处理缺片/过期/need-human，不覆盖 blocker；`ReviewedDiff+Confirmed+Reason/Actor`。
@@ -344,7 +344,7 @@
 | `885aebd` | P4b 客户端：workbench `SubmitCardCommand`（白名单/必填 ID/RunID/SessionID、stop.abandon 投影 RunID 核对、提交串行/结果/警告/错误、不本地改状态）、M3 `M3Actions` 7 回调、controller 草稿/确认（`CardConfirmView` 绑定 StepID/MemberID/StepStatus 并展示/重校验、答案/确认 payload/稳定 actionID、成功清/失败留）、question 选项/文本+提交、abandon 危险二次确认（必填 Reason）、P4a 旧断言升级 | `internal/ui/{cards.go,m3.go,m3_cards_render.go,m3_p4_cards_test.go,mygo.go,m3_cards_actions.go(新),m3_p4b_actions_test.go(新)}`；`internal/workbench/{backend.go,cards.go,cards_internal_test.go,cards_test.go}` | 首轮 1 Important（放弃确认未冻结/展示 StepID，Confirm 用最新卡重算 stepID 不比对）+ 5 Minor；修复后复审**通过**（I-1、M-1..M-6 关闭；余 2 非阻塞观察 §7.4）。实现期间客户端发现 `cmdAbandonStop` 的 `findRun` 回退问题并上报，促成 Engine S1/S2 |
 
 - 提交前主控仅在 `internal/workbench/cards.go` 更新了过时注释（旧 `findRun` 回退 → Engine 已严格绑定；保留投影 RunID 核对为纵深防御），随后最终树复跑 vet/build/UI/workbench 定向通过（§7.2）。未夹带其它改动。
-- **push 状态**：Round 8 末 `git push origin feat/coagents-plan` 两次因网络（`Recv failure: Connection was aborted` / `Failed to connect github.com:443`）失败；`origin/feat/coagents-plan` 仍为 `f6db7eb`（本地 leading 5 个实现提交 + 本文档提交）。**下一轮先重试 push** 并核对 `git rev-parse HEAD origin/feat/coagents-plan`；不要误以为 origin 已同步。
+- **push 状态**：Round 8 末 `git push origin feat/coagents-plan` 多次因网络（`Recv failure: Connection was aborted` / `Failed to connect github.com:443`）失败（实现提交后两次、文档提交后多次）；`origin/feat/coagents-plan` 仍为 `f6db7eb`（本地 leading 5 个实现提交 + 文档提交）。**下一轮先重试 push** 并核对 `git rev-parse HEAD origin/feat/coagents-plan`；不要误以为 origin 已同步。
 - 任务板：task-19/20/21/22/23 均 completed（22 经多轮 reopen/修复/review 后 completed revision 9；23 复审后 completed）。所有子代理已 inactive。
 
 ### 7.2 本轮实际验证记录（2026-12-25，Go 1.27.3，`CGO_ENABLED=0`，`GOTOOLCHAIN=local`，`GOPROXY=off`）
