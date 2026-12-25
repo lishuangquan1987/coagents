@@ -1,6 +1,10 @@
 // Command coagents-cli 是 Coagents 的命令行运维入口。
-// 它直接复用 internal/agent/discovery、dsh/acp 驱动与 UI 共用的本地 M1Engine
-// 适配层（ui.LocalEngine），不另搭业务状态机。
+//
+// P5 起 run/sessions 走真实 internal/engine：run 唯一经 workbench.OpenEngineApp（数据根 .engine.lock →
+// store → driverboot → AgentRunner/Engine → Backend）新建会话并等待真实终态，sessions 只读
+// <DataRoot>/sessions 与 runs 的持久事实；两者都不再使用 ui.LocalEngine，也不读写 LocalEngine 的
+// <GlobalDir>/runs 归档。scan/probe/doctor 仍保留原控制面实现（LocalEngine/discovery）。
+// 桌面 coagents 默认仍为 -backend local，不因本工具而改变；-backend engine 为桌面显式 opt-in。
 package main
 
 import (
@@ -12,11 +16,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"coagents/internal/roles"
 	"coagents/internal/ui"
+	"coagents/internal/workbench"
 )
 
 const usageText = `Coagents 命令行运维工具
@@ -28,22 +36,58 @@ const usageText = `Coagents 命令行运维工具
   coagents-cli probe -path <p> [-vendor <dsh|claude|codex|reasonix>] [-json]
       对单个入口做只读 Probe（--version/--help），不启动模型任务。
   coagents-cli run -dir <git-dir> -role <role> -prompt <text> [-model <id>] [-driver <id>]
-      在指定 Git 目录新建会话并同步执行一轮真实任务；无可用驱动/未授权模型时如实报错并返回非零退出码。
-      注：当前复杂多角色编排待 internal/engine 接入后挂载，本入口只走已注册的单一驱动 Run 接口。
-  coagents-cli sessions
-      列出本进程/持久化可见的工作会话与最近工作区（业务会话状态由 Engine 唯一持有）。
+                   [-data-dir <dir>] [-scan=true|false] [-timeout <duration>]
+      经真实 internal/engine（workbench.OpenEngineApp）在指定 Git 目录新建会话并同步执行一轮任务。
+      -role 必须是启用的只读默认角色；写角色/工作包/写计划尚未接线，控制面会如实拒绝（exit 1，不创建会话）。
+      -data-dir 为空时使用与桌面 coagents -backend engine 相同的默认 Engine 数据根
+        （<用户配置目录>/Coagents/engine；Linux 为 coagents/engine）。
+      同根 <DataRoot>/.engine.lock 互斥：桌面 Engine 或其它 CLI run 占用同根时如实失败并给数据根/占用诊断，
+        可关闭占用或改用 -data-dir 指定独立数据根；不同数据根可并行；run 不读写 <GlobalDir>/runs 的 LocalEngine 归档。
+      -scan 默认 true（无完整发现缓存时自动扫描本机驱动）；false 只读缓存。
+      COAGENTS_GLOBAL_DIR 为空时沿用默认全局目录；COAGENTS_DSH_PERMISSION_MODES 同桌面语义（非法值 exit 1）。
+      -timeout 默认 30m，0 表示无限；超时/中断会 best-effort 请求取消真实在飞步骤、不调用 run.finish，exit 非零。
+      输出：run=<runID> session=<sessionID> outcome=<completed|needs-human|pending-questions|cancelled|timeout>
+        state=<run.State> steps=<n>，completed 时随后打印最后一个完成步骤的真实 Final；needs-human 只打印真实
+        Reason 到 stderr，pending-questions 不伪造 Final 且不结束 run（需在桌面/后续入口回答）。
+      退出码：completed=0；needs-human/pending-questions/错误/超时/信号=1；参数错误=2；-h=0。
+  coagents-cli sessions [-data-dir <dir>] [-json]
+      只读列出该 Engine 数据根下持久化的会话与 run（sessions/*.json 与 runs/*/engine-state.json）。
+      不启动 Engine/Runner、不调用模型、不取 .engine.lock、不修改/迁移任何文件，可与运行中的桌面/CLI Engine 并发读取。
+      -data-dir 为空时同 run 默认共享 Engine 数据根。无持久会话时明确提示该 data-root 没有持久化 Engine 会话；
+      损坏/不可读 JSON 如实报错（exit 1）；无对应会话记录的 run 列在 orphan-runs（session-missing），不丢弃。
   coagents-cli doctor
       检查 git、角色模板、驱动缓存与受管桥接目录状态。
 
 通用选项:
   -help, -h  显示本帮助并退出（退出码 0）
+
+说明:
+  桌面 coagents 默认仍为 -backend local（LocalEngine）；run/sessions 切 Engine 不改变桌面默认。
+  scan/probe/doctor 保持原控制面实现与语义不变（仅 run/sessions 走真实 Engine）。
 `
 
+// runEngineTurnFn/readEngineSessionsFn 是 CLI 测试接缝：生产默认分别指向 workbench.RunEngineTurn 与
+// workbench.ReadEngineSessions；测试可替换以验证参数/上下文/输出/退出码映射（不启动真实 Engine）。
+var (
+	runEngineTurnFn      = workbench.RunEngineTurn
+	readEngineSessionsFn = workbench.ReadEngineSessions
+)
+
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	// 信号（Ctrl+C/SIGTERM）取消传给 RunEngineTurn 的上下文；RunEngineTurn 会请求取消真实在飞步骤并释放锁。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := runWithContext(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
+// run 保持既有测试入口：无信号的可测试上下文（timeout 仍由 cmdRun 的 -timeout 实施）。
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithContext(context.Background(), args, stdout, stderr)
+}
+
+// runWithContext 是带父上下文的入口：main 传 signal.NotifyContext 的 ctx；run 传 Background。
+func runWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stdout, usageText)
 		return 0
@@ -57,7 +101,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "probe":
 		return cmdProbe(args[1:], stdout, stderr)
 	case "run":
-		return cmdRun(args[1:], stdout, stderr)
+		return cmdRun(ctx, args[1:], stdout, stderr)
 	case "sessions":
 		return cmdSessions(args[1:], stdout, stderr)
 	case "doctor":
@@ -188,61 +232,211 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdRun(args []string, stdout, stderr io.Writer) int {
+// parsePermissionModes 解析 COAGENTS_DSH_PERMISSION_MODES：逗号分隔的 sandbox=preset 列表，键值两侧
+// 允许空白。空字符串返回 nil；空项、缺 '=' 或多余 '='、空键、空 preset、重复键均返回错误，绝不猜测
+// 默认 preset 或静默丢弃非法条目。与桌面 cmd/coagents 的 parser 语义一致（P6 可再统一共享）。
+func parsePermissionModes(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	modes := make(map[string]string)
+	for i, part := range strings.Split(raw, ",") {
+		entryNo := i + 1
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			return nil, fmt.Errorf("第 %d 项为空（格式: read-only=<preset>,workspace-write=<preset>）", entryNo)
+		}
+		if strings.Count(entry, "=") != 1 {
+			return nil, fmt.Errorf("第 %d 项 %q 格式非法（必须恰好一个 '='，格式: sandbox=preset）", entryNo, entry)
+		}
+		key, value, _ := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" {
+			return nil, fmt.Errorf("第 %d 项缺少 sandbox 键（格式: sandbox=preset）", entryNo)
+		}
+		if value == "" {
+			return nil, fmt.Errorf("第 %d 项键 %q 的 preset 值为空，拒绝猜测默认值", entryNo, key)
+		}
+		if _, dup := modes[key]; dup {
+			return nil, fmt.Errorf("键 %q 重复声明，拒绝猜测采用哪一个 preset", key)
+		}
+		modes[key] = value
+	}
+	return modes, nil
+}
+
+func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Git 工作目录（必填）")
-	role := fs.String("role", "", "默认角色 ID，如 analyst/coder/reviewer（必填）")
+	role := fs.String("role", "", "只读默认角色 ID，如 analyst（必填；写角色未接线，会被拒绝）")
 	prompt := fs.String("prompt", "", "任务输入内容（必填）")
-	model := fs.String("model", "", "显式模型 ID（留空跟随 CLI 默认）")
+	model := fs.String("model", "", "显式模型 ID（留空跟随模板/实例默认）")
 	driverID := fs.String("driver", "", "驱动实例 ID（留空自动选 available 实例）")
+	dataDir := fs.String("data-dir", "", "engine 数据根（空=与桌面 -backend engine 相同的默认数据根）")
+	scan := fs.Bool("scan", true, "无完整发现缓存时自动扫描本机 agent 驱动")
+	timeout := fs.Duration("timeout", 30*time.Minute, "本轮超时（0 表示无限）")
 	if ok, code := parseFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
-	if *dir == "" || *role == "" || *prompt == "" {
+	// 必填只判「trim 后为空」：空白 -dir/-role/-prompt 属参数错误（exit 2，不启动引擎）；
+	// 传给 Backend/EngineRunRequest 的原文仍保持用户输入（不在 CLI 层裁剪/改写）。
+	if strings.TrimSpace(*dir) == "" || strings.TrimSpace(*role) == "" || strings.TrimSpace(*prompt) == "" {
 		fmt.Fprintln(stderr, "run: 必须指定 -dir、-role 与 -prompt（可用 -help 查看示例）")
 		return 2
 	}
-	eng := ui.NewLocalEngine(ui.LocalEngineOptions{})
-	if err := eng.Submit(ui.Command{Kind: "open-workspace", Workspace: *dir, Role: *role, Model: *model, DriverID: *driverID}); err != nil {
-		fmt.Fprintf(stderr, "run: 打开工作区失败: %v\n", err)
+	if *timeout < 0 {
+		fmt.Fprintf(stderr, "run: -timeout 不能为负数（收到 %s；0 表示无限）\n", timeout.String())
+		return 2
+	}
+	modes, perr := parsePermissionModes(os.Getenv("COAGENTS_DSH_PERMISSION_MODES"))
+	if perr != nil {
+		fmt.Fprintf(stderr, "run: 无效的 COAGENTS_DSH_PERMISSION_MODES: %v\n", perr)
 		return 1
 	}
-	res, err := eng.RunTurn(ui.Command{
-		Kind: "submit-input", SessionID: eng.Projection().ActiveSessionID,
-		Workspace: *dir, Role: *role, Model: *model, DriverID: *driverID, Text: *prompt,
+	dataRoot := strings.TrimSpace(*dataDir)
+	if dataRoot == "" {
+		var derr error
+		dataRoot, derr = workbench.DefaultEngineDataRoot()
+		if derr != nil {
+			fmt.Fprintf(stderr, "run: 解析默认 engine 数据根失败: %v\n", derr)
+			return 1
+		}
+	}
+	// COAGENTS_GLOBAL_DIR 为空时传空，由 OpenEngineApp 按 discovery.GlobalDir() 解析默认值。
+	globalDir := strings.TrimSpace(os.Getenv("COAGENTS_GLOBAL_DIR"))
+
+	runCtx := ctx
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, *timeout)
+		defer cancel()
+	}
+	res, err := runEngineTurnFn(runCtx, workbench.EngineRunRequest{
+		Dir: *dir, Role: *role, Prompt: *prompt, Model: *model, DriverID: *driverID,
+		App: workbench.EngineAppOptions{
+			DataRoot: dataRoot, GlobalDir: globalDir, PermissionModes: modes, AutoScan: *scan,
+		},
 	})
+
+	if res != nil && res.RunID != "" && res.SessionID != "" {
+		fmt.Fprintf(stdout, "run=%s session=%s outcome=%s state=%s steps=%d\n",
+			res.RunID, res.SessionID, res.Outcome, res.State, res.Steps)
+		for _, w := range res.Warnings {
+			fmt.Fprintf(stderr, "run warning: %s\n", w)
+		}
+		switch res.Outcome {
+		case workbench.EngineRunCompleted:
+			// 只在真实 completed 时打印完成步骤的真实 Final（最后一个非空）；不合成。
+			if res.Final != "" {
+				fmt.Fprintln(stdout, res.Final)
+			}
+		case workbench.EngineRunNeedsHuman:
+			if res.Reason != "" {
+				fmt.Fprintf(stderr, "run needs-human: %s\n", res.Reason)
+			} else {
+				fmt.Fprintln(stderr, "run needs-human: Engine 把本次 run 归约为 needs-human（未提供 Reason）")
+			}
+			if res.PendingQuestions > 0 {
+				fmt.Fprintf(stderr, "run: 仍有 %d 个待答问题等待回答；needs-human 需先处理后再继续\n", res.PendingQuestions)
+			}
+		case workbench.EngineRunPendingQuestions:
+			fmt.Fprintf(stderr, "run pending-questions: %d 个待答问题等待回答；未调用 run.finish，请通过桌面/后续入口回答后继续\n", res.PendingQuestions)
+			if res.Reason != "" {
+				fmt.Fprintf(stderr, "run reason: %s\n", res.Reason)
+			}
+		case workbench.EngineRunCancelled, workbench.EngineRunTimeout:
+			if res.Reason != "" {
+				fmt.Fprintf(stderr, "run reason: %s\n", res.Reason)
+			}
+		}
+	}
 	if err != nil {
-		fmt.Fprintf(stderr, "run 未启动/失败: %v\n", err)
+		writeRunError(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "run=%s status=%s driver=%s model=%s exitCode=%d\n%s\n", res.RunID, res.Status, res.Driver, res.Model, res.ExitCode, res.Final)
-	if res.Err != "" {
-		fmt.Fprintf(stderr, "run diagnostic: %s\n", res.Err)
+	if res == nil || res.RunID == "" || res.SessionID == "" {
+		fmt.Fprintln(stderr, "run: 没有返回真实的 run/session 结果，不能判定成功")
+		return 1
 	}
-	if res.Status != "completed" || res.ExitCode != 0 {
+	if res.Outcome != workbench.EngineRunCompleted {
 		return 1
 	}
 	return 0
 }
 
+// writeRunError 打印 run 错误：workbench.RunEngineTurn 的错误已带 "run: " 前缀，避免重复前缀；
+// 其它（含测试钩子）错误补 "run: "。完整错误文本保留（含真实原因/数据根/占用者）。
+func writeRunError(stderr io.Writer, err error) {
+	msg := err.Error()
+	if strings.HasPrefix(msg, "run: ") {
+		fmt.Fprintln(stderr, msg)
+		return
+	}
+	fmt.Fprintf(stderr, "run: %s\n", msg)
+}
+
 func cmdSessions(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", "", "engine 数据根（空=与 run/桌面 -backend engine 相同的默认数据根）")
+	asJSON := fs.Bool("json", false, "以 JSON 输出只读列表")
 	if ok, code := parseFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
-	eng := ui.NewLocalEngine(ui.LocalEngineOptions{})
-	p := eng.Projection()
-	fmt.Fprintln(stdout, "最近 Git 工作区:")
-	for _, w := range p.RecentWorkspaces {
-		fmt.Fprintf(stdout, "  %s\n", w)
+	dataRoot := strings.TrimSpace(*dataDir)
+	if dataRoot == "" {
+		var derr error
+		dataRoot, derr = workbench.DefaultEngineDataRoot()
+		if derr != nil {
+			fmt.Fprintf(stderr, "sessions: 解析默认 engine 数据根失败: %v\n", derr)
+			return 1
+		}
 	}
-	if len(p.Sessions) == 0 {
-		fmt.Fprintln(stdout, "当前进程未启动会话（CLI 单次调用不持有后台 Engine loop；持久会话由 internal/engine 接入后列出）。")
+	// 只读持久化列表：ReadEngineSessions 不打开 Engine、不取锁、不启动 Runner、不改任何文件。
+	listing, err := readEngineSessionsFn(dataRoot)
+	if err != nil {
+		fmt.Fprintf(stderr, "sessions: %v\n", err)
+		return 1
 	}
-	for _, s := range p.Sessions {
-		fmt.Fprintf(stdout, "  session=%s dir=%s role=%s model=%s frozen=%v\n", s.ID, s.Dir, s.DefaultRole, s.Model, s.Frozen)
+	if *asJSON {
+		if encErr := json.NewEncoder(stdout).Encode(listing); encErr != nil {
+			fmt.Fprintf(stderr, "sessions: 写出 JSON 失败: %v\n", encErr)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "data-root: %s\n", dataRoot)
+	if len(listing.Sessions) == 0 {
+		fmt.Fprintln(stdout, "该 data-root 下没有持久化 Engine 会话（仅列真实 <DataRoot>/sessions 持久数据，不输出本地进程假会话）。")
+	}
+	for _, s := range listing.Sessions {
+		fmt.Fprintf(stdout, "session=%s dir=%s role=%s frozen=%t closed=%t\n", s.ID, s.Dir, s.DefaultRole, s.Frozen, s.Closed)
+		for _, r := range s.Runs {
+			printEngineRunListing(stdout, "  ", r, "")
+		}
+		for _, rid := range s.MissingRunIDs {
+			fmt.Fprintf(stdout, "  missing-run=%s (sessions 引用了该 run，但未找到 runs/%s/engine-state.json；不猜测其状态)\n", rid, rid)
+		}
+	}
+	if len(listing.OrphanRuns) > 0 {
+		fmt.Fprintln(stdout, "orphan-runs (session-missing；无对应 sessions/<id>.json 记录):")
+		for _, r := range listing.OrphanRuns {
+			printEngineRunListing(stdout, "  ", r, r.SessionID)
+		}
 	}
 	return 0
+}
+
+// printEngineRunListing 打印真实 run 字段；sessionID 仅在 orphan（session-missing）区附加，标明真实 SessionID。
+func printEngineRunListing(w io.Writer, indent string, r workbench.EngineRunListing, sessionID string) {
+	sessionPart := ""
+	if sessionID != "" {
+		sessionPart = " session=" + sessionID
+	}
+	fmt.Fprintf(w, "%srun=%s%s state=%s finished=%t needs-human=%t reason=%q steps=%d created=%s\n",
+		indent, r.ID, sessionPart, r.State, r.Finished, r.NeedsHuman, r.Reason, r.StepCount,
+		r.CreatedAt.Format(time.RFC3339))
 }
 
 func cmdDoctor(args []string, stdout, stderr io.Writer) int {

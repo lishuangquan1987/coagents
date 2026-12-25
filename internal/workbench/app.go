@@ -23,8 +23,10 @@ import (
 // P3d：OpenEngineApp 是 -backend engine（及库调用方）的唯一启动入口。
 // 启动顺序固定为 runlock(.engine.lock) → store.Open → driverboot 发现/构造 Agent → AgentRunner → Engine →
 // workbench.New；任何一步失败都按逆序清理已打开资源并返回错误，绝不回退 NoopRunner 或静默空跑。
-// 本文件不调用 LocalEngine/SessionService/RecoveryService，也不注册 Engine publisher；恢复只走
-// engine.NewEngine 内部的 loadFromDisk，且以 DisableAutoResumeQueued 禁止重启自动续跑旧 queued 步骤。
+// 本文件不调用 LocalEngine/SessionService/RecoveryService；默认不注册 Engine publisher（OnProjection
+// 为 nil 时行为不变），仅当调用方显式设置 EngineAppOptions.OnProjection 时经 engine.WithPublisher 注册
+// （只做非阻塞通知，禁止回调内同步调用 Engine/Backend）。恢复只走 engine.NewEngine 内部的 loadFromDisk，
+// 且以 DisableAutoResumeQueued 禁止重启自动续跑旧 queued 步骤。
 
 // ErrNoUsableDriver 表示启动时没有任何可用的 agent 驱动（发现缓存为空、实例均不可用或未注入 Agent）。
 // OpenEngineApp 在 len(agents)==0 时返回包装该 sentinel 的错误并列出实例状态/原因；不会创建会话或
@@ -56,6 +58,10 @@ type EngineAppOptions struct {
 	// Agents 是测试/嵌入接缝：非 nil 时跳过 driverboot.BuildAgents，直接注册这些 Agent（键为实例 ID）。
 	// 真实启动（cmd 不设置）必须经 BuildAgents 校验实例/证书/argv，任何可用实例构造失败都不会静默跳过。
 	Agents map[string]agent.Agent
+	// OnProjection 可选：注册到 engine.WithPublisher 的投影观察者（nil 时不注册，行为不变）。回调在
+	// Engine 串行 loop goroutine 内、持久化完成后执行；禁止在回调内同步调用 Engine/Backend（会死锁），
+	// 只应做非阻塞通知，需要发命令时另起 goroutine。P5 的 CLI run 用它做终态等待的主通知通道。
+	OnProjection func(engine.Projection)
 }
 
 // EngineApp 是 engine 后端的已打开运行时：持有 Engine、workbench Backend、Store 与数据根锁。
@@ -196,13 +202,17 @@ func OpenEngineApp(ctx context.Context, cfg EngineAppOptions, opts ...Option) (*
 	// 6) AgentRunner + 真实 Engine；显式 ScopeDir 与 LocalEngine 共享 tombstone 目录，
 	//    DisableAutoResumeQueued=true 确保重启不会自动执行旧 queued 步骤。
 	runner := engine.NewAgentRunner(agents)
+	engineOpts := make([]engine.Option, 0, 1)
+	if cfg.OnProjection != nil {
+		engineOpts = append(engineOpts, engine.WithPublisher(cfg.OnProjection))
+	}
 	eng, err := engine.NewEngine(engine.Config{
 		Store:                   st,
 		Runner:                  runner,
 		ScopeDir:                filepath.Join(globalDir, "scope-barriers"),
 		MissionRef:              cfg.MissionRef,
 		DisableAutoResumeQueued: true,
-	})
+	}, engineOpts...)
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("workbench: 启动 engine 失败: %w", err),
