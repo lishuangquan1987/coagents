@@ -389,3 +389,20 @@ func TestCardViewFromEngineDeepCopiesReferences(t *testing.T) {
 		t.Fatal("返回的两次映射结果不应共享可变内存")
 	}
 }
+
+// TestCardCommandUsesCachedFailureRetryOnlyForSafeKinds 验证 SubmitCardCommand 选择提交路径的纯判据：
+// manual.approve/package.merge 是危险动作，不得复用 submitEngineCommand 的「已缓存失败换新 attempt ID
+// 重试」（必须始终以调用方 actionID 原样提交、由 Engine 按原 ID 对账/幂等）；questions.answer/
+// stop.abandon 保持 P4b 旧的允许语义。
+func TestCardCommandUsesCachedFailureRetryOnlyForSafeKinds(t *testing.T) {
+	for _, kind := range []string{engine.CmdManualApprove, engine.CmdPackageMerge} {
+		if cardCommandUsesCachedFailureRetry(kind) {
+			t.Fatalf("危险动作 kind=%q 不得允许缓存失败换新 attempt ID 重试", kind)
+		}
+	}
+	for _, kind := range []string{engine.CmdQuestionAnswer, engine.CmdAbandonStop} {
+		if !cardCommandUsesCachedFailureRetry(kind) {
+			t.Fatalf("P4b 快速命令 kind=%q 应保持原有缓存失败重试语义", kind)
+		}
+	}
+}

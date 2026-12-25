@@ -119,7 +119,8 @@ func m3P4bAbandonCard() CardView {
 	}
 }
 
-// m3P4bUnwiredActionCards 模拟服务端错误地把 P4c/P4d 动作全部标 Enabled=true：P4b 客户端不得渲染/确认/发送。
+// m3P4bUnwiredActionCards 模拟服务端把 merge/approve（P4c，现已接线）与 retry/rework（P4d，仍未接线）
+// 动作全部标 Enabled=true：P4c 只渲染/确认 merge→merge、approve→approve；P4d retry/rework 不渲染/不确认/不发送。
 func m3P4bUnwiredActionCards() []CardView {
 	return []CardView{
 		{
@@ -996,12 +997,10 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	f := newM3P4bFake(cards...)
 	c := NewM3Controller(f)
 
-	// 未接线动作即使 Enabled=true 也不确认、不发送。
+	// P4d 未接线动作（retry/rework）即使 Enabled=true 也不确认、不发送。
 	for _, tc := range []struct{ cardID, action, want string }{
-		{"card-merge-unwired", "merge", "P4b 未接线"},
-		{"card-approval-unwired", "approve", "P4b 未接线"},
-		{"card-review-unwired", "retry", "P4b 未接线"},
-		{"card-review-unwired", "rework", "P4b 未接线"},
+		{"card-review-unwired", "retry", "P4d 未接线"},
+		{"card-review-unwired", "rework", "P4d 未接线"},
 	} {
 		c.CardAction(tc.cardID, tc.action)
 		if c.View().CardConfirm != nil {
@@ -1011,11 +1010,34 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 			t.Fatalf("未接线动作 %s/%s 应 Notice %q：%q", tc.cardID, tc.action, tc.want, c.View().Notice)
 		}
 	}
-	for _, id := range []string{"card-merge-unwired", "card-approval-unwired", "card-review-unwired"} {
-		card := m3TestViewCard(t, c.View(), id)
-		if got := m3P4bCardActions(card); len(got) != 0 {
-			t.Fatalf("P4b 不得渲染 %s 的 P4c/P4d 动作：%+v", id, got)
+	// P4c 已接线的 merge/approve：Enabled 时首次 CardAction 也只建立确认、不发送；Cancel 后无残留。
+	for _, tc := range []struct{ cardID, action, kind string }{
+		{"card-merge-unwired", "merge", "package.merge"},
+		{"card-approval-unwired", "approve", "manual.approve"},
+	} {
+		c.CardAction(tc.cardID, tc.action)
+		confirm := c.View().CardConfirm
+		if confirm == nil || confirm.CardID != tc.cardID || confirm.Action != tc.action ||
+			confirm.CommandKind != tc.kind || confirm.Reason != "" || confirm.ReviewedDiff {
+			t.Fatalf("P4c 动作 %s/%s 应只建立确认：%+v", tc.cardID, tc.action, confirm)
 		}
+		c.CancelCardConfirm()
+	}
+	if len(f.commandCopies()) != 0 {
+		t.Fatalf("CardAction 只建立确认，不得调用 sink：%+v", f.commandCopies())
+	}
+	for _, tc := range []struct{ cardID, action, kind string }{
+		{"card-merge-unwired", "merge", "package.merge"},
+		{"card-approval-unwired", "approve", "manual.approve"},
+	} {
+		card := m3TestViewCard(t, c.View(), tc.cardID)
+		got := m3CardRenderActions(card)
+		if len(got) != 1 || got[0].Action != tc.action || got[0].CommandKind != tc.kind || !got[0].Dangerous {
+			t.Fatalf("P4c 应渲染 %s 的 %s 动作：%+v", tc.cardID, tc.action, got)
+		}
+	}
+	if card := m3TestViewCard(t, c.View(), "card-review-unwired"); len(m3CardRenderActions(card)) != 0 {
+		t.Fatalf("P4d retry/rework 动作仍不得渲染：%+v", m3CardRenderActions(card))
 	}
 
 	// 不存在的卡/动作。
@@ -1044,12 +1066,12 @@ func TestM3CardActionOnlyP4bWhitelistAndEnabled(t *testing.T) {
 	if c.View().CardConfirm != nil || !strings.Contains(c.View().Notice, "已放弃等待") {
 		t.Fatalf("Abandoned 卡不得再次确认：confirm=%+v notice=%q", c.View().CardConfirm, c.View().Notice)
 	}
-	// CommandKind 与 P4b 白名单不符：拒绝、不设确认，也不作为可支持动作渲染。
+	// CommandKind 与 P4c 白名单不符：拒绝、不设确认，也不作为可支持动作渲染。
 	c.CardAction("card-abandon-mismatch", "abandon")
-	if c.View().CardConfirm != nil || !strings.Contains(c.View().Notice, "不在 P4b 白名单") {
+	if c.View().CardConfirm != nil || !strings.Contains(c.View().Notice, "不在 P4c 白名单") {
 		t.Fatalf("CommandKind 不符的 abandon 不得确认：confirm=%+v notice=%q", c.View().CardConfirm, c.View().Notice)
 	}
-	if got := m3P4bCardActions(mismatch); len(got) != 0 {
+	if got := m3CardRenderActions(mismatch); len(got) != 0 {
 		t.Fatalf("CommandKind 不符的 abandon 不应渲染为已支持动作：%+v", got)
 	}
 	// 缺 StepID：无法安全绑定目标，拒绝。
@@ -1555,7 +1577,7 @@ func TestM3CardActionConfirmMinimalAbandonCardWithoutPayload(t *testing.T) {
 			Action: "abandon", Label: "放弃等待", CommandKind: "stop.abandon", Enabled: true, Dangerous: true,
 		}},
 	}
-	if got := m3P4bCardActions(card); len(got) != 1 || got[0].Action != "abandon" {
+	if got := m3CardRenderActions(card); len(got) != 1 || got[0].Action != "abandon" {
 		t.Fatalf("最小 abandon 卡（无 Abandon 负载但 StepID 可确定）应渲染 enabled abandon 动作：%+v", got)
 	}
 	if _, stepID, ok, why := m3AbandonActionState(card); !ok || stepID != "step-min" {
@@ -1589,7 +1611,7 @@ func TestM3CardActionConfirmMinimalAbandonCardWithoutPayload(t *testing.T) {
 	abandoned := card
 	abandoned.ID = "card-abandon-minimal-abandoned"
 	abandoned.Abandon = &AbandonCardView{StepID: "step-min", Abandoned: true, Warning: "已放弃等待：保留墓碑与写域阻断"}
-	if got := m3P4bCardActions(abandoned); len(got) != 0 {
+	if got := m3CardRenderActions(abandoned); len(got) != 0 {
 		t.Fatalf("Abandoned=true 的卡不得渲染动作按钮：%+v", got)
 	}
 	f.setCardsFor("s1", []CardView{abandoned})
@@ -1612,10 +1634,19 @@ func TestM3CardActionConfirmMinimalAbandonCardWithoutPayload(t *testing.T) {
 // 其它 P4c/P4d/未知动作即使 Enabled=true 也不渲染；禁用原因来自真实字段；草稿/选项 helper 按原文/trim 口径。
 func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 	fixture := m3P4CardsFixture()
-	// P4a 夹具：merge/approve Enabled 也不支持；question CanAnswer=false 只读；abandon Enabled 是唯一 P4b 交互。
+	// P4a 夹具：P4c 下 approval 的 approve、merge 的 merge、abandon 的 abandon 都是合法需确认交互；
+	// question（CanAnswer=false）与 review 仍无原生动作按钮。
 	for i, card := range fixture {
-		got := m3P4bCardActions(card)
+		got := m3CardRenderActions(card)
 		switch card.ID {
+		case "card-merge-run-1-pkg-a":
+			if len(got) != 1 || got[0].Action != "merge" || got[0].CommandKind != "package.merge" || !got[0].Dangerous {
+				t.Fatalf("fixture[%d] merge 卡应渲染唯一的 merge 动作：%+v", i, got)
+			}
+		case "card-approval-run-1-pkg-c":
+			if len(got) != 1 || got[0].Action != "approve" || got[0].CommandKind != "manual.approve" || !got[0].Dangerous {
+				t.Fatalf("fixture[%d] approval 卡应渲染唯一的 approve 动作：%+v", i, got)
+			}
 		case "card-abandon-run-1-step-w":
 			if len(got) != 1 || got[0].Action != "abandon" || got[0].CommandKind != "stop.abandon" || !got[0].Dangerous {
 				t.Fatalf("fixture[%d] abandon 卡应渲染唯一的 abandon 动作：%+v", i, got)
@@ -1636,7 +1667,7 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 	if ok, why := m3QuestionAnswerable(canAnswer); !ok {
 		t.Fatalf("pending+CanAnswer=true 且 answer enabled 应可答：%s", why)
 	}
-	if got := m3P4bCardActions(canAnswer); len(got) != 0 {
+	if got := m3CardRenderActions(canAnswer); len(got) != 0 {
 		t.Fatalf("answer 不应作为额外动作按钮渲染（只由提交控件承载）：%+v", got)
 	}
 	// 选项选中态来自 DraftAnswers（trim 口径），空草稿无选中项。
@@ -1661,10 +1692,22 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 		t.Fatalf("CanAnswer=false 应展示 AnswerReason：ok=%v why=%q", ok, why)
 	}
 
-	// 未接线动作即使 Enabled=true 也不渲染；retry/rework 也是如此。
+	// P4c 已接线：merge/approve 动作渲染；P4d retry/rework 即使 Enabled=true 也不渲染。
 	for _, card := range m3P4bUnwiredActionCards() {
-		if got := m3P4bCardActions(card); len(got) != 0 {
-			t.Fatalf("%q 的 P4c/P4d 动作不得渲染：%+v", card.ID, got)
+		got := m3CardRenderActions(card)
+		switch card.ID {
+		case "card-merge-unwired":
+			if len(got) != 1 || got[0].Action != "merge" {
+				t.Fatalf("merge 卡的 P4c merge 动作应渲染：%+v", got)
+			}
+		case "card-approval-unwired":
+			if len(got) != 1 || got[0].Action != "approve" {
+				t.Fatalf("approval 卡的 P4c approve 动作应渲染：%+v", got)
+			}
+		default:
+			if len(got) != 0 {
+				t.Fatalf("%q 的 P4d/未接线动作不得渲染：%+v", card.ID, got)
+			}
 		}
 	}
 	// abandon 卡上同时混入 merge/approve/rework 时只渲染 abandon。
@@ -1674,20 +1717,20 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 		CardButton{Action: "approve", Label: "放行", CommandKind: "manual.approve", Enabled: true, Dangerous: true},
 		CardButton{Action: "retry", Label: "重试", CommandKind: "rework.retry", Enabled: true},
 	)
-	if got := m3P4bCardActions(mixed); len(got) != 1 || got[0].Action != "abandon" {
-		t.Fatalf("abandon 卡只应渲染 P4b 白名单动作：%+v", got)
+	if got := m3CardRenderActions(mixed); len(got) != 1 || got[0].Action != "abandon" {
+		t.Fatalf("abandon 卡只应渲染该卡型白名单动作：%+v", got)
 	}
 
 	// Abandoned 卡只读（不渲染按钮）；disabled abandon 渲染禁用按钮 + 真实原因；CommandKind 不符不渲染。
 	abandoned := m3P4bAbandonCard()
 	abandoned.Abandon.Abandoned = true
-	if got := m3P4bCardActions(abandoned); len(got) != 0 {
+	if got := m3CardRenderActions(abandoned); len(got) != 0 {
 		t.Fatalf("已放弃等待卡不应渲染动作按钮：%+v", got)
 	}
 	disabledAbandon := m3P4bAbandonCard()
 	disabledAbandon.Actions[0].Enabled = false
 	disabledAbandon.Actions[0].DisabledReason = "停止证据已证实，无需放弃等待；仅只读展示"
-	if got := m3P4bCardActions(disabledAbandon); len(got) != 1 {
+	if got := m3CardRenderActions(disabledAbandon); len(got) != 1 {
 		t.Fatalf("disabled abandon 应渲染为禁用按钮（可显示原因）：%+v", got)
 	}
 	if _, _, ok, reason := m3AbandonActionState(disabledAbandon); ok || !strings.Contains(reason, "停止证据已证实") {
@@ -1695,10 +1738,10 @@ func TestM3P4bRenderingHelpersOnlyExposeWiredInteractiveControls(t *testing.T) {
 	}
 	badKind := m3P4bAbandonCard()
 	badKind.Actions[0].CommandKind = "manual.approve"
-	if got := m3P4bCardActions(badKind); len(got) != 0 {
+	if got := m3CardRenderActions(badKind); len(got) != 0 {
 		t.Fatalf("CommandKind 不符的 abandon 不得渲染为已支持动作：%+v", got)
 	}
-	if _, _, ok, reason := m3AbandonActionState(badKind); ok || !strings.Contains(reason, "不在 P4b 白名单") {
+	if _, _, ok, reason := m3AbandonActionState(badKind); ok || !strings.Contains(reason, "不在 P4c 白名单") {
 		t.Fatalf("CommandKind 不符应拒绝且给出原因：ok=%v reason=%q", ok, reason)
 	}
 

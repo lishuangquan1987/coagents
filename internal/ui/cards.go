@@ -159,8 +159,8 @@ type CardButton struct {
 	CommandKind    string
 	Enabled        bool
 	DisabledReason string
-	// Dangerous 表示该动作必须二次确认：P4b 的 abandon 只由 CardAction 打开确认面板，
-	// 由 ConfirmCardAction 在用户二次确认后才发送；其它 P4c+ 动作在 P4b 不渲染、不发送。
+	// Dangerous 表示该动作必须二次确认：P4c 的 approve/merge 与 P4b 的 abandon 都只由 CardAction
+	// 打开确认面板，由 ConfirmCardAction 在用户二次确认后才发送；retry/rework 等 P4d 动作不渲染、不发送。
 	Dangerous bool
 }
 
@@ -260,7 +260,8 @@ const (
 // 它不绑定任何可变业务状态：卡片的新旧、可用性与结论完全来自 provider 字段；
 // P4a 展示 Question/Review/Approval/Merge/Abandon 中已有的只读事实；P4b 起
 // M3Controller 按 Card.Status/Question.CanAnswer/Actions 决定是否渲染可答控件与
-// abandon 确认入口（approve/merge/retry/rework 仍不在 P4b 渲染或发送）。
+// abandon 确认入口；P4c 起 approval/merge 卡分别按 Engine claims 渲染 approve/merge 确认入口
+// （retry/rework 等 P4d 动作仍不渲染或发送）。
 // DraftAnswers 只承载 M3Controller 的本地回答草稿 overlay，不修改 Question.Answers 的持久值。
 type CardView struct {
 	ID        string

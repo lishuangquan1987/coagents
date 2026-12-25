@@ -10,13 +10,17 @@ import (
 	"strings"
 )
 
-// P4b 卡片动作/命令协议常量。UI 不 import internal/engine：这里固定的是与 Engine 命令协议一致的
+// P4c 卡片动作/命令协议常量。UI 不 import internal/engine：这里固定的是与 Engine 命令协议一致的
 // 动作名、命令 Kind 与本地单用户审计标签（只是审计字段，不是安全身份认证）。
 const (
 	m3CardActionAnswer  = "answer"
+	m3CardActionApprove = "approve"
+	m3CardActionMerge   = "merge"
 	m3CardActionAbandon = "abandon"
 
 	m3CardCommandKindQuestionAnswer = "questions.answer"
+	m3CardCommandKindManualApprove  = "manual.approve"
+	m3CardCommandKindPackageMerge   = "package.merge"
 	m3CardCommandKindAbandonStop    = "stop.abandon"
 
 	m3CardActorLocalUser = "local-user"
@@ -26,30 +30,89 @@ const (
 // 它只在用户点击 CardAction 后出现，记录被确认的目标与当前输入；故意没有 Confirmed 字段：
 // 只有 ConfirmCardAction 在重新校验最新卡片/动作/绑定与必填项后，才会把确认写进命令 payload。
 //
-// P4b 仅 abandon 会设置它：NeedReason=true、NeedReviewedDiff=false、Reason 初始为空。
-// ReviewedDiff 与 CandidateSHA/ExpectedDigest 只供后续 P4c 危险动作（approve/merge）复用同一
-// 确认框架；P4b 的放弃等待 payload 绝不包含 ReviewedDiff。
+// P4c 的三种危险动作会设置它：abandon（放弃等待）、approve（人工复核放行）、merge（确认合并）。
+// 三种动作的 Reason 初始为空且必填；approve 还要求用户显式勾选 ReviewedDiff，merge/abandon 不显示
+// 也不发送该字段。Review 差异、候选、摘要等绑定值必须在首次点击时冻结并原样展示，确认时重新校验。
 //
 // StepID/MemberID/StepStatus 是首次 CardAction 时冻结的目标摘要（来源当前最新卡片的
 // Card.StepID/Abandon.StepID、Abandon.MemberID、Abandon.StepStatus）：确认区据此展示「对哪个
 // 步骤/成员确认」；ConfirmCardAction 必须把最新 View 重新算出的 StepID 与这里的 StepID 比对，
 // 不一致即拒绝，绝不把用户没看过的另一个步骤当作确认目标发送。
+//
+// RunID/PackageID 是首次 CardAction 时冻结的归属目标（P4c 的 approve/merge 必须非空；abandon 也
+// 记录非空的 RunID 与卡片 PackageID）；CandidateSHA/ExpectedDigest 冻结被授权的精确候选与
+// 预期摘要。ConfirmCardAction 必须用最新 View 重新算出的同名字段逐一比对，任一变化即拒绝发送。
+// ManualOnly/WorkMode 只用于确认区展示合并目标事实（不进入任何命令 payload）。
 type CardConfirmView struct {
-	CardID           string
-	Action           string
-	Label            string
-	CommandKind      string
-	Title            string
-	StepID           string
-	MemberID         string
-	StepStatus       string
-	CandidateSHA     string
-	ExpectedDigest   string
+	CardID      string
+	Action      string
+	Label       string
+	CommandKind string
+	Title       string
+	// RunID 是首次点击时冻结的目标 run（Card.RunID）；确认时必须与最新卡一致。
+	RunID string
+	// PackageID 是首次点击时冻结的目标工作包（Card.PackageID 与 Approval/Merge.PackageID 一致后的值）。
+	PackageID      string
+	StepID         string
+	MemberID       string
+	StepStatus     string
+	CandidateSHA   string
+	ExpectedDigest string
+	// ManualOnly/WorkMode 是 merge 目标在首次点击时的只读事实，仅用于确认区展示。
+	ManualOnly       bool
+	WorkMode         string
 	Reason           string
 	NeedReason       bool
 	NeedReviewedDiff bool
 	ReviewedDiff     bool
 	Dangerous        bool
+}
+
+// m3CardSubmittingText 是异步提交期间确认区/按钮/Notice 统一显示的固定文案（供渲染与测试引用）。
+const m3CardSubmittingText = "正在提交…（等待 Engine 合并结果）"
+
+// m3CardSubmittingNotice 返回异步提交进行中的统一 Notice 错误：提示等待 Engine 结果，且本次重复点击未发送。
+func m3CardSubmittingNotice() error {
+	return fmt.Errorf("%s，请稍候；本次未重复发送", m3CardSubmittingText)
+}
+
+// CardSubmittingView 是控制器当前正在异步提交的卡片危险动作快照（M3View.CardSubmitting）。
+// 仅 defaultM3Actions 对 approve/merge 的二次确认在非渲染 goroutine 中调用同步核心时非 nil；
+// 它只表示「正在提交…（等待 Engine 合并结果）」，不是业务成功/发布事实：不本地标 published/approved，
+// 不写 feed。字段为首次点击确认时冻结的值；提交结束或会话切换后清空。
+type CardSubmittingView struct {
+	CardID         string
+	Action         string
+	Label          string
+	CommandKind    string
+	RunID          string
+	PackageID      string
+	CandidateSHA   string
+	ExpectedDigest string
+	Reason         string
+	ReviewedDiff   bool
+}
+
+// m3CardSubmitting 是 cardSubmitting 的内部表示：view 供 View 深拷贝暴露；epoch 与 token 指针用于阻止
+// 切换会话后的旧 goroutine 把结果/提示写回新会话，或清掉新会话的提交状态。
+type m3CardSubmitting struct {
+	view  CardSubmittingView
+	epoch uint64
+}
+
+// m3CardSubmitGuard 标记一次默认层异步提交（仅 approve/merge）；同步 ConfirmCardAction 直接调用时为 nil。
+type m3CardSubmitGuard struct {
+	epoch uint64
+	token *m3CardSubmitting
+}
+
+// cloneCardSubmittingViewFrom 深拷贝内部异步提交快照（调用方持有 c.mu）；nil 保持 nil。
+func cloneCardSubmittingViewFrom(in *m3CardSubmitting) *CardSubmittingView {
+	if in == nil {
+		return nil
+	}
+	out := in.view
+	return &out
 }
 
 // m3CardQuestionAnswerPayload 是 questions.answer 的线上 payload；字段名必须与
@@ -68,6 +131,30 @@ type m3CardAbandonPayload struct {
 	Reason    string `json:"reason"`
 	Actor     string `json:"actor"`
 	StepID    string `json:"stepId"`
+}
+
+// m3CardManualApprovePayload 是 manual.approve 的线上 payload；字段名必须与
+// engine.ManualApprovePayload 的 JSON tag 完全一致。精确 6 键：packageId/candidateSha/
+// reviewedDiff/confirmed/reason/actor；不发送 runId（RunID 只在 CardCommand 顶层）或其它键。
+type m3CardManualApprovePayload struct {
+	PackageID    string `json:"packageId"`
+	CandidateSHA string `json:"candidateSha"`
+	ReviewedDiff bool   `json:"reviewedDiff"`
+	Confirmed    bool   `json:"confirmed"`
+	Reason       string `json:"reason"`
+	Actor        string `json:"actor"`
+}
+
+// m3CardPackageMergePayload 是 package.merge 的线上 payload；字段名必须与
+// engine.PackageMergePayload 的 JSON tag 完全一致。精确 6 键：packageId/candidateSha/
+// expectedDigest/confirmed/reason/actor；不发送 runId，也不发送 reviewedDiff。
+type m3CardPackageMergePayload struct {
+	PackageID      string `json:"packageId"`
+	CandidateSHA   string `json:"candidateSha"`
+	ExpectedDigest string `json:"expectedDigest"`
+	Confirmed      bool   `json:"confirmed"`
+	Reason         string `json:"reason"`
+	Actor          string `json:"actor"`
 }
 
 // m3NonEmpty 返回第一个 TrimSpace 后非空的原文；全空时返回 ""。只用于展示/拒绝原因选择，
@@ -101,34 +188,100 @@ func m3CardActionButton(c CardView, action string) (CardButton, bool) {
 	return CardButton{}, false
 }
 
-// m3P4bCardActionKind 是 P4b 客户端白名单：只有 abandon → stop.abandon。
-// approve/merge/retry/rework/answer 等绝不在此放行（即使服务端误标 Enabled=true）。
-func m3P4bCardActionKind(action string) (string, bool) {
-	if action == m3CardActionAbandon {
+// m3CardActionKind 是 P4c 客户端危险动作白名单：approve → manual.approve，merge → package.merge，
+// abandon → stop.abandon。answer 只能经 SubmitCardAnswer；retry/rework/未知动作一律不在此放行
+// （即使服务端误标 Enabled=true）。
+func m3CardActionKind(action string) (string, bool) {
+	switch action {
+	case m3CardActionApprove:
+		return m3CardCommandKindManualApprove, true
+	case m3CardActionMerge:
+		return m3CardCommandKindPackageMerge, true
+	case m3CardActionAbandon:
 		return m3CardCommandKindAbandonStop, true
 	}
 	return "", false
 }
 
-// m3P4bCardActions 返回 P4b 原生渲染的卡片动作（仅 abandon）。
-// answer 由问题卡的提交控件承载；approve/merge/retry/rework 属 P4c/P4d，即使 Enabled=true
-// 也不在 P4b 渲染或发送。已放弃等待或无法确定 StepID 的卡不渲染按钮（只读展示）；命令 Kind
-// 与白名单不符的动作不当作已支持动作渲染。
-func m3P4bCardActions(card CardView) []CardButton {
-	if card.Kind != CardKindAbandon {
-		return nil
+// m3CardActionLabel 返回危险动作的中文名称（只用于默认按钮/确认区/Notice 文案，不用于业务匹配）。
+func m3CardActionLabel(action string) string {
+	switch action {
+	case m3CardActionApprove:
+		return "人工复核放行"
+	case m3CardActionMerge:
+		return "确认合并"
+	case m3CardActionAbandon:
+		return "放弃等待"
 	}
-	if card.Abandon != nil && card.Abandon.Abandoned {
-		return nil
+	return "确认动作"
+}
+
+// m3CardConfirmPrefix 返回确认失败/未发送提示的动作前缀（旧 P4b 的 abandon 文案「确认放弃等待」保持不变）。
+func m3CardConfirmPrefix(action string) string {
+	switch action {
+	case m3CardActionApprove:
+		return "确认人工复核放行"
+	case m3CardActionMerge:
+		return "确认合并"
+	case m3CardActionAbandon:
+		return "确认放弃等待"
 	}
-	btn, ok := m3CardActionButton(card, m3CardActionAbandon)
+	return "确认卡片动作"
+}
+
+// m3CardNativeAction 返回某卡型唯一支持的 P4c 原生危险动作与命令 Kind：
+// approval→approve/manual.approve，merge→merge/package.merge，abandon→abandon/stop.abandon。
+// 其它卡型（question/review/未知）没有原生危险动作；answer 由问题卡提交控件承载。
+func m3CardNativeAction(kind string) (action, commandKind string, ok bool) {
+	switch kind {
+	case CardKindApproval:
+		return m3CardActionApprove, m3CardCommandKindManualApprove, true
+	case CardKindMerge:
+		return m3CardActionMerge, m3CardCommandKindPackageMerge, true
+	case CardKindAbandon:
+		return m3CardActionAbandon, m3CardCommandKindAbandonStop, true
+	}
+	return "", "", false
+}
+
+// m3CardActionReadOnly 判断卡片对某危险动作是否已处于终结只读状态（只读展示、不渲染按钮、不允许确认）：
+// abandon 已放弃；merge 已发布（Published=true 或卡片状态 published）；approval 已通过/已发布/待验收。
+func m3CardActionReadOnly(card CardView, action string) bool {
+	switch action {
+	case m3CardActionAbandon:
+		return card.Abandon != nil && card.Abandon.Abandoned
+	case m3CardActionApprove:
+		return m3ApprovalTerminalStatus(card.Status)
+	case m3CardActionMerge:
+		return (card.Merge != nil && card.Merge.Published) || strings.TrimSpace(card.Status) == "published"
+	}
+	return true
+}
+
+// m3CardRenderActions 返回 P4c 渲染层允许显示的卡片动作：每个支持的卡型只取对应的唯一危险动作
+// （approval 仅 approve、merge 仅 merge、abandon 仅 abandon），其它动作（answer/retry/rework/未知）
+// 即使 Enabled=true 也不渲染。已终结只读的卡（已放弃/已发布/审批已过或待验收）不渲染按钮；状态校验
+// 通过的显示可点按钮；Engine 明确禁用且给出真实 DisabledReason 的显示禁用按钮（无原因不显示）；
+// Enabled 但目标绑定不完整的动作不显示为可点按钮（CardAction 也会拒绝并说明原因）。
+func m3CardRenderActions(card CardView) []CardButton {
+	action, kind, ok := m3CardNativeAction(card.Kind)
 	if !ok {
 		return nil
 	}
-	if btn.CommandKind != "" && btn.CommandKind != m3CardCommandKindAbandonStop {
+	if m3CardActionReadOnly(card, action) {
 		return nil
 	}
-	if _, ok := m3AbandonStepID(card); !ok {
+	btn, found := m3CardActionButton(card, action)
+	if !found {
+		return nil
+	}
+	if btn.CommandKind != "" && btn.CommandKind != kind {
+		return nil
+	}
+	if _, ready, _ := m3CardActionState(card, action); ready {
+		return []CardButton{btn}
+	}
+	if btn.Enabled || strings.TrimSpace(btn.DisabledReason) == "" {
 		return nil
 	}
 	return []CardButton{btn}
@@ -258,6 +411,28 @@ func m3AbandonActionID(card CardView, stepID, reason string) string {
 		card.RunID, card.ID, stepID, "confirmed=true", "actor="+m3CardActorLocalUser, reason)
 }
 
+// m3ManualApproveActionID 生成 manual.approve 的稳定 actionID：
+// m3CardActionID("manual.approve", RunID, CardID, PackageID, CandidateSHA, "reviewedDiff=true",
+// "confirmed=true", "actor=local-user", Reason原文)。
+// 覆盖命令 Kind、归属目标、候选与复核确认常量/原因原文等全部授权绑定；同绑定同内容重复得到同 ID
+// （Engine ledger 幂等），改原因/候选/包/RunID 任一换新 ID；不含时间戳或随机数。
+func m3ManualApproveActionID(confirm CardConfirmView) string {
+	return m3CardActionID(m3CardCommandKindManualApprove,
+		confirm.RunID, confirm.CardID, confirm.PackageID, confirm.CandidateSHA,
+		"reviewedDiff=true", "confirmed=true", "actor="+m3CardActorLocalUser, confirm.Reason)
+}
+
+// m3PackageMergeActionID 生成 package.merge 的稳定 actionID：
+// m3CardActionID("package.merge", RunID, CardID, PackageID, CandidateSHA, ExpectedDigest,
+// "confirmed=true", "actor=local-user", Reason原文)。
+// 覆盖命令 Kind、归属目标、候选/预期摘要与确认常量/原因原文等全部授权绑定；同绑定同内容重复得到同 ID，
+// 改原因/候选/摘要/包/RunID 任一换新 ID；不含时间戳或随机数，也不包含 merge 不发送的 ReviewedDiff。
+func m3PackageMergeActionID(confirm CardConfirmView) string {
+	return m3CardActionID(m3CardCommandKindPackageMerge,
+		confirm.RunID, confirm.CardID, confirm.PackageID, confirm.CandidateSHA, confirm.ExpectedDigest,
+		"confirmed=true", "actor="+m3CardActorLocalUser, confirm.Reason)
+}
+
 // m3AbandonStepID 返回放弃等待要提交的 StepID：Card.StepID 与 Abandon.StepID 都非空时必须一致，
 // 只有一个非空时用该值；都空则不能确认（不猜 tombstone）。
 func m3AbandonStepID(c CardView) (string, bool) {
@@ -300,7 +475,7 @@ func m3AbandonTarget(card CardView) (stepID, memberID, stepStatus string, ok boo
 }
 
 // m3AbandonActionState 校验 abandon 危险动作的当前可提交性（CardAction 与 ConfirmCardAction 共用）：
-// 必须是 abandon 卡、已放弃等待的卡不能再次确认、动作存在且 Enabled、命令 Kind 属于 P4b 白名单、
+// 必须是 abandon 卡、已放弃等待的卡不能再次确认、动作存在且 Enabled、命令 Kind 属于 P4c 白名单、
 // StepID 可确定（取 Card.StepID 或 Abandon.StepID）。Abandon 只读负载可以缺省——危险动作的权威
 // 门槛是 Engine 的 Action.Enabled；有负载时同时拒绝 Abandoned=true 的陈旧 Enabled 声明。
 // 返回 reason 是真实禁用/不可用原因。
@@ -313,7 +488,7 @@ func m3AbandonActionState(c CardView) (btn CardButton, stepID string, ok bool, r
 		return CardButton{}, "", false, "当前卡片没有放弃等待动作"
 	}
 	if btn.CommandKind != "" && btn.CommandKind != m3CardCommandKindAbandonStop {
-		return btn, "", false, fmt.Sprintf("放弃等待动作的命令 %q 不在 P4b 白名单", btn.CommandKind)
+		return btn, "", false, fmt.Sprintf("放弃等待动作的命令 %q 不在 P4c 白名单", btn.CommandKind)
 	}
 	if c.Abandon != nil && c.Abandon.Abandoned {
 		return btn, "", false, "已放弃等待，不能重复提交"
@@ -326,6 +501,165 @@ func m3AbandonActionState(c CardView) (btn CardButton, stepID string, ok bool, r
 		return btn, "", false, "放弃等待卡缺少可确认的 StepID 或 StepID 不一致"
 	}
 	return btn, stepID, true, ""
+}
+
+// m3ApprovalTerminalStatus 判断人工复核卡状态是否已终结为不可再人工放行（只读）：passed（已通过）、
+// published（已发布）、awaiting-acceptance（已登记人工待验收，后续走合并确认而非再次放行）、
+// done（工作包已结束）。
+func m3ApprovalTerminalStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case "passed", "published", "awaiting-acceptance", "done":
+		return true
+	}
+	return false
+}
+
+// m3CardPackageID 解析要冻结/提交的 PackageID：Card.PackageID 与负载 PackageID 都非空时必须一致，
+// 只有一个非空时用该值，都为空则不能确认（不凭卡 ID/其它字段猜测）。返回去除首尾空白后的值。
+func m3CardPackageID(cardPackageID, innerPackageID string) (string, bool) {
+	top := strings.TrimSpace(cardPackageID)
+	inner := strings.TrimSpace(innerPackageID)
+	if top != "" && inner != "" && top != inner {
+		return "", false
+	}
+	if top == "" {
+		top = inner
+	}
+	if top == "" {
+		return "", false
+	}
+	return top, true
+}
+
+// m3CardActionTarget 是 CardAction/ConfirmCardAction 从最新 View 解析出的危险动作目标（最新绑定值）。
+// Button 为 Engine 声明的动作；其余字段只做冻结/展示/比对，绝不来自调用方输入或本地猜测。
+type m3CardActionTarget struct {
+	Button         CardButton
+	RunID          string
+	PackageID      string
+	CandidateSHA   string
+	ExpectedDigest string
+	StepID         string
+	MemberID       string
+	StepStatus     string
+	ManualOnly     bool
+	WorkMode       string
+}
+
+// m3ApproveActionState 校验人工复核放行（manual.approve）的当前可提交性：
+// 必须是 approval 卡、未处于 passed/published/awaiting-acceptance 只读状态、approve 动作存在且 Enabled、
+// CommandKind（非空时）为 manual.approve；Approval 负载与 CandidateSHA 非空（绝不凭当前 HEAD 猜候选）；
+// RunID/PackageID 由调用方在 m3CardActionState/Confirm 中统一要求非空，PackageID 须与 Card/负载一致。
+func m3ApproveActionState(card CardView) (target m3CardActionTarget, ok bool, reason string) {
+	if card.Kind != CardKindApproval {
+		return m3CardActionTarget{}, false, "只有人工复核卡可提交人工复核放行"
+	}
+	btn, found := m3CardActionButton(card, m3CardActionApprove)
+	if !found {
+		return m3CardActionTarget{}, false, "当前卡片没有人工复核放行动作"
+	}
+	if btn.CommandKind != "" && btn.CommandKind != m3CardCommandKindManualApprove {
+		return m3CardActionTarget{Button: btn}, false, fmt.Sprintf("人工复核放行动作的命令 %q 不在 P4c 白名单", btn.CommandKind)
+	}
+	if m3ApprovalTerminalStatus(card.Status) {
+		return m3CardActionTarget{Button: btn}, false, m3NonEmpty(btn.DisabledReason,
+			fmt.Sprintf("人工复核卡状态 %q 已不可放行，仅只读展示", card.Status))
+	}
+	if !btn.Enabled {
+		return m3CardActionTarget{Button: btn}, false, m3NonEmpty(btn.DisabledReason, "人工复核放行动作当前不可用")
+	}
+	if card.Approval == nil {
+		return m3CardActionTarget{Button: btn}, false, "人工复核卡缺少候选详情，无法确认 CandidateSHA"
+	}
+	candidate := card.Approval.CandidateSHA
+	if strings.TrimSpace(candidate) == "" {
+		return m3CardActionTarget{Button: btn}, false, "人工复核卡缺少 CandidateSHA，不能凭当前 HEAD 猜测"
+	}
+	// 即使异常 provider 把 blocker 卡标成 Enabled，也不允许人工放行覆盖 blocker/失败分片（Engine 正常
+	// claims 已禁用时会先走上面的 DisabledReason 分支，保留 Engine 更具体的原因）。
+	if card.Approval.BlockerBlocked {
+		return m3CardActionTarget{Button: btn}, false, "人工复核卡存在 blocker/失败分片，人工放行不能覆盖"
+	}
+	packageID, pkgOK := m3CardPackageID(card.PackageID, card.Approval.PackageID)
+	if !pkgOK {
+		return m3CardActionTarget{Button: btn}, false, "人工复核卡缺少可确认的 PackageID，或卡片与候选的 PackageID 不一致"
+	}
+	return m3CardActionTarget{Button: btn, RunID: card.RunID, PackageID: packageID, CandidateSHA: candidate}, true, ""
+}
+
+// m3MergeActionState 校验确认合并（package.merge）的当前可提交性：
+// 必须是 merge 卡、未 published、merge 动作存在且 Enabled、CommandKind（非空时）为 package.merge；
+// Merge 负载非空且 Pending=true、Published=false、WorkMode 必须精确为 "manual"（空/auto 拒绝）；
+// CandidateSHA/ExpectedDigest 非空；PackageID 须与 Card/Merge 一致；RunID 由调用方统一要求非空。
+func m3MergeActionState(card CardView) (target m3CardActionTarget, ok bool, reason string) {
+	if card.Kind != CardKindMerge {
+		return m3CardActionTarget{}, false, "只有合并卡可提交确认合并"
+	}
+	btn, found := m3CardActionButton(card, m3CardActionMerge)
+	if !found {
+		return m3CardActionTarget{}, false, "当前卡片没有确认合并动作"
+	}
+	if btn.CommandKind != "" && btn.CommandKind != m3CardCommandKindPackageMerge {
+		return m3CardActionTarget{Button: btn}, false, fmt.Sprintf("确认合并动作的命令 %q 不在 P4c 白名单", btn.CommandKind)
+	}
+	m := card.Merge
+	if (m != nil && m.Published) || strings.TrimSpace(card.Status) == "published" {
+		return m3CardActionTarget{Button: btn}, false, m3NonEmpty(btn.DisabledReason, "合并已发布，不能重复提交")
+	}
+	if !btn.Enabled {
+		return m3CardActionTarget{Button: btn}, false, m3NonEmpty(btn.DisabledReason, "确认合并动作当前不可用")
+	}
+	if m == nil {
+		return m3CardActionTarget{Button: btn}, false, "合并卡缺少合并详情，无法确认目标候选"
+	}
+	if !m.Pending {
+		return m3CardActionTarget{Button: btn}, false, m3NonEmpty(btn.DisabledReason, "待验收候选尚未登记，不能确认合并")
+	}
+	if m.WorkMode != "manual" {
+		return m3CardActionTarget{Button: btn}, false, fmt.Sprintf("仅 work=manual 支持人工确认合并（当前 WorkMode=%q）；work=auto 由引擎自动合并，不提供人工覆盖", m.WorkMode)
+	}
+	if strings.TrimSpace(m.CandidateSHA) == "" {
+		return m3CardActionTarget{Button: btn}, false, "合并卡缺少 CandidateSHA，不能凭当前 HEAD 猜测"
+	}
+	if strings.TrimSpace(m.ExpectedDigest) == "" {
+		return m3CardActionTarget{Button: btn}, false, "合并卡缺少 ExpectedDigest，无法精确确认待验收候选"
+	}
+	packageID, pkgOK := m3CardPackageID(card.PackageID, m.PackageID)
+	if !pkgOK {
+		return m3CardActionTarget{Button: btn}, false, "合并卡缺少可确认的 PackageID，或卡片与合并负载的 PackageID 不一致"
+	}
+	return m3CardActionTarget{
+		Button: btn, RunID: card.RunID, PackageID: packageID,
+		CandidateSHA: m.CandidateSHA, ExpectedDigest: m.ExpectedDigest,
+		ManualOnly: m.ManualOnly, WorkMode: m.WorkMode,
+	}, true, ""
+}
+
+// m3CardActionState 是 P4c 三种危险动作统一的最新状态校验入口（CardAction 与 ConfirmCardAction 共用）：
+// 返回从最新卡片解析出的目标绑定；ok=false 的 reason 是真实不可用原因。retry/rework/未知动作返回
+// P4d 未接线。它只读最新 View 字段，不发起任何 Engine 调用。
+func m3CardActionState(card CardView, action string) (target m3CardActionTarget, ok bool, reason string) {
+	switch action {
+	case m3CardActionAbandon:
+		btn, _, stateOK, stateReason := m3AbandonActionState(card)
+		if !stateOK {
+			return m3CardActionTarget{Button: btn}, false, stateReason
+		}
+		stepID, memberID, stepStatus, targetOK := m3AbandonTarget(card)
+		if !targetOK {
+			return m3CardActionTarget{Button: btn}, false, "放弃等待卡缺少可确认的 StepID 或 StepID 不一致"
+		}
+		return m3CardActionTarget{
+			Button: btn, RunID: card.RunID, PackageID: strings.TrimSpace(card.PackageID),
+			StepID: stepID, MemberID: memberID, StepStatus: stepStatus,
+		}, true, ""
+	case m3CardActionApprove:
+		return m3ApproveActionState(card)
+	case m3CardActionMerge:
+		return m3MergeActionState(card)
+	default:
+		return m3CardActionTarget{}, false, fmt.Sprintf("P4d 未接线：卡片动作 %q 当前不支持（仅支持 approve/merge/abandon）", action)
+	}
 }
 
 // m3CardCommandSession 校验卡片确属当前活动会话并返回命令 SessionID：卡片 SessionID 非空时
@@ -354,6 +688,44 @@ func m3CardCommandFailure(label string, res CardCommandResult, err error) error 
 		return fmt.Errorf("%s 未被 Engine 接受（status=%q reason=%q commandId=%q）", label, res.Status, res.Reason, res.CommandID)
 	}
 	return nil
+}
+
+// cardSubmitGuardCurrent 报告一次默认层异步提交是否仍属于当前会话 View 与当前提交 token；同步调用（guard==nil）
+// 恒为 true。它只读 c.mu 下的状态，不调用 provider/sink。
+func (c *M3Controller) cardSubmitGuardCurrent(guard *m3CardSubmitGuard) bool {
+	if guard == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionEpoch == guard.epoch && c.cardSubmitting == guard.token
+}
+
+// recordCardActionNotice 是危险动作确认的 Notice 写入：同步调用（guard==nil）保持旧语义；异步提交仅在
+// 会话 epoch 与当前提交 token 都仍匹配时写入，避免旧会话的 goroutine 完成后把错误/提示污染切换后的会话。
+func (c *M3Controller) recordCardActionNotice(guard *m3CardSubmitGuard, err error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if guard != nil && (c.sessionEpoch != guard.epoch || c.cardSubmitting != guard.token) {
+		return err
+	}
+	if err != nil {
+		c.notice = err.Error()
+	} else {
+		c.notice = ""
+	}
+	return err
+}
+
+// finishCardSubmitting 在异步确认核心返回（成功/失败/提前拒绝）后清除本次 submitting 快照。
+// 仅当 token 仍是当前异步提交时清除；会话切换时 resetSessionViewLocked 已清空旧 token，因此旧 goroutine
+// 不会清掉新会话或新提交的状态。
+func (c *M3Controller) finishCardSubmitting(token *m3CardSubmitting) {
+	c.mu.Lock()
+	if token != nil && c.cardSubmitting == token {
+		c.cardSubmitting = nil
+	}
+	c.mu.Unlock()
 }
 
 // currentCardsForActions 为卡片动作取得「最新」卡片：按 M1 当前活动会话重新读取 provider，
@@ -480,15 +852,26 @@ func (c *M3Controller) SubmitCardAnswer(cardID string) bool {
 	return true
 }
 
-// CardAction 是危险动作入口（P4b 仅 abandon）：先按最新 View 校验卡片/动作存在、Enabled 与 P4b
-// 白名单，再只设置待确认快照（pendingConfirm），绝不直接发送命令。
-//   - 不存在/已失效/disabled → Notice 真实原因，不发送、不设确认；
-//   - approve/merge/retry/rework/answer 等未接线动作 → Notice「P4b 未接线」，即使 Enabled=true
+// CardAction 是 P4c 危险动作入口（approve/merge/abandon）：先按最新 View 校验卡片/动作存在、卡型与
+// 动作白名单、Enabled 与目标绑定（候选/摘要/PackageID/Pending/WorkMode/StepID 等），再只设置待确认
+// 快照（pendingConfirm），绝不直接发送命令，也绝不自动勾选 ReviewedDiff。
+//   - 不存在/已失效/disabled/目标不完整 → Notice 真实原因，不发送、不设确认；
+//   - answer 只经 SubmitCardAnswer；retry/rework/未知动作属 P4d/未接线 → Notice，即使 Enabled=true
 //     也不设置确认、不调用 sink；
-//   - abandon Enabled → pendingConfirm{Reason:"", NeedReason:true, NeedReviewedDiff:false,
-//     StepID/MemberID/StepStatus 从当前最新卡冻结}，等待 SetConfirmReason + ConfirmCardAction；
-//     取消由 CancelCardConfirm 清空。
+//   - approve → pendingConfirm{Reason:"", NeedReason:true, NeedReviewedDiff:true, ReviewedDiff:false,
+//     RunID/PackageID/CandidateSHA 从当前最新卡冻结}；merge → NeedReviewedDiff:false，冻结
+//     RunID/PackageID/CandidateSHA/ExpectedDigest/ManualOnly/WorkMode；abandon → 保留 P4b 的
+//     StepID/MemberID/StepStatus 冻结（并记录 RunID/PackageID 以加强一致校验）。
+//   - 取消由 CancelCardConfirm 清空；异步 approve/merge 正在提交期间（CardSubmitting 非 nil）拒绝新的
+//     CardAction 并 Notice「正在提交…」，避免替换 pendingConfirm/并发重复提交。
 func (c *M3Controller) CardAction(cardID, action string) {
+	c.mu.Lock()
+	submitting := c.cardSubmitting != nil
+	c.mu.Unlock()
+	if submitting {
+		_ = c.recordNotice(m3CardSubmittingNotice())
+		return
+	}
 	active, cards, err := c.currentCardsForActions()
 	if err != nil {
 		_ = c.recordNotice(err)
@@ -508,18 +891,14 @@ func (c *M3Controller) CardAction(cardID, action string) {
 		_ = c.recordNotice(errors.New("卡片动作 \"answer\" 不由 CardAction 处理；请使用「提交回答」（SubmitCardAnswer），未发送"))
 		return
 	}
-	if action != m3CardActionAbandon {
-		_ = c.recordNotice(fmt.Errorf("P4b 未接线：卡片动作 %q 当前不支持（仅支持 abandon），未发送", action))
+	if _, supported := m3CardActionKind(action); !supported {
+		_ = c.recordNotice(fmt.Errorf("P4d 未接线：卡片动作 %q 当前不支持（仅支持 approve/merge/abandon），未发送", action))
 		return
 	}
-	abandonBtn, _, ok, reason := m3AbandonActionState(card)
-	if !ok {
-		_ = c.recordNotice(fmt.Errorf("放弃等待未执行：%s", reason))
-		return
-	}
-	stepID, memberID, stepStatus, targetOK := m3AbandonTarget(card)
-	if !targetOK || stepID == "" {
-		_ = c.recordNotice(errors.New("放弃等待未执行：卡片缺少可确认的 StepID"))
+	label := m3CardActionLabel(action)
+	target, ready, reason := m3CardActionState(card, action)
+	if !ready {
+		_ = c.recordNotice(fmt.Errorf("%s未执行：%s", label, reason))
 		return
 	}
 	if _, err := m3CardCommandSession(card, active); err != nil {
@@ -527,15 +906,19 @@ func (c *M3Controller) CardAction(cardID, action string) {
 		return
 	}
 	if strings.TrimSpace(card.RunID) == "" {
-		_ = c.recordNotice(errors.New("放弃等待未执行：卡片缺少 RunID"))
+		_ = c.recordNotice(fmt.Errorf("%s未执行：卡片缺少 RunID", label))
 		return
 	}
+	commandKind, _ := m3CardActionKind(action)
 	confirm := &CardConfirmView{
 		CardID: card.ID, Action: action,
-		Label: m3NonEmpty(abandonBtn.Label, "放弃等待"), CommandKind: m3CardCommandKindAbandonStop,
-		Title: m3CardTitle(card), Reason: "",
-		StepID: stepID, MemberID: memberID, StepStatus: stepStatus,
-		NeedReason: true, NeedReviewedDiff: false, ReviewedDiff: false, Dangerous: true,
+		Label: m3NonEmpty(target.Button.Label, label), CommandKind: commandKind,
+		Title: m3CardTitle(card), RunID: card.RunID, PackageID: target.PackageID,
+		StepID: target.StepID, MemberID: target.MemberID, StepStatus: target.StepStatus,
+		CandidateSHA: target.CandidateSHA, ExpectedDigest: target.ExpectedDigest,
+		ManualOnly: target.ManualOnly, WorkMode: target.WorkMode,
+		Reason: "", NeedReason: true, NeedReviewedDiff: action == m3CardActionApprove,
+		ReviewedDiff: false, Dangerous: true,
 	}
 	c.mu.Lock()
 	c.pendingConfirm = confirm
@@ -544,22 +927,25 @@ func (c *M3Controller) CardAction(cardID, action string) {
 }
 
 // SetConfirmReason 更新待确认动作的原因原文（不 trim、不自动填默认理由、不发送）。
-// 仅当 pendingConfirm 非空时生效；确认时由 ConfirmCardAction 校验 TrimSpace 非空。
+// 仅当 pendingConfirm 非空且没有异步提交在飞（cardSubmitting==nil）时生效；提交期间输入被冻结。
+// 确认时由 ConfirmCardAction 校验 TrimSpace 非空。
 func (c *M3Controller) SetConfirmReason(text string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pendingConfirm == nil {
+	if c.pendingConfirm == nil || c.cardSubmitting != nil {
 		return
 	}
 	c.pendingConfirm.Reason = text
 }
 
-// SetReviewedDiff 更新待确认动作的复核差异勾选（仅当 pendingConfirm 非空时生效；仅为 P4c 预留）。
-// P4b abandon 的 NeedReviewedDiff=false，ConfirmCardAction 绝不把它写进 stop.abandon payload。
+// SetReviewedDiff 更新待确认动作的复核差异勾选（仅当 pendingConfirm 非空且没有异步提交在飞时生效；
+// 只由用户勾选信号调用；提交期间输入被冻结）。
+// 仅 manual.approve 要求并发送 ReviewedDiff=true；merge/abandon 的确认不显示 checkbox，也绝不把该值
+// 写进 package.merge/stop.abandon payload 或 actionID，更不会因它而改变发送条件。
 func (c *M3Controller) SetReviewedDiff(v bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pendingConfirm == nil {
+	if c.pendingConfirm == nil || c.cardSubmitting != nil {
 		return
 	}
 	c.pendingConfirm.ReviewedDiff = v
@@ -567,23 +953,53 @@ func (c *M3Controller) SetReviewedDiff(v bool) {
 
 // CancelCardConfirm 取消待确认动作：清空 pendingConfirm（含 Reason/ReviewedDiff），不发送任何命令，
 // 也不改卡片或 Engine 状态。确认面板显示/重渲染/关闭从不自动确认。
+// 异步提交进行中（cardSubmitting 非 nil）时忽略取消：命令已发出，必须等待真实结果；提交结束后可再取消。
 func (c *M3Controller) CancelCardConfirm() {
 	c.mu.Lock()
-	c.pendingConfirm = nil
+	if c.cardSubmitting == nil {
+		c.pendingConfirm = nil
+	}
 	c.mu.Unlock()
 }
 
-// ConfirmCardAction 提交危险动作的二次确认（P4b 仅 abandon）：
-//   - 要求 pendingConfirm 存在且匹配 cardID/action；再次核对 P4b 白名单；
-//   - 重新读取最新 View，要求卡片/abandon 动作仍存在且 Enabled、未 Abandoned、StepID 可确定；
-//     最新 StepID 必须等于首次点击时冻结并展示的 confirm.StepID（同卡改绑到另一步也拒绝）；
-//     状态变化/禁用/卡消失/StepID 不一致一律拒绝且不发送（保留确认输入，便于状态恢复后重试或用户取消）；
-//   - 必填原因 TrimSpace 后非空（原文入 payload，不 trim）；为空保留确认、Notice、返回 false；
-//   - payload 为 {confirmed:true, reason:原文, actor:"local-user", stepId:...}（绝不带 ReviewedDiff），
-//     Kind=stop.abandon，RunID/SessionID 取卡片，actionID 由 m3AbandonActionID 稳定生成；
-//   - 在锁外同步调用 CardCommandSink；成功（Accepted 或 Duplicate）清 pendingConfirm 与 Notice，
-//     不本地改卡片/abandoned 状态；失败/错误保留确认并 Notice 真实错误，不自动重试/循环。
+// ConfirmCardAction 提交危险动作的二次确认（P4c：approve/merge/abandon）：
+//   - 要求 pendingConfirm 存在且匹配 cardID/action；CommandKind 必须与动作白名单对应的 Kind 精确一致；
+//   - 三种动作都要求 Reason 原文 TrimSpace 非空；approve 还要求确认快照 ReviewedDiff==true（必须由用户
+//     显式勾选），否则 Notice「必须勾选已复核差异」、保留确认、不发送；merge/abandon 忽略 ReviewedDiff；
+//   - 重新读取最新 View（叠加草稿 overlay），按动作重新校验卡/动作存在、Enabled、卡型、CommandKind、
+//     未 abandoned/published/审批已终结，以及目标绑定：approve 的 CandidateSHA、merge 的
+//     CandidateSHA/ExpectedDigest、abandon 的 StepID；同时要求最新 RunID/PackageID 与首次冻结一致。
+//     任一项变化/禁用/卡消失 → Notice 真实原因、保留确认输入、返回 false、不调用 sink；
+//   - 在锁外同步调用 CardCommandSink；调用前重新核对 pending 仍是同一确认且 Reason 未变（approve 还要
+//     ReviewedDiff 未变；其它冻结绑定相同），变了或已取消 → Notice、false、不发送；
+//   - payload 精确：manual.approve 6 键 {packageId,candidateSha,reviewedDiff:true,confirmed:true,reason,actor}；
+//     package.merge 6 键 {packageId,candidateSha,expectedDigest,confirmed:true,reason,actor}；
+//     stop.abandon 4 键 {confirmed:true,reason,actor,stepId}；三者都不发送 runId/其它键；
+//     actionID 分别由 m3ManualApproveActionID/m3PackageMergeActionID/m3AbandonActionID 稳定生成；
+//   - 成功（err==nil 且 Accepted 或 Duplicate）清 pendingConfirm 与 Notice，不本地改卡/不本地
+//     published/不写 feed/不发旧 Submit；失败/错误保留确认与原因/复核勾选并 Notice 真实错误；
+//   - 默认桌面包装层的 approve/merge 异步提交期间（cardSubmitting 非 nil）再次调用会 Notice「正在提交…」
+//     并返回 false、sink 零额外调用；同步核心由 ConfirmCardActionAsync 的 goroutine 以内部 guard 调用。
 func (c *M3Controller) ConfirmCardAction(cardID, action string) bool {
+	c.mu.Lock()
+	submitting := c.cardSubmitting != nil
+	c.mu.Unlock()
+	if submitting {
+		_ = c.recordNotice(m3CardSubmittingNotice())
+		return false
+	}
+	return c.confirmCardActionCore(cardID, action, nil)
+}
+
+// ConfirmCardActionAsync 是 defaultM3Actions 的默认二次确认入口：仅对 approve/merge 的二次确认启动
+// 非渲染 goroutine 运行同步核心（Engine 的真实 Git 合并最长约 60s，不能阻塞 UI 渲染线程）；abandon 与
+// 其它动作仍同步走 ConfirmCardAction。返回 true 表示「已启动异步提交」（对非 approve/merge 表示同步
+// 确认返回 true）；不代表 Engine 已接受，最终结果/错误以 View/Notice 刷新为准。没有待确认、不匹配、
+// 已有提交在飞，或快照自身缺原因/勾选/必填绑定（静态前置校验不通过，等同同步确认）时返回 false 并 Notice。
+func (c *M3Controller) ConfirmCardActionAsync(cardID, action string) bool {
+	if action != m3CardActionApprove && action != m3CardActionMerge {
+		return c.ConfirmCardAction(cardID, action)
+	}
 	c.mu.Lock()
 	pending := c.pendingConfirm
 	if pending == nil || pending.CardID != cardID || pending.Action != action {
@@ -591,100 +1007,235 @@ func (c *M3Controller) ConfirmCardAction(cardID, action string) bool {
 		_ = c.recordNotice(fmt.Errorf("没有待确认的卡片动作 %q（卡片 %q），未发送", action, cardID))
 		return false
 	}
+	if c.cardSubmitting != nil {
+		c.mu.Unlock()
+		_ = c.recordNotice(m3CardSubmittingNotice())
+		return false
+	}
+	confirm := *pending
+	expectedKind, _ := m3CardActionKind(action)
+	// 对快照自身的静态前置校验同步做：不合法时等价于同步确认（不走 goroutine、不设 submitting），
+	// 返回 false 并 Notice 真实原因。通过后才启动异步核心做最新 View 重校验/sink。
+	staticValid := confirm.CommandKind == expectedKind &&
+		strings.TrimSpace(confirm.Reason) != "" &&
+		(action != m3CardActionApprove || confirm.ReviewedDiff) &&
+		strings.TrimSpace(confirm.RunID) != "" &&
+		strings.TrimSpace(confirm.PackageID) != "" &&
+		strings.TrimSpace(confirm.CandidateSHA) != ""
+	if action == m3CardActionMerge {
+		staticValid = staticValid && strings.TrimSpace(confirm.ExpectedDigest) != ""
+	}
+	if !staticValid {
+		c.mu.Unlock()
+		// 同步核心会复跑同一组校验、保留 pending 并写真实 Notice；不会调用 sink（校验在 sink 之前返回）。
+		return c.ConfirmCardAction(cardID, action)
+	}
+	token := &m3CardSubmitting{
+		view: CardSubmittingView{
+			CardID: confirm.CardID, Action: confirm.Action, Label: confirm.Label, CommandKind: confirm.CommandKind,
+			RunID: confirm.RunID, PackageID: confirm.PackageID, CandidateSHA: confirm.CandidateSHA,
+			ExpectedDigest: confirm.ExpectedDigest, Reason: confirm.Reason, ReviewedDiff: confirm.ReviewedDiff,
+		},
+		epoch: c.sessionEpoch,
+	}
+	c.cardSubmitting = token
+	c.notice = ""
+	c.mu.Unlock()
+	go func() {
+		defer c.finishCardSubmitting(token)
+		c.confirmCardActionCore(cardID, action, &m3CardSubmitGuard{epoch: token.epoch, token: token})
+	}()
+	return true
+}
+
+// confirmCardActionCore 是 ConfirmCardAction/ConfirmCardActionAsync 共用的同步核心（既有校验/发送/清理
+// 语义不变）。guard==nil 为同步直接调用；非 nil 为默认层异步提交：所有 Notice 与成功清理只在仍属同一
+// 会话 epoch 且仍是同一提交 token 时生效，避免切换会话后旧 goroutine 把结果/提示写回新会话。
+func (c *M3Controller) confirmCardActionCore(cardID, action string, guard *m3CardSubmitGuard) bool {
+	if guard != nil && !c.cardSubmitGuardCurrent(guard) {
+		return false
+	}
+	c.mu.Lock()
+	pending := c.pendingConfirm
+	if pending == nil || pending.CardID != cardID || pending.Action != action {
+		c.mu.Unlock()
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("没有待确认的卡片动作 %q（卡片 %q），未发送", action, cardID))
+		return false
+	}
 	confirm := *pending
 	c.mu.Unlock()
 
-	if _, supported := m3P4bCardActionKind(action); !supported || action != m3CardActionAbandon {
-		_ = c.recordNotice(fmt.Errorf("P4b 未接线：卡片动作 %q 不能通过确认提交，未发送", action))
+	expectedKind, supported := m3CardActionKind(action)
+	if !supported {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("P4d 未接线：卡片动作 %q 不能通过确认提交，未发送", action))
 		return false
 	}
-	if confirm.CommandKind != m3CardCommandKindAbandonStop {
-		_ = c.recordNotice(fmt.Errorf("确认放弃等待失败：待确认命令 %q 不在 P4b 白名单，未发送", confirm.CommandKind))
+	failPrefix := m3CardConfirmPrefix(action)
+	if confirm.CommandKind != expectedKind {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：待确认命令 %q 不在 P4c 白名单（应为 %q），未发送", failPrefix, confirm.CommandKind, expectedKind))
 		return false
 	}
-	if confirm.StepID == "" {
-		_ = c.recordNotice(errors.New("确认放弃等待失败：待确认目标缺少 StepID，未发送"))
+	if strings.TrimSpace(confirm.Reason) == "" {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：原因必填（不能只含空白），未发送", failPrefix))
 		return false
 	}
-	// abandon 的确认原因永远必填（不依赖将来确认视图是否误设 NeedReason=false）；其它危险动作按其 NeedReason。
-	if (action == m3CardActionAbandon || confirm.NeedReason) && strings.TrimSpace(confirm.Reason) == "" {
-		_ = c.recordNotice(errors.New("确认放弃等待失败：原因必填（不能只含空白），未发送"))
+	if action == m3CardActionApprove && !confirm.ReviewedDiff {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：必须勾选已复核差异（ReviewedDiff=true），未发送", failPrefix))
 		return false
+	}
+	switch action {
+	case m3CardActionApprove:
+		if strings.TrimSpace(confirm.RunID) == "" || strings.TrimSpace(confirm.PackageID) == "" || strings.TrimSpace(confirm.CandidateSHA) == "" {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：待确认目标缺少 RunID/PackageID/CandidateSHA，未发送", failPrefix))
+			return false
+		}
+	case m3CardActionMerge:
+		if strings.TrimSpace(confirm.RunID) == "" || strings.TrimSpace(confirm.PackageID) == "" ||
+			strings.TrimSpace(confirm.CandidateSHA) == "" || strings.TrimSpace(confirm.ExpectedDigest) == "" {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：待确认目标缺少 RunID/PackageID/CandidateSHA/ExpectedDigest，未发送", failPrefix))
+			return false
+		}
+	case m3CardActionAbandon:
+		if confirm.StepID == "" {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：待确认目标缺少 StepID，未发送", failPrefix))
+			return false
+		}
 	}
 
+	if guard != nil && !c.cardSubmitGuardCurrent(guard) {
+		return false
+	}
 	active, cards, err := c.currentCardsForActions()
 	if err != nil {
-		_ = c.recordNotice(err)
+		_ = c.recordCardActionNotice(guard, err)
 		return false
 	}
 	card, ok := m3FindCardView(cards, cardID)
 	if !ok {
-		_ = c.recordNotice(fmt.Errorf("确认放弃等待失败：卡片 %q 已不在当前会话视图中，未发送", cardID))
-		return false
-	}
-	_, latestStepID, stateOK, reason := m3AbandonActionState(card)
-	if !stateOK {
-		_ = c.recordNotice(fmt.Errorf("确认放弃等待失败：%s，未发送", reason))
-		return false
-	}
-	// 确认期间卡片/步骤变化：必须把最新 View 重新算出的 StepID 与首次点击时冻结并展示给用户的
-	// confirm.StepID 比对。不一致（同卡 ID 下 StepID/Abandon.StepID 被改绑到另一步骤）一律拒绝，
-	// 保留确认输入并让用户取消后重新确认；绝不能把没展示过的步骤当作确认目标发送。
-	if latestStepID == "" || latestStepID != confirm.StepID {
-		_ = c.recordNotice(fmt.Errorf("确认放弃等待失败：目标 StepID 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
-			confirm.StepID, latestStepID))
-		return false
-	}
-	sessionID, err := m3CardCommandSession(card, active)
-	if err != nil {
-		_ = c.recordNotice(err)
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：卡片 %q 已不在当前会话视图中，未发送", failPrefix, cardID))
 		return false
 	}
 	if strings.TrimSpace(card.RunID) == "" {
-		_ = c.recordNotice(errors.New("确认放弃等待失败：卡片缺少 RunID，未发送"))
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：卡片缺少 RunID，未发送", failPrefix))
+		return false
+	}
+	target, stateOK, reason := m3CardActionState(card, action)
+	if !stateOK {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：%s，未发送", failPrefix, reason))
+		return false
+	}
+	// 确认期间归属或目标变化：必须把最新 View 重新算出的目标绑定与首次点击时冻结并展示给用户的
+	// confirm 字段逐一比对。任一不一致一律拒绝，保留确认输入并让用户取消后重新确认；绝不能把没展示过
+	// 的候选/摘要/步骤/包当作确认目标发送。
+	if target.RunID != confirm.RunID {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：目标 RunID 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
+			failPrefix, confirm.RunID, target.RunID))
+		return false
+	}
+	if confirm.PackageID != "" && target.PackageID != confirm.PackageID {
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：目标 PackageID 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
+			failPrefix, confirm.PackageID, target.PackageID))
+		return false
+	}
+	switch action {
+	case m3CardActionAbandon:
+		if target.StepID == "" || target.StepID != confirm.StepID {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：目标 StepID 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
+				failPrefix, confirm.StepID, target.StepID))
+			return false
+		}
+	case m3CardActionApprove:
+		if target.CandidateSHA != confirm.CandidateSHA {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：目标 CandidateSHA 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
+				failPrefix, confirm.CandidateSHA, target.CandidateSHA))
+			return false
+		}
+	case m3CardActionMerge:
+		if target.CandidateSHA != confirm.CandidateSHA {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：目标 CandidateSHA 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
+				failPrefix, confirm.CandidateSHA, target.CandidateSHA))
+			return false
+		}
+		if target.ExpectedDigest != confirm.ExpectedDigest {
+			_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：目标 ExpectedDigest 已变化（确认时 %q，最新 %q），未发送；请取消后重新确认",
+				failPrefix, confirm.ExpectedDigest, target.ExpectedDigest))
+			return false
+		}
+	}
+	sessionID, err := m3CardCommandSession(card, active)
+	if err != nil {
+		_ = c.recordCardActionNotice(guard, err)
 		return false
 	}
 	sink, ok := c.eng.(CardCommandSink)
 	if !ok {
-		_ = c.recordNotice(errors.New("确认放弃等待失败：当前引擎未提供卡片命令能力（CardCommandSink），未发送"))
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：当前引擎未提供卡片命令能力（CardCommandSink），未发送", failPrefix))
 		return false
 	}
 
-	// 外部调用前再核对一次待确认输入：等待期间用户可能改了原因或取消了确认，必须按最新输入
-	// 提交或拒绝，不能用旧快照发送（尤其危险动作）。
+	// 外部调用前再核对一次待确认状态：等待期间用户可能改了原因、勾选、冻结目标或取消了确认，必须按最新
+	// 输入提交或拒绝，不能用旧快照发送（尤其危险动作）。merge/abandon 不渲染 ReviewedDiff，也不因它拒绝。
 	c.mu.Lock()
-	if c.pendingConfirm == nil || c.pendingConfirm.CardID != cardID || c.pendingConfirm.Action != action ||
-		c.pendingConfirm.Reason != confirm.Reason {
+	if guard != nil && (c.sessionEpoch != guard.epoch || c.cardSubmitting != guard.token) {
 		c.mu.Unlock()
-		_ = c.recordNotice(errors.New("确认放弃等待未发送：确认输入已变化或已取消，请重新确认"))
+		return false
+	}
+	cur := c.pendingConfirm
+	if cur == nil || cur.CardID != cardID || cur.Action != action ||
+		cur.Reason != confirm.Reason ||
+		cur.RunID != confirm.RunID || cur.PackageID != confirm.PackageID ||
+		cur.CandidateSHA != confirm.CandidateSHA || cur.ExpectedDigest != confirm.ExpectedDigest ||
+		cur.StepID != confirm.StepID ||
+		(action == m3CardActionApprove && cur.ReviewedDiff != confirm.ReviewedDiff) {
+		c.mu.Unlock()
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s 未发送：确认输入已变化或已取消，请重新确认", failPrefix))
 		return false
 	}
 	reasonRaw := confirm.Reason
 	c.mu.Unlock()
 
-	// 到这里 latestStepID == confirm.StepID；payload/actionID 使用已确认冻结的 confirm.StepID。
-	confirmedStepID := confirm.StepID
-	payload, perr := json.Marshal(m3CardAbandonPayload{
-		Confirmed: true, Reason: reasonRaw, Actor: m3CardActorLocalUser, StepID: confirmedStepID,
-	})
+	// 到这里最新目标仍与冻结快照完全一致；payload/actionID 只使用已展示并经再次校验的冻结值。
+	var payload []byte
+	var perr error
+	var actionID string
+	switch action {
+	case m3CardActionApprove:
+		payload, perr = json.Marshal(m3CardManualApprovePayload{
+			PackageID: confirm.PackageID, CandidateSHA: confirm.CandidateSHA,
+			ReviewedDiff: true, Confirmed: true, Reason: reasonRaw, Actor: m3CardActorLocalUser,
+		})
+		actionID = m3ManualApproveActionID(confirm)
+	case m3CardActionMerge:
+		payload, perr = json.Marshal(m3CardPackageMergePayload{
+			PackageID: confirm.PackageID, CandidateSHA: confirm.CandidateSHA, ExpectedDigest: confirm.ExpectedDigest,
+			Confirmed: true, Reason: reasonRaw, Actor: m3CardActorLocalUser,
+		})
+		actionID = m3PackageMergeActionID(confirm)
+	case m3CardActionAbandon:
+		payload, perr = json.Marshal(m3CardAbandonPayload{
+			Confirmed: true, Reason: reasonRaw, Actor: m3CardActorLocalUser, StepID: confirm.StepID,
+		})
+		actionID = m3AbandonActionID(card, confirm.StepID, reasonRaw)
+	}
 	if perr != nil {
-		_ = c.recordNotice(fmt.Errorf("确认放弃等待失败：编码 payload 失败: %w", perr))
+		_ = c.recordCardActionNotice(guard, fmt.Errorf("%s失败：编码 payload 失败: %w", failPrefix, perr))
 		return false
 	}
 	cmd := CardCommand{
-		ID: m3AbandonActionID(card, confirmedStepID, reasonRaw), SessionID: sessionID, RunID: card.RunID,
-		Kind: m3CardCommandKindAbandonStop, Payload: payload,
+		ID: actionID, SessionID: sessionID, RunID: confirm.RunID, Kind: expectedKind, Payload: payload,
 	}
 	res, callErr := sink.SubmitCardCommand(context.Background(), cmd)
-	if ferr := m3CardCommandFailure("确认放弃等待", res, callErr); ferr != nil {
-		_ = c.recordNotice(ferr)
+	if ferr := m3CardCommandFailure(failPrefix, res, callErr); ferr != nil {
+		_ = c.recordCardActionNotice(guard, ferr)
 		return false
 	}
 	c.mu.Lock()
-	if c.pendingConfirm != nil && c.pendingConfirm.CardID == cardID && c.pendingConfirm.Action == action {
-		c.pendingConfirm = nil
+	if guard == nil || (c.sessionEpoch == guard.epoch && c.cardSubmitting == guard.token) {
+		if c.pendingConfirm != nil && c.pendingConfirm.CardID == cardID && c.pendingConfirm.Action == action {
+			c.pendingConfirm = nil
+		}
+		c.notice = ""
 	}
-	c.notice = ""
 	c.mu.Unlock()
 	return true
 }

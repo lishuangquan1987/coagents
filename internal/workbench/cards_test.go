@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"coagents/internal/agent"
 	"coagents/internal/engine"
 	"coagents/internal/ui"
 	"coagents/internal/workbench"
@@ -637,9 +639,10 @@ func p4bAbandonPayload(t *testing.T, confirmed bool, reason, actor, stepID strin
 	return raw
 }
 
-// TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext 覆盖 P4b workbench 白名单与前置拒绝：
-//   - 仅 questions.answer/stop.abandon 允许进入 Engine；manual.approve/package.merge/rework.retry/manual.rework/
-//     retry/rework/未知/空 Kind 仍返回包装 ErrCommandNotWired 的错误（旧 Submit 白名单不扩张）；
+// TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext 覆盖 P4c workbench 白名单与前置拒绝：
+//   - 仅 questions.answer/stop.abandon（P4b）与 manual.approve/package.merge（P4c）允许进入 Engine；
+//     rework.retry/manual.rework/retry/rework/未知/空 Kind 仍返回包装 ErrCommandNotWired 的错误
+//     （旧 Submit 白名单不扩张）；
 //   - 空 ID（即使 Kind 在白名单）拒绝，绝不自动生成 ID；
 //   - 空/空白 RunID 或 SessionID 在调用 Engine 前以普通错误（非 ErrCommandNotWired）拒绝、零回执，
 //     空 RunID 绝不能透传给 Engine 的 findRun/active 回退；
@@ -652,8 +655,9 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 	ctx := context.Background()
 	epBefore := f.eng.Projection()
 
-	// 空 ID：两种白名单 Kind 都不得发送/自动生成 ID。
-	for _, kind := range []string{"questions.answer", "stop.abandon"} {
+	// 空 ID：四种白名单 Kind 都不得发送/自动生成 ID。
+	wiredKinds := []string{"questions.answer", "stop.abandon", "manual.approve", "package.merge"}
+	for _, kind := range wiredKinds {
 		for _, id := range []string{"", "   "} {
 			res, err := b.SubmitCardCommand(ctx, ui.CardCommand{
 				ID: id, SessionID: "ws-1", RunID: "run-1", Kind: kind, Payload: json.RawMessage(`{}`),
@@ -669,7 +673,7 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 
 	// 空/空白 RunID 或 SessionID：ID/Kind 合法也在调用 Engine 前以普通错误拒绝、零回执。
 	// 特别地，空 RunID 绝不能透传：stop.abandon 的 findRun/active 回退会误伤当前活动 run。
-	for _, kind := range []string{"questions.answer", "stop.abandon"} {
+	for _, kind := range wiredKinds {
 		for _, tc := range []struct {
 			name    string
 			wantErr string
@@ -700,7 +704,7 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 
 	// 未接线/未知/空 Kind：即使 ID 非空也拒绝，不调 Engine。
 	unwired := []string{
-		"", "manual.approve", "package.merge", "rework.retry", "manual.rework", "retry", "rework", "rework.reject",
+		"", "rework.retry", "manual.rework", "retry", "rework", "rework.reject",
 		"review.approve", "package.publish", "session.continue", "unknown-card-kind",
 	}
 	for i, kind := range unwired {
@@ -725,7 +729,7 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 	// 已取消 ctx：白名单 Kind + 非空 ID 也不得提交（错误必须保留 context.Canceled）。
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	for _, kind := range []string{"questions.answer", "stop.abandon"} {
+	for _, kind := range wiredKinds {
 		id := "wb-card-canceled-" + kind
 		cmd := ui.CardCommand{ID: id, SessionID: "ws-1", RunID: "run-1", Kind: kind, Payload: json.RawMessage(`{}`)}
 		res, err := b.SubmitCardCommand(canceledCtx, cmd)
@@ -740,7 +744,7 @@ func TestBackendSubmitCardCommandRejectsUnwiredEmptyIDAndCanceledContext(t *test
 		t.Fatalf("ctx 取消不得改变 Engine 或调 Runner：hits=%d", hits.Load())
 	}
 	// ctx==nil 视为无取消信号（不 panic），但白名单/ID 仍先校验；用未接线 Kind 验证不 panic。
-	if _, err := b.SubmitCardCommand(nil, ui.CardCommand{ID: "wb-card-nilctx", Kind: "manual.approve"}); !errors.Is(err, workbench.ErrCommandNotWired) {
+	if _, err := b.SubmitCardCommand(nil, ui.CardCommand{ID: "wb-card-nilctx", Kind: "manual.rework"}); !errors.Is(err, workbench.ErrCommandNotWired) {
 		t.Fatalf("nil ctx 仍应先做白名单拒绝，实际 %v", err)
 	}
 }
@@ -1403,5 +1407,674 @@ func TestBackendP4bControllerAbandonThroughRealEngine(t *testing.T) {
 	}
 	if got := len(f.eng.Projection().Runs[f.runID].Abandonments); got != 1 {
 		t.Fatalf("成功后再次确认不得追加 Abandonment：%d", got)
+	}
+}
+
+// p4cManualApprovePayload 构造 manual.approve 的线上 payload（小驼峰 JSON，字段与 engine.ManualApprovePayload 一致）。
+func p4cManualApprovePayload(t *testing.T, packageID, candidate string, reviewedDiff, confirmed bool, reason, actor string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"packageId": packageID, "candidateSha": candidate, "reviewedDiff": reviewedDiff,
+		"confirmed": confirmed, "reason": reason, "actor": actor,
+	})
+	if err != nil {
+		t.Fatalf("编码 manual.approve payload: %v", err)
+	}
+	return raw
+}
+
+// p4cPackageMergePayload 构造 package.merge 的线上 payload（小驼峰 JSON，字段与 engine.PackageMergePayload 一致）。
+func p4cPackageMergePayload(t *testing.T, packageID, candidate, digest string, confirmed bool, reason, actor string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"packageId": packageID, "candidateSha": candidate, "expectedDigest": digest,
+		"confirmed": confirmed, "reason": reason, "actor": actor,
+	})
+	if err != nil {
+		t.Fatalf("编码 package.merge payload: %v", err)
+	}
+	return raw
+}
+
+// TestBackendSubmitCardCommandP4cKindsReachEngineAndPreserveRejections 用真实 Engine（已启动会话/工作包、真实
+// Backend）验证 P4c 白名单：manual.approve/package.merge 不再被 workbench 当作 ErrCommandNotWired，而是原样
+// 透传 ID/SessionID/RunID/Kind/Payload 进入 Engine handler，并由 Engine 以真实 Status/Reason/错误类型拒绝；
+// 不同 payload 维度（packageId/ReviewedDiff/Confirmed/Reason/Actor/candidateSha/expectedDigest）分别触发
+// Engine 的真实拒绝，证明这些字段确实被转发；所有拒绝都在任何状态写入前发生，Engine 投影不变、不调 Runner。
+// 说明：完整成功的真实 approve→merge（真实提交/分片闸门/真实 Git 合并）需要较重的候选夹具，由独立集成
+// 测试覆盖；本测试只验证 workbench 接线/透传/错误保真，不把未完成场景当成成功。
+func TestBackendSubmitCardCommandP4cKindsReachEngineAndPreserveRejections(t *testing.T) {
+	hits := &atomic.Int64{}
+	f := newFixtureWithRunner(t, hits, scriptedRunner(hits))
+	f.start()
+	b := p2Backend(t, f, workbench.WithGlobalDir(t.TempDir()), workbench.WithWorkspaces(f.repo), workbench.WithMissionRef("refs/heads/main"))
+	stepID := f.submitPackage("WP-1", "coder.c1", "src/a.txt", "cmd-submit-wp-p4c-forward")
+	p2WaitStep(t, f, f.runID, stepID, engine.StepDone)
+	ctx := context.Background()
+	epBefore := f.eng.Projection()
+	hitsBefore := hits.Load()
+
+	type rejectCase struct {
+		label         string
+		cmd           ui.CardCommand
+		wantErr       error
+		wantStatus    string
+		wantReason    string
+		wantNotReason string
+	}
+	newCmd := func(id, kind string, payload json.RawMessage) ui.CardCommand {
+		return ui.CardCommand{ID: id, SessionID: f.sessionID, RunID: f.runID, Kind: kind, Payload: payload}
+	}
+	cases := []rejectCase{
+		// packageId 透传：Engine 按 payload.packageId 找不到目标工作包（而不是把卡命令当未接线）。
+		{"manual.approve unknown package", newCmd("wb-card-manual.approve-forward-pkg", "manual.approve",
+			p4cManualApprovePayload(t, "WP-NO-SUCH", "cand-x", true, true, "原因", "local-user")),
+			engine.ErrNotFound, "rejected", "找不到 run " + f.runID + " 的工作包 WP-NO-SUCH", ""},
+		{"package.merge unknown package", newCmd("wb-card-package.merge-forward-pkg", "package.merge",
+			p4cPackageMergePayload(t, "WP-NO-SUCH", "cand-x", "digest-x", true, "原因", "local-user")),
+			engine.ErrNotFound, "rejected", "找不到 run " + f.runID + " 的工作包 WP-NO-SUCH", ""},
+		// manual.approve 的 ReviewedDiff/Confirmed/Reason/Actor/candidateSha 逐项透传：每一项缺失都由 Engine 给出对应真实原因。
+		{"manual.approve reviewedDiff false", newCmd("wb-card-manual.approve-forward-nodiff", "manual.approve",
+			p4cManualApprovePayload(t, "WP-1", "cand-x", false, true, "原因", "local-user")),
+			engine.ErrBadCommand, "rejected", "manual.approve 必须显式 ReviewedDiff=true", "ErrCommandNotWired"},
+		{"manual.approve confirmed false", newCmd("wb-card-manual.approve-forward-noconfirm", "manual.approve",
+			p4cManualApprovePayload(t, "WP-1", "cand-x", true, false, "原因", "local-user")),
+			engine.ErrBadCommand, "rejected", "manual.approve 必须显式 Confirmed=true", ""},
+		{"manual.approve blank reason", newCmd("wb-card-manual.approve-forward-noreason", "manual.approve",
+			p4cManualApprovePayload(t, "WP-1", "cand-x", true, true, "   ", "local-user")),
+			engine.ErrBadCommand, "rejected", "manual.approve 必须提供非空 Reason", ""},
+		{"manual.approve blank actor", newCmd("wb-card-manual.approve-forward-noactor", "manual.approve",
+			p4cManualApprovePayload(t, "WP-1", "cand-x", true, true, "原因", "   ")),
+			engine.ErrBadCommand, "rejected", "manual.approve 必须提供非空 Actor", ""},
+		{"manual.approve blank candidate", newCmd("wb-card-manual.approve-forward-nocand", "manual.approve",
+			p4cManualApprovePayload(t, "WP-1", "   ", true, true, "原因", "local-user")),
+			engine.ErrCandidateMismatch, "rejected", "manual.approve 必须提供非空 candidateSha", ""},
+		{"manual.approve candidate mismatch", newCmd("wb-card-manual.approve-forward-cand", "manual.approve",
+			p4cManualApprovePayload(t, "WP-1", "cand-x", true, true, "原因", "local-user")),
+			engine.ErrCandidateMismatch, "rejected", "ReviewCandidateSHA", ""},
+		// package.merge 的 Confirmed/Actor/candidateSha/expectedDigest 逐项透传。
+		{"package.merge confirmed false", newCmd("wb-card-package.merge-forward-noconfirm", "package.merge",
+			p4cPackageMergePayload(t, "WP-1", "cand-x", "digest-x", false, "原因", "local-user")),
+			engine.ErrBadCommand, "rejected", "package.merge 必须显式 Confirmed=true", ""},
+		{"package.merge blank actor", newCmd("wb-card-package.merge-forward-noactor", "package.merge",
+			p4cPackageMergePayload(t, "WP-1", "cand-x", "digest-x", true, "原因", "   ")),
+			engine.ErrBadCommand, "rejected", "package.merge 必须提供非空 Actor", ""},
+		{"package.merge blank candidate/digest", newCmd("wb-card-package.merge-forward-nocand", "package.merge",
+			p4cPackageMergePayload(t, "WP-1", "", "", true, "原因", "local-user")),
+			engine.ErrCandidateMismatch, "rejected", "package.merge 必须提供非空 candidateSha 与 expectedDigest", ""},
+		{"package.merge no registered pending", newCmd("wb-card-package.merge-forward-nopending", "package.merge",
+			p4cPackageMergePayload(t, "WP-1", "cand-x", "digest-x", true, "原因", "local-user")),
+			engine.ErrCandidateMismatch, "rejected", "尚未登记待验收候选", ""},
+	}
+	for _, tc := range cases {
+		res, err := b.SubmitCardCommand(ctx, tc.cmd)
+		if err == nil {
+			t.Fatalf("%s: Engine 应拒绝（未注册/缺证据），实际成功：res=%+v", tc.label, res)
+		}
+		if errors.Is(err, workbench.ErrCommandNotWired) {
+			t.Fatalf("%s: P4c Kind 已接线，绝不能返回 ErrCommandNotWired：%v", tc.label, err)
+		}
+		if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: 错误应包装 Engine 真实错误 %v：%v", tc.label, tc.wantErr, err)
+		}
+		if res.Accepted || res.Duplicate {
+			t.Fatalf("%s: 失败不得被报告为 Accepted/Duplicate：%+v", tc.label, res)
+		}
+		if res.CommandID != tc.cmd.ID {
+			t.Fatalf("%s: 失败回执应保留调用方 CommandID：got=%q want=%q", tc.label, res.CommandID, tc.cmd.ID)
+		}
+		if res.Status != tc.wantStatus {
+			t.Fatalf("%s: 应保留 Engine 真实 Status=%q：%+v", tc.label, tc.wantStatus, res)
+		}
+		if !strings.Contains(res.Reason, tc.wantReason) {
+			t.Fatalf("%s: Reason 应含真实原因 %q：%q", tc.label, tc.wantReason, res.Reason)
+		}
+		if tc.wantNotReason != "" && strings.Contains(res.Reason, tc.wantNotReason) {
+			t.Fatalf("%s: Reason 不应是未接线文案 %q：%q", tc.label, tc.wantNotReason, res.Reason)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("%s: 失败结果不应带告警：%+v", tc.label, res.Warnings)
+		}
+		if strings.Contains(err.Error(), "P4b 仅支持") || strings.Contains(err.Error(), "P4c 仅支持") {
+			t.Fatalf("%s: 错误不应是 workbench 未接线文案：%v", tc.label, err)
+		}
+	}
+	// M-1：manual.approve/package.merge 不走 submitEngineCommand 的「缓存失败换新 attempt ID 重试」。
+	// 当前 Engine 对 malformed payload 返回包装 ErrBadCommand（ErrBadCommand 不缓存，且 result 带 error），
+	// 因此无法经真实 Engine 构造「Duplicate=true && Accepted=false && err==nil」的缓存失败来触达旧换 ID 分支；
+	// 这里验证同一 ID 的 malformed payload 重放仍返回真实 ErrBadCommand（不产生 Duplicate 假成功、不二次执行、
+	// 不换候选；malformed decode 时 Engine 回执 Status/Reason 可为空，workbench 仍用调用方 ID 回填 CommandID）；
+	// 分支选择另由 cards_internal_test.go 的纯判据测试锁定。
+	for _, kind := range []string{"manual.approve", "package.merge"} {
+		probe := ui.CardCommand{
+			ID: "wb-card-bad-payload-probe-" + kind, SessionID: f.sessionID, RunID: f.runID, Kind: kind,
+			Payload: json.RawMessage(`{"packageId":`),
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			res, err := b.SubmitCardCommand(ctx, probe)
+			if err == nil || !errors.Is(err, engine.ErrBadCommand) {
+				t.Fatalf("%s malformed payload 第 %d 次应返回包装 ErrBadCommand（不缓存、不换 ID 重试）：res=%+v err=%v", kind, attempt, res, err)
+			}
+			if res.Accepted || res.Duplicate || res.CommandID != probe.ID || len(res.Warnings) != 0 {
+				t.Fatalf("%s malformed payload 第 %d 次不得伪装接受/重放成功：%+v", kind, attempt, res)
+			}
+		}
+	}
+	if epAfter := f.eng.Projection(); !reflect.DeepEqual(epBefore, epAfter) {
+		t.Fatalf("这些早期拒绝不得改变 Engine 状态：before=%+v after=%+v", epBefore, epAfter)
+	}
+	if hits.Load() != hitsBefore {
+		t.Fatalf("失败命令不得调用 Runner：before=%d after=%d", hitsBefore, hits.Load())
+	}
+}
+
+// p4cGitOut 在测试夹具中运行真实 git 并返回去除首尾空白的输出；失败立即 Fatal。
+func p4cGitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	base := []string{
+		"--literal-pathspecs", "-C", dir,
+		"-c", "core.hooksPath=" + filepath.Join(os.TempDir(), "coagents-p4c-no-hooks"),
+		"-c", "core.autocrlf=false", "-c", "gc.auto=0", "-c", "commit.gpgSign=false",
+		"-c", "user.name=p4c-test", "-c", "user.email=p4c-test@local",
+	}
+	cmd := exec.Command("git", append(base, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v (%s)", args, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// p4cCommitRunner 是真实 manual approve→merge 集成用的纯本地 Runner：在成员 worktree 写入 owns 文件、
+// 真实 git add/commit，并返回 WriteWritten（不调用模型/网络/CLI）。写者 worktree 在 start 前由测试预建
+// 并绑定到 coder.c1，与真实 driverboot 提供的成员 worktree 形态一致。
+func p4cCommitRunner(hits *atomic.Int64) engine.Runner {
+	return engine.RunnerFunc(func(_ context.Context, spec engine.StepSpec, emit func(engine.StepEvent)) (engine.StepResult, error) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		if len(spec.Owns) == 0 {
+			err := errors.New("p4c runner: step owns 为空")
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		root := spec.Worktree
+		if root == "" {
+			root = spec.Cwd
+		}
+		rel := strings.TrimPrefix(spec.Owns[0], "./")
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		if err := os.WriteFile(full, []byte("p4c candidate for "+spec.WorkPackageID+"\n"), 0o644); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		if err := gitTry(root, "add", rel); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		if err := gitTry(root, "commit", "-m", "p4c candidate "+spec.WorkPackageID); err != nil {
+			return engine.StepResult{Err: err, ExitCode: 1, WriteState: engine.WriteUnknown}, err
+		}
+		sid := spec.BackendSessionID
+		if sid == "" {
+			sid = "sess-" + string(spec.MemberID)
+		}
+		emit(engine.StepEvent{Kind: engine.EvDelivered, Delivered: true, SessionID: sid, Cwd: root})
+		return engine.StepResult{
+			SessionID: sid, Final: "done " + spec.WorkPackageID,
+			ExitCode: 0, Delivered: true, WriteState: engine.WriteWritten,
+		}, nil
+	})
+}
+
+// p4cWaitPkg 等待指定工作包进入 want 状态，返回该时刻的 Engine 工作包快照。
+func p4cWaitPkg(t *testing.T, f *fixture, pkgID, want string) engine.PackageState {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	var last engine.PackageState
+	found := false
+	for time.Now().Before(deadline) {
+		if run, ok := f.eng.Projection().Runs[f.runID]; ok {
+			if pkg := run.Packages[pkgID]; pkg != nil {
+				last, found = *pkg, true
+				if pkg.Status == want {
+					return *pkg
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found {
+		t.Fatalf("等待工作包 %s 进入 %s 超时：run 中没有该工作包", pkgID, want)
+	}
+	t.Fatalf("等待工作包 %s 进入 %s 超时（当前 status=%q reason=%q）", pkgID, want, last.Status, last.Reason)
+	return engine.PackageState{}
+}
+
+// p4cApprovePayloadFromView 返回 M3Controller.View 中按 kind 找到的卡片（用于真实 Engine 回读）。
+func p4cCardByKindForTest(t *testing.T, v ui.M3View, kind string) ui.CardView {
+	t.Helper()
+	for _, card := range v.Cards {
+		if card.Kind == kind {
+			return card
+		}
+	}
+	t.Fatalf("M3Controller.View 缺少 kind=%q 的卡片（当前 ID=%v）", kind, m3P4cViewIDsForTest(v))
+	return ui.CardView{}
+}
+
+func m3P4cViewIDsForTest(v ui.M3View) []string {
+	out := make([]string, 0, len(v.Cards))
+	for _, c := range v.Cards {
+		out = append(out, c.ID)
+	}
+	return out
+}
+
+// TestBackendP4cManualApproveAndMergeThroughRealEngine 是 P4c 的真实全链路集成（无 fake sink/无 fake state）：
+// 真实 store + 真实 Git 仓库/worktree + 脚本 Runner（真实 commit，不调模型）+ 真实 Engine +
+// 真实 Backend(ui.M3CardsProvider/CardCommandSink) + 真实 M3Controller。
+//
+// 流程：work=manual 的 2 分片包只提交 1 个真实 pass 分片（gate 未收齐 → 候选已钉住、PkgReviewing）→ 卡片投影
+// 出现 enabled approval/approve → M3Controller.CardAction("approve") 只建确认（不发送）→ 未勾选 ReviewedDiff
+// 被拒且 package 不变 → 勾选+原因后 ConfirmCardAction 经真实 Backend 发 manual.approve（UI 生成的真实 payload）→
+// Engine 登记 ManualOnly pending、Status=awaiting-acceptance、ReviewPassed 仍 false、不合并 → 刷新后出现 pending
+// merge 卡（CandidateSHA/ExpectedDigest/ManualOnly/WorkMode）→ CardAction("merge") 只建确认 → Confirm 经真实
+// Backend 发 package.merge（UI 生成的精确 6 键 payload）→ Engine 真实 --no-ff 合并 mission、pkg published、
+// ReviewPassed 仍 false、MergeCommit 非空、写域释放/merge feed 真实 → 刷新后 merge 卡只读 published、不再有可点
+// 动作，且没有本地伪造状态。
+func TestBackendP4cManualApproveAndMergeThroughRealEngine(t *testing.T) {
+	hits := &atomic.Int64{}
+	f := newFixtureWithRunner(t, hits, p4cCommitRunner(hits))
+	f.missionRef = "" // 走 Engine 默认规范 MissionRef：真实创建 mission 分支与工作树
+	// 预建写者 worktree（真实产品由 driverboot/工作树管理提供），并把 coder.c1 的绑定 Cwd 指向它。
+	wtPath := filepath.Join(f.repo, ".coagents", "worktrees", f.runID, "coder.c1")
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		t.Fatalf("创建写者 worktree 父目录: %v", err)
+	}
+	if err := gitTry(f.repo, "worktree", "add", "-b", "coagents/"+f.runID+"/coder.c1", wtPath, "HEAD"); err != nil {
+		t.Fatalf("创建写者 worktree: %v", err)
+	}
+	bindings := testBindings(f.repo)
+	for i := range bindings {
+		if bindings[i].Member == "coder.c1" {
+			bindings[i].Cwd = wtPath
+		}
+	}
+	f.startSession(f.sessionID, f.runID, testRules(), bindings)
+
+	// 提交 1 个 work=manual 包 + 2 个必审只读分片；Runner 在写者 worktree 真实提交候选。
+	shardSpecs := []engine.ReviewShardSpec{
+		{ShardID: "WP-1-sh-1", Member: agent.MemberID("reviewer.r1"), RequiredAC: []string{"AC-1"}, Sandbox: agent.SandboxPolicy("read-only")},
+		{ShardID: "WP-1-sh-2", Member: agent.MemberID("reviewer.r1"), RequiredAC: []string{"AC-1"}, Sandbox: agent.SandboxPolicy("read-only")},
+	}
+	pkgs := []agent.WorkPackage{{
+		ID: "WP-1", Goal: "实现 WP-1", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}, Assignee: "coder.c1",
+	}}
+	submitPkgs, err := json.Marshal(engine.SubmitPackagesPayload{
+		RunID: f.runID, Packages: pkgs, ReviewShards: map[string][]engine.ReviewShardSpec{"WP-1": shardSpecs},
+	})
+	if err != nil {
+		t.Fatalf("编码 SubmitPackagesPayload: %v", err)
+	}
+	if res, err := f.eng.Submit(engine.Command{
+		ID: "p4c-real-submit-packages", RunID: f.runID, Kind: engine.CmdSubmitPackages, Payload: submitPkgs,
+	}); err != nil || !res.Accepted {
+		t.Fatalf("真实提交 work=manual 工作包/审阅分片失败：res=%+v err=%v", res, err)
+	}
+	p4cWaitPkg(t, f, "WP-1", engine.PkgAwaitingReview)
+
+	runBeforeReview := f.eng.Projection().Runs[f.runID]
+	missionRef := runBeforeReview.MissionRef
+	if missionRef == "" {
+		t.Fatalf("规范 mission 应已创建：%+v", runBeforeReview)
+	}
+	missionHead := p4cGitOut(t, f.repo, "rev-parse", missionRef)
+	cand := p4cGitOut(t, wtPath, "rev-parse", "HEAD")
+	base := p4cGitOut(t, f.repo, "merge-base", missionHead, cand)
+	rulesDigest := f.eng.Projection().Sessions[f.sessionID].RulesDigest
+	if rulesDigest == "" || base == "" || base == cand {
+		t.Fatalf("前置：候选/规则/审计基点不完整：cand=%q base=%q rules=%q", cand, base, rulesDigest)
+	}
+	passRaw := json.RawMessage(`{"verdict":"pass","summary":"通过","issues":[]}`)
+	meta := engine.ShardMeta{
+		RunID: f.runID, Member: agent.MemberID("reviewer.r1"),
+		Artifact: engine.OID(cand), Base: engine.OID(base), RuleDigest: rulesDigest,
+		RequiredAC: []string{"AC-1"},
+		Covered: []engine.Coverage{{
+			AC: "AC-1", SourceRef: "src/a.txt:1-1", SpanDigest: "sha256:test-span-AC-1", Complete: true,
+		}},
+		RequiredFiles: []string{"src/a.txt"}, OwnedExact: []string{"src/a.txt"},
+		Dependencies: []agent.DomainKey{}, RequiredDomains: []agent.DomainKey{},
+		Toolchain: "go1.27.3", Source: "review",
+	}
+	shardPayload, err := json.Marshal(engine.ReviewSubmitPayload{
+		RunID: f.runID, PackageID: "WP-1", ReviewerMember: agent.MemberID("reviewer.r1"),
+		ReviewRaw: passRaw, CommitSHA: cand, ShardID: "WP-1-sh-1", ShardMeta: meta,
+	})
+	if err != nil {
+		t.Fatalf("编码 ReviewSubmitPayload: %v", err)
+	}
+	// 只提交 2 个必需分片中的 1 个：真实 gate 未收齐（不 pass），但候选被 gated 提交真实核验并钉住。
+	if res, err := f.eng.Submit(engine.Command{
+		ID: "p4c-real-shard-1", RunID: f.runID, Kind: engine.CmdSubmitReview, Payload: shardPayload,
+	}); err != nil || !res.Accepted {
+		t.Fatalf("真实提交首个审阅分片失败：res=%+v err=%v", res, err)
+	}
+	pkg := p4cWaitPkg(t, f, "WP-1", engine.PkgReviewing)
+	if pkg.ReviewCandidateSHA != cand || pkg.ReviewPassed || pkg.PendingDigest != "" ||
+		pkg.PendingCandidateSHA != "" || pkg.Status != engine.PkgReviewing {
+		t.Fatalf("未收齐分片后应 PkgReviewing + ReviewCandidateSHA=cand + 无 pending/非 passed：%+v", pkg)
+	}
+
+	b := p2Backend(t, f, workbench.WithGlobalDir(t.TempDir()), workbench.WithWorkspaces(f.repo), workbench.WithMissionRef(""))
+	c := ui.NewM3Controller(b)
+	if err := c.SelectSession(f.sessionID); err != nil {
+		t.Fatalf("M3Controller.SelectSession(%s): %v", f.sessionID, err)
+	}
+	approvalCard := p4cCardByKindForTest(t, c.View(), ui.CardKindApproval)
+	if approvalCard.Approval == nil || approvalCard.Approval.CandidateSHA != cand || approvalCard.Approval.PackageID != "WP-1" ||
+		approvalCard.PackageID != "WP-1" || approvalCard.RunID != f.runID {
+		t.Fatalf("真实 approval 卡应绑定精确候选/Package/Run：%+v", approvalCard)
+	}
+	var approveBtn *ui.CardButton
+	for i := range approvalCard.Actions {
+		if approvalCard.Actions[i].Action == "approve" {
+			approveBtn = &approvalCard.Actions[i]
+		}
+	}
+	if approveBtn == nil || !approveBtn.Enabled || approveBtn.CommandKind != "manual.approve" || !approveBtn.Dangerous {
+		t.Fatalf("未收齐但无 blocker 的 work=manual 候选应给出 enabled approve 动作：%+v", approvalCard.Actions)
+	}
+
+	// 首次点击只建确认，不改 Engine 状态。
+	c.CardAction(approvalCard.ID, "approve")
+	approveConfirm := c.View().CardConfirm
+	if approveConfirm == nil || approveConfirm.Action != "approve" || approveConfirm.CommandKind != "manual.approve" ||
+		approveConfirm.CandidateSHA != cand || approveConfirm.RunID != f.runID || approveConfirm.PackageID != "WP-1" ||
+		approveConfirm.NeedReviewedDiff != true || approveConfirm.ReviewedDiff {
+		t.Fatalf("真实 approve 确认快照不符合契约：%+v", approveConfirm)
+	}
+	if got := p4cWaitPkg(t, f, "WP-1", engine.PkgReviewing); got.PendingDigest != "" || got.Status != engine.PkgReviewing {
+		t.Fatalf("首次 CardAction(approve) 不得改 Engine pending/状态：%+v", got)
+	}
+
+	approveReason := "  已逐行复核候选 diff，人工放行（真实 Engine 集成）  "
+	c.SetConfirmReason(approveReason)
+	if c.ConfirmCardAction(approvalCard.ID, "approve") {
+		t.Fatal("未勾选 ReviewedDiff 的 approve 在真实链路上必须被 UI 拒绝")
+	}
+	if got := p4cWaitPkg(t, f, "WP-1", engine.PkgReviewing); got.PendingDigest != "" || got.Status != engine.PkgReviewing {
+		t.Fatalf("未勾选 ReviewedDiff 的确认不得发送/改 Engine：%+v", got)
+	}
+	if v := c.View(); v.CardConfirm == nil || v.CardConfirm.ReviewedDiff || !strings.Contains(v.Notice, "必须勾选已复核差异") {
+		t.Fatalf("未勾选拒绝后应保留确认并 Notice：confirm=%+v notice=%q", v.CardConfirm, v.Notice)
+	}
+
+	c.SetReviewedDiff(true)
+	if !c.ConfirmCardAction(approvalCard.ID, "approve") {
+		t.Fatalf("合法 approve 应经真实 Backend/Engine 成功：notice=%q", c.View().Notice)
+	}
+	approved := p4cWaitPkg(t, f, "WP-1", engine.PkgAwaitingAcceptance)
+	if approved.Status != engine.PkgAwaitingAcceptance || !approved.PendingManualOnly || approved.ReviewPassed ||
+		approved.PendingDigest == "" || approved.PendingCandidateSHA != cand || approved.ReviewCandidateSHA != cand ||
+		approved.ApprovedSHA != "" || approved.MergeCommit != "" {
+		t.Fatalf("real manual.approve 应登记 ManualOnly pending、ReviewPassed=false、不合并：%+v", approved)
+	}
+	if v := c.View(); v.CardConfirm != nil || v.Notice != "" {
+		t.Fatalf("approve 成功后应清确认/Notice：confirm=%+v notice=%q", v.CardConfirm, v.Notice)
+	}
+	pendingDigest := approved.PendingDigest
+
+	// 刷新后出现待确认 merge 卡：精确 Candidate/ExpectedDigest/ManualOnly/WorkMode。
+	mergeCard := p4cCardByKindForTest(t, c.View(), ui.CardKindMerge)
+	if mergeCard.Merge == nil || mergeCard.Merge.Pending != true || mergeCard.Merge.Published ||
+		mergeCard.Merge.CandidateSHA != cand || mergeCard.Merge.ExpectedDigest != pendingDigest ||
+		!mergeCard.Merge.ManualOnly || mergeCard.Merge.WorkMode != "manual" ||
+		mergeCard.PackageID != "WP-1" || mergeCard.RunID != f.runID {
+		t.Fatalf("manual-only pending 后 merge 卡字段不正确：%+v merge=%+v", mergeCard, mergeCard.Merge)
+	}
+	var mergeBtn *ui.CardButton
+	for i := range mergeCard.Actions {
+		if mergeCard.Actions[i].Action == "merge" {
+			mergeBtn = &mergeCard.Actions[i]
+		}
+	}
+	if mergeBtn == nil || !mergeBtn.Enabled || mergeBtn.CommandKind != "package.merge" || !mergeBtn.Dangerous {
+		t.Fatalf("已登记 pending 的 work=manual 合并卡应给出 enabled merge 动作：%+v", mergeCard.Actions)
+	}
+
+	// 首次点击只建确认，不合并/不改 Engine。
+	c.CardAction(mergeCard.ID, "merge")
+	mergeConfirm := c.View().CardConfirm
+	if mergeConfirm == nil || mergeConfirm.Action != "merge" || mergeConfirm.CommandKind != "package.merge" ||
+		mergeConfirm.RunID != f.runID || mergeConfirm.PackageID != "WP-1" ||
+		mergeConfirm.CandidateSHA != cand || mergeConfirm.ExpectedDigest != pendingDigest ||
+		!mergeConfirm.NeedReason || mergeConfirm.NeedReviewedDiff || mergeConfirm.ReviewedDiff {
+		t.Fatalf("真实 merge 确认快照不符合契约：%+v", mergeConfirm)
+	}
+	if got := p4cWaitPkg(t, f, "WP-1", engine.PkgAwaitingAcceptance); got.Status != engine.PkgAwaitingAcceptance || got.MergeCommit != "" {
+		t.Fatalf("首次 CardAction(merge) 不得改 Engine 状态：%+v", got)
+	}
+	mergeReason := "  已核对精确候选与摘要，确认人工合并（真实 Engine 集成）  "
+	c.SetConfirmReason(mergeReason)
+	if !c.ConfirmCardAction(mergeCard.ID, "merge") {
+		t.Fatalf("合法 merge 应经真实 Backend/Engine 成功：notice=%q", c.View().Notice)
+	}
+	published := p4cWaitPkg(t, f, "WP-1", engine.PkgPublished)
+	if published.Status != engine.PkgPublished || published.MergeCommit == "" || published.ReviewPassed ||
+		!published.PendingManualOnly || published.PendingCandidateSHA != cand || published.PendingDigest != pendingDigest {
+		t.Fatalf("manual-only package.merge 成功后应 published/MergeCommit/ReviewPassed=false：%+v", published)
+	}
+	mergeSHA := published.MergeCommit
+	if mergeSHA == missionHead || mergeSHA == cand {
+		t.Fatalf("manual merge 应产生新的真实 merge commit：merge=%q missionHead=%q cand=%q", mergeSHA, missionHead, cand)
+	}
+	// 真实 Git 核验：merge commit 有两个父提交（--no-ff：第一父为 mission HEAD、第二父为候选），候选已入 mission。
+	parents := strings.Fields(p4cGitOut(t, f.repo, "rev-list", "--parents", "-n", "1", missionRef))
+	if len(parents) != 3 || parents[0] != mergeSHA || parents[1] != missionHead || parents[2] != cand {
+		t.Fatalf("真实 Git merge commit parents 不符合 --no-ff(missionHead,candidate)：%v", parents)
+	}
+	if err := gitTry(f.repo, "merge-base", "--is-ancestor", cand, missionRef); err != nil {
+		t.Fatalf("候选提交应已成为 mission 祖先：%v", err)
+	}
+	// 真实 feed 使用人工合并措辞（不称自动/审查通过）；并包含真实 merge SHA。
+	msgs, authoritative, err := b.M3SessionFeed(f.sessionID)
+	if err != nil || !authoritative {
+		t.Fatalf("读取真实会话 feed 失败：authoritative=%v err=%v", authoritative, err)
+	}
+	foundMergeFeed := false
+	for _, m := range msgs {
+		if strings.Contains(m.Body, mergeSHA) && strings.Contains(m.Body, "人工确认发布合并到 mission") {
+			foundMergeFeed = true
+			if strings.Contains(m.Body, "审查通过") || strings.Contains(m.Body, "自动合并") {
+				t.Fatalf("manual-only 合并 feed 不得称审查通过/自动合并：%q", m.Body)
+			}
+		}
+	}
+	if !foundMergeFeed {
+		t.Fatalf("真实合并后 feed 应含人工合并措辞与 merge SHA %s：%+v", mergeSHA, msgs)
+	}
+	// 成功后 Controller 清确认与 Notice；刷新后只读显示 published/MergeCommit，绝不本地伪造。
+	if v := c.View(); v.CardConfirm != nil || v.Notice != "" {
+		t.Fatalf("merge 成功后应清确认/Notice：confirm=%+v notice=%q", v.CardConfirm, v.Notice)
+	}
+	publishedCard := p4cCardByKindForTest(t, c.View(), ui.CardKindMerge)
+	if publishedCard.Merge == nil || !publishedCard.Merge.Published || publishedCard.Merge.MergeCommit != mergeSHA ||
+		publishedCard.Merge.Pending != true || publishedCard.Merge.ExpectedDigest != pendingDigest ||
+		publishedCard.Merge.CandidateSHA != cand {
+		t.Fatalf("刷新后的 merge 卡应只读显示真实 published/MergeCommit：%+v merge=%+v", publishedCard, publishedCard.Merge)
+	}
+	// published 后 Engine 仍投影 disabled merge 动作（真实原因），UI 不再渲染可点按钮；CardAction 拒绝且不设确认。
+	var disabledMerge *ui.CardButton
+	for i := range publishedCard.Actions {
+		if publishedCard.Actions[i].Action == "merge" {
+			disabledMerge = &publishedCard.Actions[i]
+		}
+	}
+	if disabledMerge == nil || disabledMerge.Enabled || strings.TrimSpace(disabledMerge.DisabledReason) == "" {
+		t.Fatalf("published 后 Engine 应给出 disabled merge 动作与真实原因：%+v", publishedCard.Actions)
+	}
+	c.CardAction(publishedCard.ID, "merge")
+	if v := c.View(); v.CardConfirm != nil || !strings.Contains(v.Notice, "已发布") {
+		t.Fatalf("published 后 CardAction(merge) 不得再建确认，应 Notice 真实已发布原因：confirm=%+v notice=%q", v.CardConfirm, v.Notice)
+	}
+	if got := p4cWaitPkg(t, f, "WP-1", engine.PkgPublished); got.MergeCommit != mergeSHA || got.Status != engine.PkgPublished {
+		t.Fatalf("重新点击不得再次合并/改状态：%+v", got)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("前置：真实 Runner 应至少被写者步骤调用一次")
+	}
+}
+
+// TestBackendP4cPackageMergeWarningsBecomeNotice 在真实 Engine 的 gated 2/2 收齐（work=manual，自动登记
+// PkgPassed+pending）路径上验证 package.merge 成功但附属 feed 落盘失败时的 Warnings 语义：
+//   - 真实 Backend.SubmitCardCommand 返回 Accepted=true/Status=published + 非空 Warnings（业务已生效，不是失败）；
+//   - Warnings 原样进入返回回执并记录到 lastWarning→Projection.Notice（独立副本，不被调用方篡改污染）；
+//   - Engine 的真实合并/ReviewPassed 已生效；恢复 feed 后读侧提示不被误改成成功。
+//
+// 该用例与 manual-only 链路互为补充：前者是人工复核接管登记后合并，本用例是完整 gate pass 登记后合并。
+func TestBackendP4cPackageMergeWarningsBecomeNotice(t *testing.T) {
+	hits := &atomic.Int64{}
+	f := newFixtureWithRunner(t, hits, p4cCommitRunner(hits))
+	f.missionRef = ""
+	wtPath := filepath.Join(f.repo, ".coagents", "worktrees", f.runID, "coder.c1")
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		t.Fatalf("创建写者 worktree 父目录: %v", err)
+	}
+	if err := gitTry(f.repo, "worktree", "add", "-b", "coagents/"+f.runID+"/coder.c1", wtPath, "HEAD"); err != nil {
+		t.Fatalf("创建写者 worktree: %v", err)
+	}
+	bindings := testBindings(f.repo)
+	for i := range bindings {
+		if bindings[i].Member == "coder.c1" {
+			bindings[i].Cwd = wtPath
+		}
+	}
+	f.startSession(f.sessionID, f.runID, testRules(), bindings)
+
+	shardSpecs := []engine.ReviewShardSpec{
+		{ShardID: "WP-2-sh-1", Member: agent.MemberID("reviewer.r1"), RequiredAC: []string{"AC-1"}, Sandbox: agent.SandboxPolicy("read-only")},
+		{ShardID: "WP-2-sh-2", Member: agent.MemberID("reviewer.r1"), RequiredAC: []string{"AC-1"}, Sandbox: agent.SandboxPolicy("read-only")},
+	}
+	pkgs := []agent.WorkPackage{{
+		ID: "WP-2", Goal: "实现 WP-2", Owns: []string{"src/b.txt"}, ACs: []string{"AC-1"}, Assignee: "coder.c1",
+	}}
+	submitPkgs, err := json.Marshal(engine.SubmitPackagesPayload{
+		RunID: f.runID, Packages: pkgs, ReviewShards: map[string][]engine.ReviewShardSpec{"WP-2": shardSpecs},
+	})
+	if err != nil {
+		t.Fatalf("编码 SubmitPackagesPayload: %v", err)
+	}
+	if res, err := f.eng.Submit(engine.Command{
+		ID: "p4c-warn-submit-packages", RunID: f.runID, Kind: engine.CmdSubmitPackages, Payload: submitPkgs,
+	}); err != nil || !res.Accepted {
+		t.Fatalf("真实提交 work=manual 工作包/审阅分片失败：res=%+v err=%v", res, err)
+	}
+	p4cWaitPkg(t, f, "WP-2", engine.PkgAwaitingReview)
+
+	run := f.eng.Projection().Runs[f.runID]
+	missionRef := run.MissionRef
+	missionHead := p4cGitOut(t, f.repo, "rev-parse", missionRef)
+	cand := p4cGitOut(t, wtPath, "rev-parse", "HEAD")
+	base := p4cGitOut(t, f.repo, "merge-base", missionHead, cand)
+	rulesDigest := f.eng.Projection().Sessions[f.sessionID].RulesDigest
+	passRaw := json.RawMessage(`{"verdict":"pass","summary":"通过","issues":[]}`)
+	meta := engine.ShardMeta{
+		RunID: f.runID, Member: agent.MemberID("reviewer.r1"),
+		Artifact: engine.OID(cand), Base: engine.OID(base), RuleDigest: rulesDigest,
+		RequiredAC: []string{"AC-1"},
+		Covered: []engine.Coverage{{
+			AC: "AC-1", SourceRef: "src/b.txt:1-1", SpanDigest: "sha256:test-span-AC-1", Complete: true,
+		}},
+		RequiredFiles: []string{"src/b.txt"}, OwnedExact: []string{"src/b.txt"},
+		Dependencies: []agent.DomainKey{}, RequiredDomains: []agent.DomainKey{},
+		Toolchain: "go1.27.3", Source: "review",
+	}
+	// 2/2 分片真实收齐 → gated pass → work=manual 自动登记 pending（PkgPassed、ReviewPassed=true、PendingManualOnly=false）。
+	for i, shardID := range []string{"WP-2-sh-1", "WP-2-sh-2"} {
+		shardPayload, err := json.Marshal(engine.ReviewSubmitPayload{
+			RunID: f.runID, PackageID: "WP-2", ReviewerMember: agent.MemberID("reviewer.r1"),
+			ReviewRaw: passRaw, CommitSHA: cand, ShardID: shardID, ShardMeta: meta,
+		})
+		if err != nil {
+			t.Fatalf("编码 shard %d ReviewSubmitPayload: %v", i+1, err)
+		}
+		res, err := f.eng.Submit(engine.Command{
+			ID: fmt.Sprintf("p4c-warn-shard-%d", i+1), RunID: f.runID, Kind: engine.CmdSubmitReview, Payload: shardPayload,
+		})
+		if err != nil || !res.Accepted {
+			t.Fatalf("真实提交第 %d 个审阅分片失败：res=%+v err=%v", i+1, res, err)
+		}
+	}
+	passed := p4cWaitPkg(t, f, "WP-2", engine.PkgPassed)
+	if passed.PendingDigest == "" || passed.PendingCandidateSHA != cand || passed.PendingManualOnly ||
+		!passed.ReviewPassed || passed.ReviewCandidateSHA != cand || passed.MergeCommit != "" {
+		t.Fatalf("gated 2/2 pass 后 work=manual 应 PkgPassed 且登记 pending（ManualOnly=false、ReviewPassed=true）：%+v", passed)
+	}
+	digest := passed.PendingDigest
+	b := p2Backend(t, f, workbench.WithGlobalDir(t.TempDir()), workbench.WithWorkspaces(f.repo), workbench.WithMissionRef(""))
+	ctx := context.Background()
+
+	// 以目录占用 feed.jsonl 注入真实 feed 写入失败：合并业务应已生效，但附属 feed 落盘只作 Warnings。
+	feedPath := filepath.Join(f.st.RunDir(f.runID), "feed.jsonl")
+	if err := os.Remove(feedPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("移除 feed.jsonl: %v", err)
+	}
+	if err := os.Mkdir(feedPath, 0o700); err != nil {
+		t.Fatalf("以目录占用 feed.jsonl 注入写入失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(feedPath)
+		_ = os.WriteFile(feedPath, nil, 0o600)
+	})
+
+	mergeCmd := ui.CardCommand{
+		ID: "wb-card-package.merge-warn-real", SessionID: f.sessionID, RunID: f.runID, Kind: "package.merge",
+		Payload: p4cPackageMergePayload(t, "WP-2", cand, digest, true, "  坏 feed 下的真实人工合并  ", "local-user"),
+	}
+	res, err := b.SubmitCardCommand(ctx, mergeCmd)
+	if err != nil {
+		t.Fatalf("feed 落盘失败不应把已生效的 package.merge 改报错误：%v", err)
+	}
+	if !res.Accepted || res.Duplicate || res.CommandID != mergeCmd.ID || res.Status != engine.PkgPublished {
+		t.Fatalf("坏 feed 时 package.merge 业务应已接受并带真实回执：%+v", res)
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "业务操作已生效，但群聊消息未落盘") {
+		t.Fatalf("坏 feed 应返回真实 Warnings（业务已生效/消息未落盘）：%+v", res.Warnings)
+	}
+	if strings.TrimSpace(res.Reason) == "" {
+		t.Fatalf("带告警的成功回执仍应保留 Engine Reason：%+v", res)
+	}
+	notice := b.Projection().Notice
+	if notice == "" || !strings.Contains(notice, res.Warnings[0]) {
+		t.Fatalf("Warnings 应记录到 lastWarning 并经 Projection.Notice 展示：notice=%q warnings=%q", notice, res.Warnings)
+	}
+	// 返回的 Warnings 必须是独立副本：调用方篡改不影响已记录的告警。
+	res.Warnings[0] = "调用方篡改"
+	if got := b.Projection().Notice; got != notice {
+		t.Fatalf("修改返回的 Warnings 不得污染 lastWarning：got=%q want=%q", got, notice)
+	}
+	published := p4cWaitPkg(t, f, "WP-2", engine.PkgPublished)
+	if published.MergeCommit == "" || !published.ReviewPassed || published.PendingCandidateSHA != cand || published.PendingDigest != digest {
+		t.Fatalf("坏 feed 下业务仍应真实 published/MergeCommit/ReviewPassed 不变：%+v", published)
+	}
+	parents := strings.Fields(p4cGitOut(t, f.repo, "rev-list", "--parents", "-n", "1", missionRef))
+	if len(parents) != 3 || parents[0] != published.MergeCommit || parents[1] != missionHead || parents[2] != cand {
+		t.Fatalf("真实 Git merge commit parents 不符合 --no-ff(missionHead,candidate)：%v", parents)
+	}
+	if err := gitTry(f.repo, "merge-base", "--is-ancestor", cand, missionRef); err != nil {
+		t.Fatalf("候选提交应已成为 mission 祖先：%v", err)
+	}
+	// 恢复可读 feed；业务/告警事实保持（失败命令不会清 lastWarning 的共享语义由既有 P4b 用例覆盖）。
+	if err := os.RemoveAll(feedPath); err != nil {
+		t.Fatalf("恢复 feed（移除占用目录）: %v", err)
+	}
+	if err := os.WriteFile(feedPath, nil, 0o600); err != nil {
+		t.Fatalf("恢复可读 feed 文件: %v", err)
+	}
+	if got := b.Projection().Notice; got != notice {
+		t.Fatalf("恢复 feed 不得改写最近一次成功告警：got=%q want=%q", got, notice)
 	}
 }

@@ -38,9 +38,13 @@ type M3View struct {
 	// P4b 起 Card.DraftAnswers 叠加控制器本次本地草稿，CardConfirm 为待二次确认的危险动作；
 	// 两者都不是 Engine 持久事实，成功与否以下一次 provider 刷新为准。
 	Cards []CardView
-	// CardConfirm 是控制器持有的危险动作待确认快照（P4b 仅 abandon）；无待确认时为 nil。
+	// CardConfirm 是控制器持有的危险动作待确认快照（P4c：approve/merge/abandon）；无待确认时为 nil。
 	// 它保留用户的确认输入便于失败后重试；对应卡片消失/动作禁用时 ConfirmCardAction 会重新校验并拒绝发送。
 	CardConfirm *CardConfirmView
+	// CardSubmitting 是默认桌面包装层当前正在异步提交的 approve/merge 确认快照；无异步提交时为 nil。
+	// 它只表示「正在提交…（等待 Engine 合并结果）」，不是业务成功/发布事实；提交结束或会话切换后清空。
+	// 同步调用 ConfirmCardAction 的测试/直接调用方不会设置它；旧调用方不读取时为 nil。
+	CardSubmitting *CardSubmittingView
 	// Sessions 是当前 M1 视图的全部工作会话（含未冻结草稿、已冻结/已关闭会话及其 Run 状态），
 	// 沿用 M1 SessionView 的字段语义与投影顺序，供 M3 会话条只读渲染和本地切换使用。
 	Sessions           []SessionView
@@ -101,9 +105,14 @@ type M3Controller struct {
 	// cardDrafts 是按 cardID → questionID 保存的问题回答草稿（原文，不写 Question.Answers/Exam，
 	// 不发 Engine 命令）；仅由 SetCardAnswer 写入、成功回答/切换会话/新建/打开工作区时清空。
 	cardDrafts map[string]map[string]string
-	// pendingConfirm 是危险动作的待二次确认状态（P4b 仅 abandon）；View 以 CardConfirm 拷贝暴露。
+	// pendingConfirm 是危险动作的待二次确认状态（P4c：approve/merge/abandon）；View 以 CardConfirm 拷贝暴露。
 	// 第一次 CardAction 只设置它不发送；CancelCardConfirm 或成功确认后清空。
 	pendingConfirm *CardConfirmView
+	// cardSubmitting 是默认层异步确认（仅 approve/merge）的提交快照，受 c.mu 保护；非 nil 时拒绝重复确认，
+	// 忽略输入修改/取消，View 以 CardSubmitting 深拷贝暴露；提交结束或 resetSessionViewLocked 清空。
+	cardSubmitting *m3CardSubmitting
+	// sessionEpoch 在 resetSessionViewLocked 时递增；切换会话前启动的异步确认完成后据此不把结果写回新会话。
+	sessionEpoch uint64
 }
 
 // NewM3Controller 创建绑定 M1Engine 的 M3 桌面控制器。
@@ -956,7 +965,8 @@ func sessionForRun(p Projection, runID string) (string, *RunProjection, bool) {
 // resetSessionViewLocked 在切换工作区/新建会话成功后清空 M3 的会话级展示状态：
 // 关闭旧详情、清空旧群聊与 chatRunID/inbox，避免把旧 run 的按钮、详情或取消入口带到新会话。
 // 卡片不在此缓存：M3View.Cards 每次都由 View 按当前活动会话重新读取 provider，切换后旧会话卡片自然不再出现；
-// 旧会话的卡片草稿与待确认动作（含已输入原因/复核勾选）一并清空，避免把输入带到新会话或被误确认。
+// 旧会话的卡片草稿、待确认动作（含已输入原因/复核勾选）与进行中的异步提交状态一并清空，并递增
+// sessionEpoch：切换前启动的异步确认完成后不会再清掉/改写新会话的确认或写回 Notice。
 func (c *M3Controller) resetSessionViewLocked() {
 	c.detailOpen = false
 	c.detailLive = DetailLiveState{}
@@ -970,6 +980,8 @@ func (c *M3Controller) resetSessionViewLocked() {
 	c.messages = nil
 	c.cardDrafts = nil
 	c.pendingConfirm = nil
+	c.sessionEpoch++
+	c.cardSubmitting = nil
 	mode := detailModeForWidth(c.width)
 	c.nav = NavState{Width: c.width, Mode: mode, ChatRunID: ""}
 	c.nav.Page.Mode = mode
@@ -1169,6 +1181,7 @@ func (c *M3Controller) View() M3View {
 	// 草稿（draft 优先、复制新 map，不改 provider 内存与 Question.Answers 持久值）并拷贝待确认快照。
 	applyCardDrafts(cards, c.cardDrafts)
 	confirmView := cloneCardConfirmView(c.pendingConfirm)
+	submittingView := cloneCardSubmittingViewFrom(c.cardSubmitting)
 
 	width := c.width
 	if width <= 0 {
@@ -1345,6 +1358,7 @@ func (c *M3Controller) View() M3View {
 		Members:            members,
 		Cards:              cards,
 		CardConfirm:        confirmView,
+		CardSubmitting:     submittingView,
 		Sessions:           append([]SessionView(nil), m1v.Sessions...),
 		DetailOpen:         c.detailOpen,
 		DetailPresentation: mode,
