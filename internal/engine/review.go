@@ -571,3 +571,25 @@ func (g *ReviewGate) Decision() GateDecision {
 	}
 	return d
 }
+
+// Progress 返回逐槽位的只读进度快照：槽位身份、要求审阅的 AC、当前状态、重试次数与诊断。
+// 它不暴露 Raw/Result 原文，也不改变 Submit/Decision 的语义；Known 由调用方自行按候选/配置判定。
+func (g *ReviewGate) Progress() []ShardProgress {
+	out := make([]ShardProgress, 0, len(g.specs))
+	for i, spec := range g.specs {
+		slot := g.slots[i]
+		member := string(spec.Member)
+		if member == "" && slot.fragment.Member != "" {
+			member = string(slot.fragment.Member)
+		}
+		out = append(out, ShardProgress{
+			ShardID:    spec.ShardID,
+			Member:     member,
+			RequiredAC: cloneStrings(spec.RequiredAC),
+			State:      string(slot.state),
+			Retries:    slot.retries,
+			Diagnostic: slot.diagnostic,
+		})
+	}
+	return out
+}

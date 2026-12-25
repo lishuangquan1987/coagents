@@ -1896,9 +1896,74 @@ func (e *Engine) validateRunMissionBinding(st *RunState) (string, string, error)
 type reviewGateState struct {
 	gate        *ReviewGate
 	fingerprint string
-	auditBase   string
-	ruleDigest  string
-	specs       []ReviewShardSpec
+	// candidate 是建立该内存闸门时真实核验过的写者候选提交；与当前 pkg.ReviewCandidateSHA 不一致即视为未知。
+	candidate  string
+	auditBase  string
+	ruleDigest string
+	specs      []ReviewShardSpec
+}
+
+func reviewGateKey(runID, pkgID string) string { return runID + "\x00" + pkgID }
+
+func reviewGateFingerprint(candidate, auditBase, ruleDigest string, specs []ReviewShardSpec) string {
+	return candidate + "\x00" + auditBase + "\x00" + ruleDigest + "\x00" + fmt.Sprintf("%#v", specs)
+}
+
+// invalidateReviewCandidateForNewHead 在自动打回真实产出并落盘新候选提交后调用：
+// 旧候选的已收分片/审阅结论不能继续代表当前 HEAD，因此清掉 ReviewCandidateSHA、旧 blocker
+// 与 ReviewPassed，并丢弃该包的最后一个内存 ReviewGate（Known 随之为 false）。
+// 不删除 ApprovedSHA/MergeCommit 等 durable 审计/对账字段，也不改包/轮次状态机。
+func (e *Engine) invalidateReviewCandidateForNewHead(st *RunState, pkg *PackageState) {
+	if pkg == nil {
+		return
+	}
+	pkg.ReviewCandidateSHA = ""
+	pkg.LastIssues = nil
+	pkg.ReviewPassed = false
+	if e.reviewGates != nil {
+		delete(e.reviewGates, reviewGateKey(st.ID, pkg.ID))
+	}
+}
+
+// resolveReviewShardSpecs 把持久化的分片配置解析为绑定当前候选/审计基点/规则摘要的实际槽位规格。
+// 该函数只读内存配置，不访问 Git；reviewGateForPackage 在真实核验候选后调用它构建闸门，
+// cards.go 用同一套解析结果核对内存闸门是否仍与当前配置一致（避免两处默认值规则漂移）。
+func resolveReviewShardSpecs(st *RunState, pkg *PackageState, candidate, auditBase, ruleDigest string) ([]ReviewShardSpec, error) {
+	specs := make([]ReviewShardSpec, len(pkg.ReviewShards))
+	for i, s := range pkg.ReviewShards {
+		if strings.TrimSpace(s.ShardID) == "" {
+			return nil, fmt.Errorf("审阅分片配置缺少 ShardID（第 %d 项）", i+1)
+		}
+		if s.RunID == "" {
+			s.RunID = st.ID
+		} else if s.RunID != st.ID {
+			return nil, fmt.Errorf("分片 %s 的 RunID=%q 不属于当前 run %s", s.ShardID, s.RunID, st.ID)
+		}
+		if s.Artifact == "" {
+			s.Artifact = OID(candidate)
+		} else if string(s.Artifact) != candidate {
+			return nil, fmt.Errorf("分片 %s 配置的 Artifact=%s 与当前候选 %s 不一致", s.ShardID, s.Artifact, candidate)
+		}
+		if s.Base == "" {
+			s.Base = OID(auditBase)
+		} else if string(s.Base) != auditBase {
+			return nil, fmt.Errorf("分片 %s 配置的 Base=%s 与当前候选审计基点 %s 不一致", s.ShardID, s.Base, auditBase)
+		}
+		if s.RuleDigest == "" {
+			s.RuleDigest = ruleDigest
+		} else if s.RuleDigest != ruleDigest {
+			return nil, fmt.Errorf("分片 %s 配置的 RuleDigest 与冻结规则摘要不一致", s.ShardID)
+		}
+		if strings.TrimSpace(string(s.Member)) == "" {
+			s.Member = ""
+			s.AllowReassign = true
+		}
+		if s.Sandbox == "" {
+			s.Sandbox = agent.SandboxPolicy("read-only")
+		}
+		specs[i] = s
+	}
+	return specs, nil
 }
 
 // validateShardACCoverage 把分片配置的 RequiredAC 与工作包 ACs 真正对账，禁止用审阅者自报 AC 替代配置：
@@ -1965,51 +2030,21 @@ func (e *Engine) reviewGateForPackage(st *RunState, pkg *PackageState, candidate
 	if sess != nil {
 		ruleDigest = sess.RulesDigest
 	}
-	specs := make([]ReviewShardSpec, len(pkg.ReviewShards))
-	for i, s := range pkg.ReviewShards {
-		if strings.TrimSpace(s.ShardID) == "" {
-			return nil, fmt.Errorf("审阅分片配置缺少 ShardID（第 %d 项）", i+1)
-		}
-		if s.RunID == "" {
-			s.RunID = st.ID
-		} else if s.RunID != st.ID {
-			return nil, fmt.Errorf("分片 %s 的 RunID=%q 不属于当前 run %s", s.ShardID, s.RunID, st.ID)
-		}
-		if s.Artifact == "" {
-			s.Artifact = OID(candidate)
-		} else if string(s.Artifact) != candidate {
-			return nil, fmt.Errorf("分片 %s 配置的 Artifact=%s 与当前候选 %s 不一致", s.ShardID, s.Artifact, candidate)
-		}
-		if s.Base == "" {
-			s.Base = OID(auditBase)
-		} else if string(s.Base) != auditBase {
-			return nil, fmt.Errorf("分片 %s 配置的 Base=%s 与当前候选审计基点 %s 不一致", s.ShardID, s.Base, auditBase)
-		}
-		if s.RuleDigest == "" {
-			s.RuleDigest = ruleDigest
-		} else if s.RuleDigest != ruleDigest {
-			return nil, fmt.Errorf("分片 %s 配置的 RuleDigest 与冻结规则摘要不一致", s.ShardID)
-		}
-		if strings.TrimSpace(string(s.Member)) == "" {
-			s.Member = ""
-			s.AllowReassign = true
-		}
-		if s.Sandbox == "" {
-			s.Sandbox = agent.SandboxPolicy("read-only")
-		}
-		specs[i] = s
+	specs, err := resolveReviewShardSpecs(st, pkg, candidate, auditBase, ruleDigest)
+	if err != nil {
+		return nil, err
 	}
-	fingerprint := candidate + "\x00" + auditBase + "\x00" + ruleDigest + "\x00" + fmt.Sprintf("%#v", specs)
+	fingerprint := reviewGateFingerprint(candidate, auditBase, ruleDigest, specs)
 	if e.reviewGates == nil {
 		e.reviewGates = make(map[string]*reviewGateState)
 	}
-	key := st.ID + "\x00" + pkg.ID
+	key := reviewGateKey(st.ID, pkg.ID)
 	if cur := e.reviewGates[key]; cur != nil && cur.fingerprint == fingerprint {
 		return cur, nil
 	}
 	state := &reviewGateState{
 		gate: NewReviewGate(specs), fingerprint: fingerprint,
-		auditBase: auditBase, ruleDigest: ruleDigest, specs: specs,
+		candidate: candidate, auditBase: auditBase, ruleDigest: ruleDigest, specs: specs,
 	}
 	e.reviewGates[key] = state
 	return state, nil
@@ -2042,6 +2077,10 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 	if !isHexGitOID(strings.TrimSpace(p.CommitSHA)) || p.CommitSHA != cand {
 		return fail(fmt.Sprintf("候选提交不一致：审核提交 CommitSHA=%q 与写者候选 HEAD=%s 不符", p.CommitSHA, cand))
 	}
+	// 已从写者 worktree 真实核验候选；无论随后闸门 pass/fail/缺片都钉住它，供只读卡片与人工复核
+	// 按精确候选绑定（随该命令既有 persistRun 落盘；重启仍有效）。
+	candidateChanged := pkg.ReviewCandidateSHA != "" && pkg.ReviewCandidateSHA != cand
+	pkg.ReviewCandidateSHA = cand
 	if pkg.ApprovedSHA != "" && pkg.ApprovedSHA != cand {
 		// 旧 ApprovedSHA 仅用于对账已合入事实：若旧候选已是 mission 祖先，拒绝用新候选覆盖，交人按旧动作审计对账；
 		// 否则说明上次自动合并未产生真实 merge（越界/脏 worktree/冲突/未决写域等），候选变化时必须解除旧绑定，
@@ -2055,6 +2094,12 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.ApprovedSHA = ""
 		pkg.ReviewPassed = false
 		pkg.ReviewMember = ""
+	}
+	if candidateChanged {
+		// 候选已切换：旧候选的 blocker/未通过结论不得再被 review/approval 卡当作当前证据；
+		// 保留 ReviewMember（既有默认审阅者回退）与 ApprovedSHA 的审计/对账语义。
+		pkg.LastIssues = nil
+		pkg.ReviewPassed = false
 	}
 	binding, gerr := e.reviewGateForPackage(st, pkg, cand)
 	if gerr != nil {
@@ -2145,6 +2190,8 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.RetryableRework = false
 		pkg.ReviewMember = reviewer
 		pkg.ApprovedSHA = cand
+		// 本次真实收齐且 pass：不得继续保留同候选更早失败轮次的 issues（例如曾 blocker 后重收齐）。
+		pkg.LastIssues = nil
 		pkg.Status = PkgPassed
 		pkg.Reason = "审查通过（NormalizedVerdict=pass）"
 		summary := GateSummary{Complete: true, Pass: true, Artifact: cand}

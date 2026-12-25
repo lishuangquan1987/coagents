@@ -463,27 +463,30 @@ type RoundAttempt struct {
 
 // PackageState 是一个工作包的执行、审查、轮次与发布状态。
 type PackageState struct {
-	ID               string         `json:"id"`
-	Goal             string         `json:"goal"`
-	Owns             []string       `json:"owns"`
-	Depends          []string       `json:"depends"`
-	ACs              []string       `json:"ac"`
-	Assignee         agent.MemberID `json:"assignee"`
-	Status           string         `json:"status"`
-	Reason           string         `json:"reason,omitempty"`
-	ReworkRounds     int            `json:"reworkRounds"`
-	CodeVersion      int            `json:"codeVersion"`
-	ReviewPassed     bool           `json:"reviewPassed"`
-	ApprovedSHA      string         `json:"approvedSha,omitempty"`
-	MergeCommit      string         `json:"mergeCommit,omitempty"`
-	ReviewMember     agent.MemberID `json:"reviewMember,omitempty"`
-	LastIssues       []agent.Issue  `json:"lastIssues,omitempty"`
-	PendingRework    *RoundAttempt  `json:"pendingRework,omitempty"`
-	RetryableRework  bool           `json:"retryableRework,omitempty"`
-	ActiveStepID     string         `json:"activeStepId,omitempty"`
-	Worktree         string         `json:"worktree,omitempty"`
-	SchemaRepairUsed bool           `json:"schemaRepairUsed"`
-	QueueOnly        bool           `json:"queueOnly,omitempty"`
+	ID           string         `json:"id"`
+	Goal         string         `json:"goal"`
+	Owns         []string       `json:"owns"`
+	Depends      []string       `json:"depends"`
+	ACs          []string       `json:"ac"`
+	Assignee     agent.MemberID `json:"assignee"`
+	Status       string         `json:"status"`
+	Reason       string         `json:"reason,omitempty"`
+	ReworkRounds int            `json:"reworkRounds"`
+	CodeVersion  int            `json:"codeVersion"`
+	ReviewPassed bool           `json:"reviewPassed"`
+	ApprovedSHA  string         `json:"approvedSha,omitempty"`
+	MergeCommit  string         `json:"mergeCommit,omitempty"`
+	ReviewMember agent.MemberID `json:"reviewMember,omitempty"`
+	// ReviewCandidateSHA 是经 gated review.submit 从写者 worktree HEAD 真实核验后钉住的候选提交；
+	// 无论该次 review 是 pass/fail/缺片都保留，供只读卡片与人工复核按精确候选绑定；重启后仍有效。
+	ReviewCandidateSHA string        `json:"reviewCandidateSha,omitempty"`
+	LastIssues         []agent.Issue `json:"lastIssues,omitempty"`
+	PendingRework      *RoundAttempt `json:"pendingRework,omitempty"`
+	RetryableRework    bool          `json:"retryableRework,omitempty"`
+	ActiveStepID       string        `json:"activeStepId,omitempty"`
+	Worktree           string        `json:"worktree,omitempty"`
+	SchemaRepairUsed   bool          `json:"schemaRepairUsed"`
+	QueueOnly          bool          `json:"queueOnly,omitempty"`
 	// ReviewShards 是冻结的工作包必需审阅分片配置；为空时走旧单审路径（work=auto 不会自动合并）。
 	ReviewShards []ReviewShardSpec `json:"reviewShards,omitempty"`
 	// AutoBlockedReason 记录最近一次自动合并阻断原因；后续自动合并成功且 run 级原因仍等于它时才清理对应 NeedsHuman。
@@ -512,9 +515,11 @@ type RunState struct {
 	Steps        map[string]*Step         `json:"steps"`
 	StepOrder    []string                 `json:"stepOrder"`
 	Abandonments []Abandonment            `json:"abandonments,omitempty"`
-	HandoffDir   string                   `json:"handoffDir,omitempty"`
-	CreatedAt    time.Time                `json:"createdAt"`
-	Version      uint64                   `json:"version"`
+	// Questions 是该 run 已从权威 handoff 解析并持久化的问题批次；重启后仍可只读展示待答/已回答。
+	Questions  []QuestionRequest `json:"questions,omitempty"`
+	HandoffDir string            `json:"handoffDir,omitempty"`
+	CreatedAt  time.Time         `json:"createdAt"`
+	Version    uint64            `json:"version"`
 }
 
 // Projection 是对外只读快照，包含状态、事实、view refs 以及 can-act/disabled/reason。
@@ -535,4 +540,6 @@ type Projection struct {
 	RulesDigest  string                  `json:"rulesDigest"`
 	Tombstones   []store.Tombstone       `json:"tombstones,omitempty"`
 	Abandonments []Abandonment           `json:"abandonments,omitempty"`
+	// Cards 是只读卡片投影；由 Engine 从内存状态构建，不执行 Git、不读磁盘、不调用模型。
+	Cards []Card `json:"cards,omitempty"`
 }

@@ -827,6 +827,8 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			pkg.Status = PkgAwaitingReview
 			pkg.RetryableRework = false
 			pkg.Reason = "打回修改已交付，等待新审查结果"
+			// 新 HEAD 已真实产出：旧候选/旧分片裁定/旧 blocker 不再代表当前候选，必须先失效再等待新审阅。
+			e.invalidateReviewCandidateForNewHead(st, pkg)
 			_ = e.feedStepDone(st, step, completedRec.Seq)
 			// 若已有 review 返回在 ReviewRaw 中可直接处理
 			raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
@@ -863,6 +865,18 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		} else {
 			step.Status = StepDone
 			_ = e.feedStepDone(st, step, completedRec.Seq)
+			// 无包只读 lead/continue/resume/cold-start 步骤完成后，仅从本次收集到的权威
+			// ArtifactRecord 解析 questions.json；无效批次交人（needs-human + system feed），不建卡。
+			if step.ReadOnly {
+				if qerr := e.applyQuestionsFromStep(st, step); qerr != nil {
+					st.NeedsHuman = true
+					if st.Reason == "" {
+						st.Reason = qerr.Error()
+					} else {
+						st.Reason += "；" + qerr.Error()
+					}
+				}
+			}
 		}
 	}
 	_ = e.persistRun(st.ID)

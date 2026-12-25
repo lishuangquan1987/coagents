@@ -776,6 +776,8 @@ func (e *Engine) rebuildProjection() {
 			proj.Abandonments = append(proj.Abandonments, ab)
 		}
 	}
+	// 只读卡片只从内存中的 RunState/SessionState/reviewGates 投影；不执行 Git、不读盘、不调模型。
+	proj.Cards = e.buildCards()
 	sort.Strings(proj.ViewRefs)
 	if len(proj.Sessions) == 0 && len(proj.Runs) == 0 {
 		proj.State = "empty"
