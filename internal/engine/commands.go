@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -999,6 +1002,8 @@ func (e *Engine) applyCancelStep(st *RunState, step *Step) (changed bool, reason
 		if rerr := e.reserveScopeTombstone(st, step); rerr != nil {
 			return false, "预留取消 tombstone 失败: " + rerr.Error(), fmt.Errorf("reserve scope tombstone before cancel: %w", rerr)
 		}
+		// reserveScopeTombstone 可能首次为显式共享 ScopeDir 的 Engine 固化数据根命名空间 IntentID。
+		intentID = scopeIntentID(step)
 		// 重新读取：reserveScopeTombstone 可能刚建立 scope 预留，也可能对无写键步骤返回空操作。
 		if _, hasScope, terr = e.scopes.Tombstone(intentID); terr != nil {
 			return false, "读取取消预留失败: " + terr.Error(), terr
@@ -1541,6 +1546,56 @@ func scopeIntentID(s *Step) string {
 	return "scope-" + s.ID
 }
 
+// scopeIntentNamespaceForStore 为“显式共享 ScopeDir”的 Engine 派生数据根命名空间。
+// 桌面/CLI engine 后端把 ScopeDir 指向 <GlobalDir>/scope-barriers，与 LocalEngine 的只读准入门共享墓碑；
+// 但不同 -data-dir 的数据根各自生成 ws-1-run-1 与相同 step ID，新数据根会误撞旧数据根遗留的
+// IntentID（Reserve 报“已存在/拒绝复用旧 IntentID”，或 Admit 被旧预留守卫阻断）。
+// 机制：Engine 在首次为该步预留时把命名空间写进 Step.ScopeIntentID（持久化），后续所有 scopeIntentID 调用
+// 都返回该值。命中/冲突按写键与 IntentID 自身；共享目录里的其它数据根只读准入门仍能看到本引擎墓碑。
+// 同一数据根重开得到相同命名空间（同一数据根仍复用并拒绝冲突，不削弱同根保护）；空命名空间保持旧行为。
+// 边界：命名空间由数据根路径派生——同一数据根经 Windows junction/symlink 别名访问也必须得到同一值
+// （见 resolveDirAliasPath；Windows 的 EvalSymlinks 不解析 junction，需 Readlink 兜底）；数据根被移动/
+// 改名/换别名会得到新命名空间，旧 salted 墓碑留在共享目录成为不可见遗留（不自动清理）。
+func scopeIntentNamespaceForStore(root string) string {
+	canon := filepath.Clean(root)
+	if abs, err := filepath.Abs(root); err == nil {
+		canon = abs
+	}
+	canon = filepath.Clean(resolveDirAliasPath(canon, 0))
+	// 与代理层 owns 路径大小写折叠口径一致（Windows/darwin 默认大小写不敏感），避免同根换大小写后命名空间漂移。
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		canon = strings.ToLower(canon)
+	}
+	sum := sha256.Sum256([]byte(canon))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// resolveDirAliasPath 解析目录路径中的符号链接与 Windows junction，得到稳定的真实路径串。
+// 先 EvalSymlinks 处理普通 symlink/macOS /var 等；Windows 上 EvalSymlinks 对 junction 返回链接自身，
+// 而 os.Readlink 能读出 junction 目标（Go/Windows 实测），故对未解析的路径再尝试 Readlink，并递归解析
+// 父目录；相对目标按链接所在目录解析。depth 限制只用于防链接循环；失败/不存在时保留原名（命名空间
+// 不是安全边界，不用于授权）。不依赖 os.SameFile：同一目录的别名必须映射到同一字符串才能稳定哈希。
+func resolveDirAliasPath(path string, depth int) string {
+	path = filepath.Clean(path)
+	if depth > 32 {
+		return path
+	}
+	if ev, err := filepath.EvalSymlinks(path); err == nil {
+		path = ev
+	}
+	if target, err := os.Readlink(path); err == nil && target != "" {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		return resolveDirAliasPath(target, depth+1)
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolveDirAliasPath(parent, depth+1), filepath.Base(path))
+}
+
 func scopeIntentForStep(st *RunState, s *Step) ScopeIntent {
 	identity := canonicalRepoIdentity(st)
 	in := ScopeIntent{
@@ -1593,6 +1648,23 @@ func (e *Engine) reserveScopeTombstone(st *RunState, s *Step) error {
 	// 但带 outbox 白名单的只读计划（如 reviewer 写 review.json）确实产生写副作用，必须预留。
 	if s.ActionPlan.WriteKeys.Complete && len(s.ActionPlan.WriteKeys.Keys) == 0 && len(outboxDomainKeys(st, s)) == 0 {
 		return nil
+	}
+	// 显式共享 ScopeDir 的 Engine：首次预留时把数据根命名空间固化进 Step.ScopeIntentID（见字段注释）。
+	// 兼容旧版本持久化的未命名空间预留：只有本 Engine 启动时从本 store 载入的既有步骤（legacyScopeSteps）
+	// 才可沿用旧 ID（s.ScopeIntentID 留空 → scopeIntentID 仍返回 "scope-"+s.ID），否则重启旧 run 的取消/收口
+	// 会看不到旧墓碑而重复新建同键预留，随后被旧墓碑以“未释放写域重叠”误阻断。本进程新建的 run/step
+	// （即使同一仓库、同 step ID）一律 salted：否则另一数据根（同 repo）的 legacy 墓碑会被新根误采用/阻断。
+	if s.ScopeIntentID == "" && e.scopeIntentNamespace != "" {
+		legacy := "scope-" + s.ID
+		keepLegacy := false
+		if e.legacyScopeSteps[st.ID+"\x00"+s.ID] {
+			if ts, ok, terr := e.scopes.Tombstone(legacy); terr == nil && ok && ts.RepoIdentity == canonicalRepoIdentity(st) {
+				keepLegacy = true
+			}
+		}
+		if !keepLegacy {
+			s.ScopeIntentID = "scope-" + e.scopeIntentNamespace + "-" + s.ID
+		}
 	}
 	in := scopeIntentForStep(st, s)
 	if ts, ok, err := e.scopes.Tombstone(in.IntentID); err != nil {

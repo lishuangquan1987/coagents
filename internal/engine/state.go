@@ -75,7 +75,7 @@ func (f RunnerFunc) Run(ctx context.Context, spec StepSpec, emit func(StepEvent)
 // SessionID 是工作会话 ID；BackendSessionID 是对应 CLI/驱动的后端会话 ID（空表示新建）。
 type StepSpec struct {
 	ID                         string
-	ScopeIntentID              string // 非空时沿用已有写域预留（冷启动承接原步骤的 IntentID）
+	ScopeIntentID              string // 非空时沿用已有写域预留：冷启动承接原步骤、rework/resume 继承共享预留，或显式共享 ScopeDir 的 Engine 首次预留时固化的数据根命名空间 ID
 	RunID                      string
 	SessionID                  string
 	MemberID                   agent.MemberID

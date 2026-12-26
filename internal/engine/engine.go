@@ -156,6 +156,16 @@ type Engine struct {
 
 	// disableAutoResumeQueued 来自 Config.DisableAutoResumeQueued，仅 loadFromDisk 恢复时使用。
 	disableAutoResumeQueued bool
+	// scopeIntentNamespace 仅在本 Engine 显式使用外部 ScopeDir（桌面/CLI engine 后端与 LocalEngine 共享
+	// <GlobalDir>/scope-barriers）时非空：以数据根派生的稳定短哈希给写域 IntentID 加命名空间，避免不同
+	// -data-dir 各自生成 ws-1-run-1 等相同 step ID 时误撞其它数据根遗留的墓碑。默认 ScopeDir 留在
+	// Store.Root()/scope-barriers（目录本身按数据根隔离）时为空，IntentID 保持旧的 "scope-"+step.ID。
+	scopeIntentNamespace string
+	// legacyScopeSteps 记录本次 NewEngine 从本 store 磁盘载入的既有步骤（runID+"\x00"+stepID）。只有这些
+	// 升级前已启动（StartedAt 非零，因而可能持有写域预留）的既有步骤才允许沿用未命名空间的旧 IntentID 墓碑；
+	// 本进程新建的 run/step（即使是同一仓库）以及载入时从未启动的旧 queued 步骤一律使用带数据根命名空间的
+	// 新 IntentID，避免新数据根误采用另一数据根的 legacy 墓碑。
+	legacyScopeSteps map[string]bool
 
 	// persistRunTestHook 仅供包内测试在 Submit 前注入确定性持久化失败（nil 时生产路径无行为）。
 	// 只在 loop goroutine 内读取；测试设置/清除后经 cmdCh 发送命令建立 happens-before。
@@ -201,29 +211,34 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 	if scopeDir == "" {
 		scopeDir = filepath.Join(cfg.Store.Root(), "scope-barriers")
 	}
+	scopeNamespace := ""
+	if cfg.ScopeDir != "" {
+		scopeNamespace = scopeIntentNamespaceForStore(cfg.Store.Root())
+	}
 	scopes, err := NewScopeManager(scopeDir)
 	if err != nil {
 		return nil, fmt.Errorf("open scope manager: %w", err)
 	}
 	e := &Engine{
-		st:           cfg.Store,
-		feed:         NewFeed(cfg.Store),
-		runner:       cfg.Runner,
-		maxRounds:    maxRounds,
-		repo:         cfg.Repo,
-		missionRef:   cfg.MissionRef,
-		scopes:       scopes,
-		cmdCh:        make(chan cmdEnvelope, 256),
-		evCh:         make(chan StepEvent, 512),
-		stopCh:       make(chan struct{}),
-		doneCh:       make(chan struct{}),
-		sessions:     make(map[string]*SessionState),
-		runs:         make(map[string]*RunState),
-		attempts:     make(map[string]*attempt),
-		ledger:       make(map[string]ledgerEntry),
-		publications: make(map[string]*PublicationManager),
-		reviewGates:  make(map[string]*reviewGateState),
-		handlers:     make(map[string]CommandHandlerFunc),
+		st:                   cfg.Store,
+		feed:                 NewFeed(cfg.Store),
+		runner:               cfg.Runner,
+		maxRounds:            maxRounds,
+		repo:                 cfg.Repo,
+		missionRef:           cfg.MissionRef,
+		scopes:               scopes,
+		scopeIntentNamespace: scopeNamespace,
+		cmdCh:                make(chan cmdEnvelope, 256),
+		evCh:                 make(chan StepEvent, 512),
+		stopCh:               make(chan struct{}),
+		doneCh:               make(chan struct{}),
+		sessions:             make(map[string]*SessionState),
+		runs:                 make(map[string]*RunState),
+		attempts:             make(map[string]*attempt),
+		ledger:               make(map[string]ledgerEntry),
+		publications:         make(map[string]*PublicationManager),
+		reviewGates:          make(map[string]*reviewGateState),
+		handlers:             make(map[string]CommandHandlerFunc),
 	}
 	e.disableAutoResumeQueued = cfg.DisableAutoResumeQueued
 	for _, o := range opts {
@@ -232,6 +247,19 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 	if err := e.loadFromDisk(); err != nil {
 		_ = scopes.Close()
 		return nil, err
+	}
+	if scopeNamespace != "" {
+		e.legacyScopeSteps = make(map[string]bool)
+		for runID, run := range e.runs {
+			if run == nil {
+				continue
+			}
+			for stepID, s := range run.Steps {
+				if s != nil && s.ScopeIntentID == "" && !s.StartedAt.IsZero() {
+					e.legacyScopeSteps[runID+"\x00"+stepID] = true
+				}
+			}
+		}
 	}
 	e.rebuildProjection()
 	go e.loop()
