@@ -919,4 +919,13 @@ runs/<run-id>/
 
 ---
 
+## 38. Round 25 落地记录（同成员依赖链两包 P7 Backend/M3 端到端测试）
+
+- **提交**：`b9aa954`「test: cover same-member dependent P7 packages through M3 merge」；仅测试新增/helper 重构、无生产代码；独立审核 task-70 通过（0C/0I）。详见 HANDOFF §15.18。
+- **改动**：`p7eStart` 转发 `p7eStartWithCoderMembers(t,runner,coderMembers)`（coder 成员 JSON 参数化，既有调用仍传 `p7eCoderMembers`，行为/断言不变）。新增 `TestBackendP7SameMemberDependentPackagesMergeThroughM3`：仅 coder.c1；plan WP-1(src/a.txt, AC-1)+WP-2(src/b.txt, AC-2, Depends WP-1) 都指派 coder.c1 → 真实 Backend/M3/Engine/git + 脚本 fake Runner（真实写 spec/plan/outbox、真实 git commit、脚本 review pass）→ WP-1 写/审(r1)/pending → M3 merge1 → WP-2 放行在同一成员 worktree 的 cand1 上提交 cand2/审(r2)/pending → **断言 WP-2 `ReviewedBase==cand1`** → M3 merge2；断言依赖排队（WP-2 未提前调用）、真实 merge parents `[merge1,base,cand1]`/`[merge2,merge1,cand2]`、mission 两文件真实内容、2 merge commits、main 不动、两包 Published/AutoReview/精确候选摘要/pending Published、M3 只读卡/无 enabled merge、Runner 恰 5 次调用且两写者均 coder.c1 同 worktree。
+- **验证**：主控新测独立 PASS 39.69s（首次环境 git Access denied、第二次漏设 `e.mission=rr.MissionRef` 已修）；既有 P7 两包链两测 PASS 103.679s；审核员新测 3/3 PASS（33.52s、26.62s/26.34s），既有 `TestBackendP7PlanToManualMergeThroughRealEngine` 独立复跑 PASS 31.99s；`go vet ./internal/workbench`/gofmt/diff-check exit0；未发现共享 worktree 时序 flake；未重跑全 workbench/全 engine/全仓。
+- **局限/残余**：脚本 fake Runner **不经过 AgentRunner/ScopeAdmitGate 的 Admit 门、不调用真实 DSH 自动提交/真实 CLI/模型**；只证明真实 Backend/M3/Engine/worktree/publication/git merge 链路与同成员 cand1 审计基点/merge parents，不替代真实模型 E2E。真实模型 fail→rework→pass/同成员第二包端到端仍未跑；真实模型/真窗/多 vendor/安装门仍 BLOCKED，goal 未完成。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
