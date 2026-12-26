@@ -5,6 +5,8 @@
 //   - capture 必须显式指定 -driver、绝对 -entry 与全新/空的 -evidence 目录；拒绝覆盖非空目录。
 //   - capture 未加 -authorize-model 时只做协议 initialize/help/version 等无模型探查，写 CertificationStage=protocol-only、
 //     ModelEntitlement=false，绝不把静态帮助写成 supported/available。
+//   - 仅 dsh 在显式 -authorize-model 且全部真实模型/续跑/沙箱/反例探测都取得确定证据时，才写
+//     CertificationStage=real-entry-verified；任一失败保持 protocol-only。ACP 仍只做 initialize/单次 canary。
 package main
 
 import (
@@ -132,6 +134,7 @@ func main() {
 	entry := flag.String("entry", "", "capture 的绝对可执行入口路径")
 	evidence := flag.String("evidence", "", "capture 的证据输出目录（必须不存在或为空目录）")
 	authorizeModel := flag.Bool("authorize-model", false, "显式授权向真实入口发送一次非破坏模型测试提示（不授权时不发送任何模型提示）")
+	dshPatch := flag.String("dsh-patch", "", "仅 dsh：绑定到入口固定参数的 headless provider 配置 overlay YAML 绝对路径（不含凭据值；复制入证据并写入 EntryArgv）")
 	flag.Parse()
 
 	var err error
@@ -144,6 +147,7 @@ func main() {
 			entry:          *entry,
 			evidence:       *evidence,
 			authorizeModel: *authorizeModel,
+			dshPatch:       *dshPatch,
 		}, os.Stdout)
 	default:
 		err = fmt.Errorf("未知 -mode %q（只支持 plan 或 capture）", *mode)
@@ -363,6 +367,7 @@ type captureOptions struct {
 	entry          string
 	evidence       string
 	authorizeModel bool
+	dshPatch       string
 }
 
 type frameRecord struct {
@@ -396,6 +401,32 @@ func runCapture(opts captureOptions, out io.Writer) error {
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("检查证据目录失败: %w", statErr)
+	}
+	dshPatchArg := ""
+	var dshPatchBytes []byte
+	if strings.TrimSpace(opts.dshPatch) != "" {
+		if opts.driver != "dsh" {
+			return fmt.Errorf("-dsh-patch 只适用于 -driver dsh，当前 driver=%q", opts.driver)
+		}
+		patchAbs, absErr := filepath.Abs(opts.dshPatch)
+		if absErr != nil {
+			return fmt.Errorf("解析 -dsh-patch 路径失败: %w", absErr)
+		}
+		patchInfo, statErr := os.Stat(patchAbs)
+		if statErr != nil || patchInfo.IsDir() {
+			return fmt.Errorf("-dsh-patch 必须是可读的普通文件: %s (%v)", patchAbs, statErr)
+		}
+		dshPatchBytes, err = os.ReadFile(patchAbs)
+		if err != nil {
+			return fmt.Errorf("读取 -dsh-patch 失败: %w", err)
+		}
+		if len(dshPatchBytes) == 0 {
+			return fmt.Errorf("-dsh-patch 文件为空: %s", patchAbs)
+		}
+		if err := validateDSHPatchNoInlineSecrets(dshPatchBytes); err != nil {
+			return fmt.Errorf("-dsh-patch 安全检查失败: %w", err)
+		}
+		dshPatchArg = patchAbs
 	}
 
 	home, _ := os.UserHomeDir()
@@ -447,6 +478,11 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	if helpObs.Stderr != "" {
 		addFrame("help-stderr.txt", "stderr", []byte(helpObs.Stderr))
 	}
+	if dshPatchArg != "" {
+		// 上面已拒绝疑似内联凭据键；provider 配置只应含 apiKeyEnv 等环境变量名与路由/模型字段。
+		// 仍按统一脱敏管线复制进证据；不要依赖 RedactFrame 覆盖 YAML camelCase 凭据键。
+		addFrame("dsh-provider-patch.yml", "config", dshPatchBytes)
+	}
 	topHelpText := ""
 	if opts.driver == "dsh" {
 		// dsh launcher 顶层 --help 单独留档，避免把 launcher 与 headless profile 混淆。
@@ -459,6 +495,7 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	fallbacks := map[string]string{}
 	bridgeField := ""
 	vendorCLIVersion := ""
+	var dshNotes []string
 
 	// 2. ACP 驱动做只读 initialize 握手（不声明 fs/terminal 宿主能力，绝不发 prompt，除非显式 -authorize-model）。
 	isACP := strings.HasPrefix(opts.driver, "acp-")
@@ -521,21 +558,28 @@ func runCapture(opts captureOptions, out io.Writer) error {
 			}
 			caps[pair[0]] = calibration.Capability{Tested: false, Source: src, State: state}
 		}
-		// dsh 默认只记录协议/帮助事实；只有显式 -authorize-model 且真实拿到 JSONL 会话进度/final 回执才置 ModelEntitlement。
+		// dsh 默认只记录协议/帮助事实；显式 -authorize-model 时运行真实模型/续跑/沙箱/反例探测，
+		// 只有全部取得确定结论才升级为 real-entry-verified（见 dsh_real.go）。
 		if opts.driver == "dsh" && opts.authorizeModel {
 			dshHelp := helpObs.Stdout + "\n" + helpObs.Stderr + "\n" + topHelpText
-			canaryOK, reqDigest, replyDigest := runDSHModelCanary(opts.entry, home, dshHelp, addFrame)
-			if canaryOK {
-				modelEntitlement = true
-				caps[calibration.CapModelProgress] = calibration.Capability{
-					Tested:        true,
-					Source:        calibration.SourceCanary,
-					Profile:       "headless-json",
-					RequestDigest: reqDigest,
-					ReplyDigest:   replyDigest,
-					State:         calibration.StateSupported,
-				}
+			fixedArgs := []string(nil)
+			if dshPatchArg != "" {
+				fixedArgs = []string{"--patch", dshPatchArg}
 			}
+			real := runDSHRealCertification(opts.entry, fixedArgs, dshHelp, addFrame)
+			for k, c := range real.caps {
+				caps[k] = c
+			}
+			for k, fb := range real.fallbacks {
+				fallbacks[k] = fb
+			}
+			if real.modelEntitlement {
+				modelEntitlement = true
+			}
+			if real.certified {
+				stage = calibration.StageRealEntryVerified
+			}
+			dshNotes = real.notes
 		}
 	}
 
@@ -561,6 +605,9 @@ func runCapture(opts captureOptions, out io.Writer) error {
 		digests["entrySHA256"] = entrySHA
 	}
 	digests["versionHelpDigest"] = digestBytes([]byte(verObs.Stdout + "\x00" + helpObs.Stdout))
+	if len(dshPatchBytes) > 0 {
+		digests["dshPatchSHA256"] = digestBytes(dshPatchBytes)
+	}
 
 	toolName := fam.tool
 	if toolName == "" {
@@ -576,7 +623,7 @@ func runCapture(opts captureOptions, out io.Writer) error {
 		Bridge:             bridgeField,
 		OS:                 runtime.GOOS,
 		Arch:               runtime.GOARCH,
-		EntryArgv:          []string{opts.entry},
+		EntryArgv:          append([]string{opts.entry}, dshPatchFixedArgs(opts.driver, dshPatchArg)...),
 		Digests:            digests,
 		SourceURLs:         fam.sourceURLs,
 		CapturedAt:         time.Now().UTC(),
@@ -612,11 +659,26 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	fmt.Fprintf(out, "  入口: %s（版本 %s）\n", opts.entry, version)
 	fmt.Fprintf(out, "  CertificationStage: %s\n", m.CertificationStage)
 	fmt.Fprintf(out, "  ModelEntitlement: %t\n", m.ModelEntitlement)
-	fmt.Fprintln(out, "  状态: 未认证 available / real-entry-verified。剩余缺口 BLOCKED：需要完整 ACP 会话/宿主请求/权限/取消/沙箱证据及用户授权的模型进度回执核验，并经独立验收台账登记。")
+	for _, note := range dshNotes {
+		fmt.Fprintf(out, "  - %s\n", note)
+	}
+	if stage == calibration.StageRealEntryVerified {
+		fmt.Fprintln(out, "  状态: 本清单通过 CertifiedAvailable 校验（real-entry-verified）；仍需独立验收台账登记，acceptance-check 不因本清单自动 PASS。")
+	} else {
+		fmt.Fprintln(out, "  状态: 未认证 available / real-entry-verified。剩余缺口 BLOCKED：需要完整 ACP 会话/宿主请求/权限/取消/沙箱证据及用户授权的模型进度回执核验，并经独立验收台账登记。")
+	}
 	if !opts.authorizeModel {
 		fmt.Fprintln(out, "  安全说明: 未传 -authorize-model，本次仅执行 --version/--help 与协议 initialize 等无模型探查，未发送任何模型 prompt。")
 	}
 	return nil
+}
+
+// dshPatchFixedArgs 把 dsh overlay 绑定为入口后的固定参数；实际运行由 dsh 驱动的 manifestFixedArgs 原样前置。
+func dshPatchFixedArgs(driver, patchAbs string) []string {
+	if driver != "dsh" || strings.TrimSpace(patchAbs) == "" {
+		return nil
+	}
+	return []string{"--patch", patchAbs}
 }
 
 func writeExclusive(path string, data []byte) error {
