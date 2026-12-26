@@ -322,6 +322,82 @@ func TestIndexSpecACsAndIssueRefs(t *testing.T) {
 	}
 }
 
+// TestIndexSpecACsHeadingSeparators 回归真实 E2E5：真实模型把验收标准写成「### AC-1：去除首尾空白」
+// （全角冒号紧贴编号），旧解析器把整段文本当 AC ID → KnownACs 为空拒绝派发。标题编号后的常见
+// 中英文分隔标点必须被识别为同一 AC-1；同时不得把 AC-1.1/AC-1x/AC-1-2 等误收为 AC-1。
+func TestIndexSpecACsHeadingSeparators(t *testing.T) {
+	good := []struct {
+		heading string
+		id      string
+	}{
+		{"### AC-1 登录", "AC-1"},
+		{"### AC-1：去除首尾空白", "AC-1"},
+		{"### AC-1: 去除首尾空白", "AC-1"},
+		{"### AC-1. 去除首尾空白", "AC-1"},
+		{"### AC-1.去除首尾空白", "AC-1"},
+		{"### AC-1。去除首尾空白", "AC-1"},
+		{"### AC-1、去除首尾空白", "AC-1"},
+		{"### AC-1，去除首尾空白", "AC-1"},
+		{"### AC-1；去除首尾空白", "AC-1"},
+		{"### AC-1（去除首尾空白）", "AC-1"},
+		{"### AC-1\u00a0标题", "AC-1"},
+		{"### AC-1\u2003标题", "AC-1"},
+		{"### AC-1\u202f标题", "AC-1"},
+		{"### AC-1\u0085标题", "AC-1"},
+		{"### AC-10：第十条", "AC-10"},
+		{"### AC-2", "AC-2"},
+		{"### AC-3.", "AC-3"},
+	}
+	for _, tc := range good {
+		spec := []byte("## 验收标准\n\n" + tc.heading + "\n判定内容\n\n## 约束\n")
+		spans, err := IndexSpecACs(spec)
+		if err != nil {
+			t.Fatalf("%q: unexpected error: %v", tc.heading, err)
+		}
+		if len(spans) != 1 || spans[0].ID != tc.id {
+			t.Fatalf("%q: spans=%+v, want single id %s", tc.heading, spans, tc.id)
+		}
+		if !strings.Contains(string(spans[0].Raw), tc.heading) || !strings.Contains(string(spans[0].Raw), "判定内容") {
+			t.Fatalf("%q: span raw slice must keep the whole AC body: %q", tc.heading, spans[0].Raw)
+		}
+	}
+
+	bad := []string{
+		"### AC-1.1 子编号",
+		"### AC-1x 标题",
+		"### AC-1-2 子编号",
+		"### AC-1_标题",
+		"### AC-1/2 子编号",
+		"### AC-1..2 子编号",
+		"### AC-1.x 标题",
+		"### AC- 标题",
+		"### AC-标题",
+		"### ac-1 小写",
+		"### 验收标准",
+		"### AC-1abc",
+		"### AC-1\x01标题",
+		"### AC-1\x1f标题",
+		"### AC-1\x00标题",
+	}
+	for _, heading := range bad {
+		spans, err := IndexSpecACs([]byte("## 验收标准\n\n" + heading + "\n内容\n"))
+		if err != nil {
+			t.Fatalf("%q should be ignored, got error: %v", heading, err)
+		}
+		if len(spans) != 0 {
+			t.Fatalf("%q must not be indexed as an AC: %+v", heading, spans)
+		}
+	}
+
+	if _, err := IndexSpecACs([]byte("## 验收标准\n### AC-1 标题\n一\n### AC-1：重复\n二\n")); err == nil {
+		t.Fatal("same AC id with different heading separators must be detected as duplicate")
+	}
+	crlfSpans, err := IndexSpecACs([]byte("## 验收标准\r\n### AC-1：去除首尾空白\r\n判定内容\r\n"))
+	if err != nil || len(crlfSpans) != 1 || crlfSpans[0].ID != "AC-1" || !strings.Contains(string(crlfSpans[0].Raw), "### AC-1：去除首尾空白") || crlfSpans[0].StartLine != 2 || crlfSpans[0].EndLine != 3 {
+		t.Fatalf("CRLF spec with full-width colon heading must index AC-1: spans=%+v err=%v", crlfSpans, err)
+	}
+}
+
 func mustJSON(t *testing.T, s string) string {
 	t.Helper()
 	b, err := json.Marshal(s)

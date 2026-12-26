@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"coagents/internal/agent"
 )
@@ -639,6 +641,8 @@ func ValidateVerdict(raw []byte, knownACs []string) (*agent.Verdict, error) {
 }
 
 // IndexSpecACs indexes `### AC-n` headings under `## 验收标准` (until next ## heading).
+// AC 编号后允许空白或常见分隔标点（中英文冒号、顿号/逗号/分号/句点、括号等），
+// 兼容真实模型写出的「### AC-1：标题」；`AC-1.1`/`AC-1x` 等非 AC-n 边界不误收。
 func IndexSpecACs(specMarkdown []byte) ([]ACSpan, error) {
 	lines := strings.Split(string(specMarkdown), "\n")
 	lineOffsets := make([]int, len(lines)+1)
@@ -705,13 +709,8 @@ func IndexSpecACs(specMarkdown []byte) ([]ACSpan, error) {
 		}
 		if lvl == 3 {
 			emit(i)
-			fields := strings.Fields(strings.TrimSpace(trimmed[3:]))
-			if len(fields) == 0 {
-				continue
-			}
-			id := fields[0]
-			numPart := strings.TrimPrefix(id, "AC-")
-			if numPart == id || numPart == "" || !isDigits(numPart) {
+			id, ok := parseSpecACID(strings.TrimSpace(trimmed[3:]))
+			if !ok {
 				continue
 			}
 			if seen[id] {
@@ -726,13 +725,51 @@ func IndexSpecACs(specMarkdown []byte) ([]ACSpan, error) {
 	return spans, nil
 }
 
-func isDigits(s string) bool {
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
+// parseSpecACID 从三级标题文本（已去掉 "###"）开头解析 AC-n 编号。
+// 编号必须紧跟分隔符而不是字母/数字/连接符：避免把 "AC-1x"、"AC-1.1"、"AC-1-2"、"AC-1/2"
+// 误认成 AC-1；同时兼容真实模型常见的 "AC-1：标题"、"AC-1: 标题"、"AC-1. 标题"、"AC-1、标题" 等。
+func parseSpecACID(headingText string) (string, bool) {
+	s := strings.TrimSpace(headingText)
+	if !strings.HasPrefix(s, "AC-") {
+		return "", false
+	}
+	rest := s[len("AC-"):]
+	n := 0
+	for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+		n++
+	}
+	if n == 0 {
+		return "", false
+	}
+	id := "AC-" + rest[:n]
+	if n == len(rest) {
+		return id, true
+	}
+	next := rest[n]
+	switch next {
+	case '.':
+		// "AC-1.1"/"AC-1.x"/"AC-1..2" 是更细编号/版本或非正常分隔，不是 AC-1 标题分隔；
+		// 点号后可接空白、中文字符或结尾（允许 "AC-1. 标题"/"AC-1.标题"），但不能接 ASCII 续写字符。
+		if n+1 < len(rest) {
+			c := rest[n+1]
+			if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '/' || c == '-' {
+				return "", false
+			}
+		}
+		return id, true
+	case '-', '_', '/':
+		return "", false
+	}
+	r, _ := utf8.DecodeRuneInString(rest[n:])
+	if unicode.IsSpace(r) {
+		return id, true
+	}
+	for _, sep := range []string{"：", ":", "、", "，", ",", "；", ";", "。", "（", "("} {
+		if strings.HasPrefix(rest[n:], sep) {
+			return id, true
 		}
 	}
-	return true
+	return "", false
 }
 
 var secretPatterns = []*regexp.Regexp{
