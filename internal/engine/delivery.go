@@ -886,6 +886,10 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 					} else {
 						st.Reason += "；" + qerr.Error()
 					}
+				} else {
+					// P7b：只读无包 analyst 步骤完成后，若已收集到 plan.json，校验 spec/plan 并自动派发工作包。
+					// 所有校验在改状态前完成；已有包、blocking 待答问题或非 analyst 步骤直接不派。
+					e.maybeDispatchPlanFromAnalystStep(st, step)
 				}
 			}
 		}

@@ -115,6 +115,10 @@ type StepSpec struct {
 	RequestedEntryVersionCheck string
 	FrozenRulesDigest          string
 	ReadOnly                   bool
+	// ShardID/ReviewRound 是 P7 自动审阅步骤对 ReviewShardSpec.ShardID 与写者完成时 pkg.CodeVersion 的绑定；
+	// 旧步骤/普通步骤保持零值（P7b 只定义字段，自动审阅派发与 gated submit 由 P7c 接入）。
+	ShardID     string
+	ReviewRound int
 }
 
 // Step 是一次已登记步骤的状态记录，StepSpec 在创建后固定不变。
@@ -505,6 +509,9 @@ type PackageState struct {
 	QueueOnly          bool          `json:"queueOnly,omitempty"`
 	// ReviewShards 是冻结的工作包必需审阅分片配置；为空时走旧单审路径（work=auto 不会自动合并）。
 	ReviewShards []ReviewShardSpec `json:"reviewShards,omitempty"`
+	// AutoReview 为 true 表示该包由 P7 自动 plan 派发并启用自动审阅；仅自动 plan 路径置 true，
+	// 旧 CmdSubmitPackages/session.start.Packages 与测试包保持零值 false（旧行为完全不变）。
+	AutoReview bool `json:"autoReview,omitempty"`
 	// AutoBlockedReason 记录最近一次自动合并阻断原因；后续自动合并成功且 run 级原因仍等于它时才清理对应 NeedsHuman。
 	AutoBlockedReason string `json:"autoBlockedReason,omitempty"`
 	// PendingDigest 是 work=manual 下已登记待验收候选的 PendingCandidate.Digest；空表示未登记 pending。
@@ -548,6 +555,10 @@ type RunState struct {
 	HandoffDir          string               `json:"handoffDir,omitempty"`
 	CreatedAt           time.Time            `json:"createdAt"`
 	Version             uint64               `json:"version"`
+	// PlanRejectedReason 是最近一次由本机制“拥有”的 P7 自动派发拒绝原因原文：仅在 run 原本非 needs-human，
+	// 或此前正是本机制自己的拒绝原文时设置；已有其它业务 needs-human 时本机制只追加说明并把它置空。
+	// 仅当后续有效 plan 成功派发且 st.Reason 与它完全相等时才清理该 needs-human，绝不误清其它业务失败。
+	PlanRejectedReason string `json:"planRejectedReason,omitempty"`
 }
 
 // PendingManualRework 是人工打回（manual.rework）的持久状态：记录授权绑定（ActionID/PackageID/CandidateSHA）、
