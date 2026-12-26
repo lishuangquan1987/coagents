@@ -865,7 +865,7 @@ func evidenceCoversKey(ev ScopeEvidence, k agent.DomainKey) bool {
 	if !ok {
 		return false
 	}
-	if coveredKey.Kind != k.Kind || coveredKey.Identity != k.Identity {
+	if coveredKey.Kind != k.Kind || !sameDomainLocation(coveredKey.Identity, k.Identity) {
 		return false
 	}
 	if k.Kind == "path" {

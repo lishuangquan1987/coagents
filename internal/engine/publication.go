@@ -1916,7 +1916,7 @@ func coMergePeerAllowedScopesDisjoint(st *RunState, pkg *PackageState, currentAl
 	}
 	for _, ref := range peerAllowed {
 		k, ok := parseDomainScopeRef(ref)
-		if !ok || k.Kind != "path" || k.Identity == "" || k.Identity != identity || NormalizeScopePath(k.Resource) == "" {
+		if !ok || k.Kind != "path" || k.Identity == "" || !sameDomainLocation(k.Identity, identity) || NormalizeScopePath(k.Resource) == "" {
 			return false
 		}
 		if peerPathKeyConflictsCurrent(current, k) {

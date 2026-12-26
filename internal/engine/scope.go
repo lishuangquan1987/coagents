@@ -393,10 +393,10 @@ func domainKeysConflict(a, b agent.DomainKey) bool {
 			r, o = b, a
 		}
 		if r.Kind == "repo" && o.Kind == "path" {
-			return r.Identity == o.Identity || r.Identity == "" || o.Identity == ""
+			return sameDomainLocation(r.Identity, o.Identity) || r.Identity == "" || o.Identity == ""
 		}
 		if a.Kind == "repo" && b.Kind == "repo" {
-			return a.Identity == b.Identity
+			return sameDomainLocation(a.Identity, b.Identity)
 		}
 	}
 	if a.Kind != b.Kind {
@@ -404,16 +404,36 @@ func domainKeysConflict(a, b agent.DomainKey) bool {
 	}
 	switch a.Kind {
 	case "deps":
-		return a.Resource == b.Resource && (a.Identity == b.Identity || a.Identity == "" || b.Identity == "")
+		return a.Resource == b.Resource && (sameDomainLocation(a.Identity, b.Identity) || a.Identity == "" || b.Identity == "")
 	case "path":
-		if a.Identity != b.Identity && a.Identity != "" && b.Identity != "" {
+		if !sameDomainLocation(a.Identity, b.Identity) && a.Identity != "" && b.Identity != "" {
 			return false
 		}
 		ra, rb := NormalizeScopePath(a.Resource), NormalizeScopePath(b.Resource)
 		return ra == rb || pathScopeCovers(ra, rb) || pathScopeCovers(rb, ra)
 	default:
-		return a.Resource == b.Resource && a.Identity == b.Identity
+		return a.Resource == b.Resource && sameDomainLocation(a.Identity, b.Identity)
 	}
+}
+
+// sameDomainLocation 判断两个 DomainKey/Repo 身份串是否指向同一物理位置：字符串相等走快路径；
+// 仅当两者都是已存在目录时用 os.SameFile 识别 Windows 大小写变体、junction、symlink 等别名
+// （与 sameExistingDir 同一口径）。任一不存在/非目录/为空且不相等 → false（保守，不把未知串视为同位置）。
+// 只用于冲突/覆盖/证据匹配时的身份等价判断，不改写已持久化的 Identity 字符串：旧墓碑/旧步骤的原始
+// Identity 与新别名路径键因此也能被正确识别为同仓库；不同仓库的同名相对路径仍因 SameFile=false 不相交。
+func sameDomainLocation(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA != nil || errB != nil || !fa.IsDir() || !fb.IsDir() {
+		return false
+	}
+	return os.SameFile(fa, fb)
 }
 
 // ScopeDomainsDisjoint 判断两组 Complete 的域集合是否可证不相交；Unknown 一律返回 false。
@@ -515,7 +535,7 @@ func reservationCoversKey(ts ScopeTombstone, k DomainKey) bool {
 		res := NormalizeScopePath(k.Resource)
 		for _, p := range ts.Paths {
 			// ts.RepoIdentity 非空时，仓库身份必须与预留一致（不同仓库同名路径不受该预留覆盖）。
-			if ts.RepoIdentity != "" && k.Identity != ts.RepoIdentity {
+			if ts.RepoIdentity != "" && !sameDomainLocation(k.Identity, ts.RepoIdentity) {
 				continue
 			}
 			if ts.RepoIdentity == "" && k.Identity == "" {
@@ -529,7 +549,7 @@ func reservationCoversKey(ts ScopeTombstone, k DomainKey) bool {
 			}
 		}
 		for _, wk := range ts.WriteKeys {
-			if wk.Kind == "path" && wk.Identity == k.Identity &&
+			if wk.Kind == "path" && sameDomainLocation(wk.Identity, k.Identity) &&
 				pathScopeCovers(NormalizeScopePath(wk.Resource), res) {
 				return true
 			}
@@ -544,7 +564,7 @@ func reservationCoversKey(ts ScopeTombstone, k DomainKey) bool {
 		}
 	}
 	for _, wk := range ts.WriteKeys {
-		if wk.Kind == k.Kind && wk.Identity == k.Identity && wk.Resource == k.Resource {
+		if wk.Kind == k.Kind && sameDomainLocation(wk.Identity, k.Identity) && wk.Resource == k.Resource {
 			return true
 		}
 	}
