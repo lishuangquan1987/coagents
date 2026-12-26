@@ -22,15 +22,43 @@ func autoGit(dir string, args ...string) (string, error) {
 	// 仅对本测试夹具的实时 git 子进程做有限重试，不掩盖真实非零退出或对象/权限错误。
 	var lastOut string
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 4; attempt++ {
 		out, err := autoGitOnce(dir, args...)
-		if !strings.Contains(out, "R6016") && !strings.Contains(out, "not enough space for thread data") {
+		if !autoGitNoisyText(out) && (err == nil || !autoGitNoisyText(err.Error())) {
 			return out, err
+		}
+		// 退出码 0 表示命令已经成功；噪声只污染了捕获输出（如 rev-parse 的 OID 或 commit 摘要）。
+		// 剥离噪声行后按成功返回，绝不对已成功的写命令（commit/add 等）重试：对已成功 commit 的
+		// 第二次调用只会得到 nothing to commit，反而制造假失败。
+		if err == nil {
+			return autoGitStripNoise(out), nil
 		}
 		lastOut, lastErr = out, err
 		time.Sleep(20 * time.Millisecond)
 	}
 	return lastOut, lastErr
+}
+
+// autoGitNoisyText 识别本机已登记的 Windows git.exe 环境噪声；只用于测试夹具重试/输出清洗，不参与产品判断。
+func autoGitNoisyText(s string) bool {
+	return strings.Contains(s, "R6016") ||
+		strings.Contains(s, "not enough space for thread data") ||
+		strings.Contains(s, "0xe06d7363")
+}
+
+// autoGitStripNoise 删除噪声行（R6016 运行时/线程空间噪声、0xe06d7363 退出噪声可能混入输出的行），
+// 保留命令成功的真实输出（如完整 OID）；不做任何语义改写。
+func autoGitStripNoise(out string) string {
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	out = strings.ReplaceAll(out, "\r", "\n")
+	kept := make([]string, 0, strings.Count(out, "\n")+1)
+	for _, line := range strings.Split(out, "\n") {
+		if autoGitNoisyText(line) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func autoGitOnce(dir string, args ...string) (string, error) {
@@ -45,10 +73,13 @@ func autoGitOnce(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append(base, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
 	out, err := cmd.CombinedOutput()
+	raw := strings.TrimSpace(string(out))
 	if err != nil {
-		return "", fmt.Errorf("git %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
+		// 把原始输出一并交给 autoGit：进程异常/噪声时常带有本次调用真实输出（如正确 OID），
+		// autoGit 才能识别噪声并重试；错误文本与旧格式完全一致。
+		return raw, fmt.Errorf("git %v: %w (%s)", args, err, raw)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return raw, nil
 }
 
 func autoGitOK(t *testing.T, dir string, args ...string) string {
