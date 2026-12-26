@@ -898,4 +898,15 @@ runs/<run-id>/
 
 ---
 
+## 36. Round 23 落地记录（DomainKey/Repo 身份别名感知硬化）
+
+- **提交**：`d255a45`「fix: compare domain identities by physical location across aliases」；独立审核 task-68 通过（0C/0I）；详见 HANDOFF §15.16。**推送仍未成功**（GitHub 443 连接失败；本地 ahead，origin `ede78cf`）。
+- **机制（`scope.go`、`stop.go`、`publication.go`）**：新增 `sameDomainLocation(a,b)`：`a==b` 快路径；空串 false；仅两端 `os.Stat` 均为可读目录时 `os.SameFile` → true；缺失/非目录/不同目录 false（保守）；不解析路径、不缓存、不改写持久化 `Identity` 字符串。`domainKeysConflict`（repo-vs-path、repo-vs-repo、deps、path、default）、`reservationCoversKey`（ts.Paths RepoIdentity 与 WriteKeys identity）、`evidenceCoversKey`（coveredKey identity）、`coMergePeerAllowedScopesDisjoint`（peer identity）改用该 helper；空 Identity 旧语义保持。效果：同一物理仓库经 Windows 大小写/junction/symlink 别名访问时，同路径/同 deps 冲突被正确识别（不同成员/直接 Admit/ApplyEvidence 覆盖/自动合并 peer 检查/证据匹配）；不同物理仓库同名路径仍不相交；Round 21 的 `canAdmit` 保守 false 不再是唯一防线。
+- **测试**：`domain_identity_alias_test.go` 3 顶层（真 junction/symlink 别名 + Windows 大小写）：helper 真值表；domainKeysConflict 别名矩阵（含空身份旧语义、missing 不冲突）；真实 ScopeManager Admit + reservationCoversKey + evidenceCoversKey。主控新增 3 顶 PASS 1.277s；审核员官方新 3 顶 PASS 2.902s + 相关 24 顶 PASS 147.698s；独立探针 3136 组合（非别名语义零漂移、仅 66 组同物理别名翻转）、ApplyEvidence 别名证据端到端、canAdmit 不同成员 alias 同路径被“写键与未解除 tombstone 冲突”阻断、coMergePeer 12 例全 PASS，均非恒真。
+- **全包验证（新树 `d255a45`）**：`go test ./internal/engine -count=1 -timeout 2400s` → 1917.271s，仅 1 项环境噪声失败 `TestMergeConflictMarksNeedsHumanAndKeepsWork`（git `rev-parse` 输出混入 `runtime error R6016 - not enough space for thread data`，hash 相同）；隔离复跑 PASS 5.822s。`go test ./internal/workbench -count=1 -timeout 1800s` → PASS `ok 590.893s`。未重跑全仓/三端 build/tag-vet（Round 22 在 `358a606` 树全过；本轮仅改 engine 三文件+新测试）；`-race` 未跑。
+- **性能观察（非阻塞，未优化）**：`sameDomainLocation` 仅在 identity 字符串不等时 `os.Stat`（Windows 较贵：alias ~1.28ms、不同目录 ~0.70ms、missing ~0.42ms；同串 ~0）。`ScopeDomainsDisjoint`/`Admit` 跨 repo 10×10 键约 84–102ms/次；典型 2–3 owns 约数 ms，同仓库快路径 ~2µs。建议后续：path 分支先判规范化路径不相交直接 false 再 stat；调用内缓存 identity→FileInfo。
+- **保守残余（task-68 探针确认，不放行越界）**：①`ManualResolve` 仍按精确 `DomainScopeRef`（alias ScopeRef 被拒，不误释放；`IsScopeReleased(alias)` 查询 false 而 real true，生产无调用点）；②`closedKeys`/`peerKeys`/`outboxRefs`/`ReleasedScopes`/BarrierStore mirror 等字符串 map 仍精确串：alias mismatch 只致 map miss→阻断/不闭合，不发现放行路径；ApplyEvidence 释放原 stored refs，台账一致；③legacy adoption `ts.RepoIdentity == canonicalRepoIdentity(st)` 仍精确：别名旧根 legacy 不 adopt→新 salted，旧 active legacy 仍保守阻断；④missing/file identity 不做别名识别（仅同串）；⑤同名/未缓存性能；⑥无真实别名重复 `-data-dir`/真实模型 E2E。真实模型/真窗/多 vendor/安装门仍 BLOCKED，goal 未完成。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
