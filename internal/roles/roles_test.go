@@ -148,6 +148,106 @@ func TestBuiltinDefaultsOverrideRestore(t *testing.T) {
 	}
 }
 
+// TestRestoreWorkspaceDefaultOnlyRemovesWorkspaceOverride 锁定工作区覆盖恢复的精确边界：
+// 只删除 <workspace>/.coagents/roles/<id>.toml，不触碰用户覆盖、其它角色与非法 id；
+// 删除后按 workspace>user>builtin 重新生效（露出用户覆盖）。
+func TestRestoreWorkspaceDefaultOnlyRemovesWorkspaceOverride(t *testing.T) {
+	userDir := t.TempDir()
+	wsDir := t.TempDir()
+	an, err := Builtin("analyst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	userAnalyst := an
+	userAnalyst.Decl.Name = "用户分析师"
+	userAnalyst.Decl.Prompt = "用户级提示词\n第二行"
+	if err := SaveOverride(userDir, userAnalyst); err != nil {
+		t.Fatalf("SaveOverride analyst: %v", err)
+	}
+	wsAnalyst := an
+	wsAnalyst.Decl.Name = "工作区分析师"
+	wsAnalyst.Decl.Prompt = "工作区提示词"
+	if err := SaveWorkspaceOverride(wsDir, wsAnalyst); err != nil {
+		t.Fatalf("SaveWorkspaceOverride analyst: %v", err)
+	}
+	co, err := Builtin("coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	userCoder := co
+	userCoder.Decl.Name = "用户 coder"
+	if err := SaveOverride(userDir, userCoder); err != nil {
+		t.Fatalf("SaveOverride coder: %v", err)
+	}
+	userAnalystPath := filepath.Join(userDir, "roles", "analyst.toml")
+	userCoderPath := filepath.Join(userDir, "roles", "coder.toml")
+	wsAnalystPath := filepath.Join(wsDir, ".coagents", "roles", "analyst.toml")
+	userAnalystBytes := p7ReadFile(t, userAnalystPath)
+	userCoderBytes := p7ReadFile(t, userCoderPath)
+
+	got, err := Load("analyst", userDir, wsDir)
+	if err != nil || got.Source != "workspace" || got.Decl.Name != "工作区分析师" {
+		t.Fatalf("前置：工作区覆盖应优先生效，got=%+v err=%v", got, err)
+	}
+
+	// 非法 id 必须报错且不删除任何文件（防止路径逃逸到其它角色/目录）。
+	for _, id := range []string{"", ".", "..", "../analyst", "a/b", `a\b`} {
+		if err := RestoreWorkspaceDefault(wsDir, id); err == nil {
+			t.Fatalf("RestoreWorkspaceDefault 应拒绝非法 id %q", id)
+		}
+	}
+	if _, err := os.Stat(wsAnalystPath); err != nil {
+		t.Fatalf("非法 id 调用不得删除工作区覆盖: %v", err)
+	}
+	if got := p7ReadFile(t, userAnalystPath); string(got) != string(userAnalystBytes) {
+		t.Fatal("非法 id 调用不得改动用户覆盖字节")
+	}
+
+	// 只删工作区覆盖：其它角色只有用户覆盖时恢复是无副作用 no-op，不得连带删除用户覆盖。
+	if err := RestoreWorkspaceDefault(wsDir, "coder"); err != nil {
+		t.Fatalf("RestoreWorkspaceDefault(coder) 无工作区覆盖时应 nil: %v", err)
+	}
+	if got := p7ReadFile(t, userCoderPath); string(got) != string(userCoderBytes) {
+		t.Fatal("恢复无工作区覆盖的角色不得改动其用户覆盖")
+	}
+	if tpl, err := Load("coder", userDir, wsDir); err != nil || tpl.Source != "user" || tpl.Decl.Name != "用户 coder" {
+		t.Fatalf("coder 应仍由用户覆盖生效：%+v err=%v", tpl, err)
+	}
+
+	if err := RestoreWorkspaceDefault(wsDir, "analyst"); err != nil {
+		t.Fatalf("RestoreWorkspaceDefault analyst: %v", err)
+	}
+	if _, err := os.Stat(wsAnalystPath); !os.IsNotExist(err) {
+		t.Fatalf("工作区覆盖应被删除: %v", err)
+	}
+	if got := p7ReadFile(t, userAnalystPath); string(got) != string(userAnalystBytes) {
+		t.Fatal("恢复工作区默认不得改动用户覆盖字节")
+	}
+	if got := p7ReadFile(t, userCoderPath); string(got) != string(userCoderBytes) {
+		t.Fatal("恢复工作区默认不得改动其它角色的用户覆盖")
+	}
+	got, err = Load("analyst", userDir, wsDir)
+	if err != nil || got.Source != "user" || got.Decl.Name != "用户分析师" || got.Decl.Prompt != "用户级提示词\n第二行" {
+		t.Fatalf("删除工作区覆盖后应露出完整用户覆盖：%+v err=%v", got, err)
+	}
+	// 幂等：工作区覆盖已不存在再恢复仍为 nil。
+	if err := RestoreWorkspaceDefault(wsDir, "analyst"); err != nil {
+		t.Fatalf("重复 RestoreWorkspaceDefault 应 nil: %v", err)
+	}
+	if tpl, err := Load("analyst", userDir, wsDir); err != nil || tpl.Source != "user" {
+		t.Fatalf("重复恢复不得影响用户覆盖：%+v err=%v", tpl, err)
+	}
+}
+
+func p7ReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取 %s: %v", path, err)
+	}
+	return b
+}
+
 func TestTemplateReadIsSnapshotReadOnly(t *testing.T) {
 	before, err := Builtin("reviewer")
 	if err != nil {

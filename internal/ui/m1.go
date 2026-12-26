@@ -105,13 +105,30 @@ type DiscoveryProjection struct {
 	Instances []DriverInstance
 }
 
+// RoleMemberSummary 是角色模板中一个成员的只读摘要：LocalID 是角色内局部 id，MemberID 是
+// <role>.<localID> 的全局成员 id；Model 是显式选中的模型 id（follow 时为空），ModelMode 为
+// "follow" | "pick"。这些是投影事实，不承载编辑器草稿。
+type RoleMemberSummary struct {
+	LocalID   string
+	MemberID  string
+	AgentID   string
+	Model     string
+	ModelMode string
+}
+
 // RoleTemplateSummary 是角色模板在投影中的只读摘要。
+// P7a 起携带成员、sandbox 与可编辑标记：MembersEditable 只由 engine 后端（workbench.Backend）填 true；
+// LocalEngine 保持零值 false（UI 不显示可成功编辑/恢复的入口）。Modified 等价于存在覆盖（Source!=builtin）。
 type RoleTemplateSummary struct {
-	ID      string
-	Name    string
-	Enabled bool
-	Source  string
-	Error   string
+	ID              string
+	Name            string
+	Enabled         bool
+	Source          string
+	Error           string
+	Members         []RoleMemberSummary
+	Sandbox         string
+	MembersEditable bool
+	Modified        bool
 }
 
 // Projection 是 UI 唯一读取的业务事实快照，全部由 Engine 提供。
@@ -347,7 +364,7 @@ func (c *Controller) View() View {
 		Workspaces:       append([]string(nil), p.Workspaces...),
 		RecentWorkspaces: append([]string(nil), p.RecentWorkspaces...),
 		ActiveSessionID:  activeID,
-		RoleTemplates:    append([]RoleTemplateSummary(nil), p.RoleTemplates...),
+		RoleTemplates:    cloneRoleTemplateSummaries(p.RoleTemplates),
 		Folded:           map[string]bool{},
 	}
 	if v.Workspaces == nil {
@@ -429,6 +446,19 @@ func buildDiscoveryView(d DiscoveryProjection) DiscoveryView {
 			dv.RepairAction = "install-bridge"
 		}
 		out.Instances = append(out.Instances, dv)
+	}
+	return out
+}
+
+// cloneRoleTemplateSummaries 深拷贝角色摘要切片及其 Members，避免 View/投影调用方修改共享底层数组。
+func cloneRoleTemplateSummaries(in []RoleTemplateSummary) []RoleTemplateSummary {
+	if in == nil {
+		return nil
+	}
+	out := make([]RoleTemplateSummary, len(in))
+	for i, rt := range in {
+		out[i] = rt
+		out[i].Members = append([]RoleMemberSummary(nil), rt.Members...)
 	}
 	return out
 }

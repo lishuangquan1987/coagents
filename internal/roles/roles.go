@@ -342,6 +342,19 @@ func RestoreDefault(userDir, id string) error {
 	return err
 }
 
+// RestoreWorkspaceDefault removes only the workspace-level managed override for id.
+// User overrides and already-running session snapshots are untouched.
+func RestoreWorkspaceDefault(workspaceDir, id string) error {
+	if err := validateSegmentID("role", id); err != nil {
+		return err
+	}
+	err := os.Remove(filepath.Join(workspaceDir, ".coagents", "roles", id+".toml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // ValidateTemplate validates a role declaration, outbox whitelist and member bindings.
 func ValidateTemplate(tpl Template) error {
 	d := tpl.Decl

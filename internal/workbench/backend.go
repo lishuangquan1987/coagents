@@ -335,15 +335,17 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 
 // Submit 实现 ui.M1Engine，把 P2 已接线的命令映射到真实 Engine（submit-input/start → session.start/
 // session.continue，cancel → step.cancel）或本地控制面（open-workspace/new-session/set-default-role/
-// set-model/set-driver/close-draft）；其余命令（retry/rework/set-rules/update-rules/rescan/skip-scan/
-// add-manual/install-bridge/未知/空 Kind）返回包装 ErrCommandNotWired 的错误且不改任何状态。
+// set-model/set-driver/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板
+// 文件（不发送 Engine 命令、不改冻结会话/旧 run，见 roles_config.go）；其余命令（retry/rework/
+// set-rules/update-rules/rescan/skip-scan/add-manual/install-bridge/未知/空 Kind）返回包装
+// ErrCommandNotWired 的错误且不改任何状态。
 //
 // 所有已接线命令在同一把 submitMu 下串行执行；失败如实返回（Engine error、Accepted=false 的 Status/
 // Reason、写角色/运行中/空输入等本地拒绝），不伪装成功、不本地追加消息或伪造 Engine 事实。
 func (b *Backend) Submit(cmd ui.Command) error {
 	switch cmd.Kind {
 	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver",
-		"close-draft", "submit-input", "start", "cancel":
+		"close-draft", "submit-input", "start", "cancel", "set-role-members", "restore-role-default":
 	default:
 		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
 	}
@@ -362,6 +364,10 @@ func (b *Backend) Submit(cmd ui.Command) error {
 		return b.submitInput(cmd)
 	case "cancel":
 		return b.cancelRun(cmd)
+	case "set-role-members":
+		return b.setRoleMembers(cmd)
+	case "restore-role-default":
+		return b.restoreRoleDefault(cmd)
 	}
 	return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine", ErrCommandNotWired, cmd.Kind)
 }
@@ -856,13 +862,36 @@ func stepCancelSettled(s *engine.Step) bool {
 	return s.StopFacts != nil && s.StopFacts.ProvenStopped() && s.WriteState != engine.WriteWritten
 }
 
-// defaultMemberID 按默认角色定位默认成员：优先 role.role 成员，否则排序后第一个该角色成员；
-// 找不到时返回空，不拿其它角色成员冒充。
+// defaultMemberID 定位默认角色实际使用的默认成员：与 buildStartPayload/defaultReadOnlyMember 同口径，
+// 取 sess.FrozenRules.Roles 声明顺序中 DefaultRole 的首个启用且 Member!="" 的成员，并确认它同时存在于
+// sess.Roles 与 sess.Bindings。不能按 role.role 或字典序猜：analyst/reviewer 可配置多个成员，声明序
+// [lead, aaa] 的默认成员是 lead；按字典序取 aaa 会把 aaa 的 pick 模型/实例串给 lead（或让 new-session
+// 继承错成员的 Model/DriverID）。声明了该角色候选但会话角色/绑定缺它时返回空（冻结快照已不一致，不
+// 跳过它去猜后面的成员或旧启发式）。仅 FrozenRules.Roles 没有该角色声明（旧会话/legacy 夹具）时回退旧
+// 启发式（role.role → 字典序首个该角色成员）。
 func defaultMemberID(sess engine.SessionState) string {
 	role := strings.TrimSpace(sess.DefaultRole)
 	if role == "" {
 		return ""
 	}
+	for _, r := range sess.FrozenRules.Roles {
+		if r.RoleID != role || r.Disabled {
+			continue
+		}
+		if r.Member == "" {
+			continue
+		}
+		member := string(r.Member)
+		if isSessionMember(sess, member) {
+			return member
+		}
+		// 声明序中的候选与实际会话角色/绑定不一致：不猜另一个成员。
+		return ""
+	}
+	return legacyDefaultMemberID(sess, role)
+}
+
+func legacyDefaultMemberID(sess engine.SessionState, role string) string {
 	self := role + "." + role
 	if isSessionMember(sess, self) {
 		return self

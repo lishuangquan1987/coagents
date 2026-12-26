@@ -194,15 +194,33 @@ func roleDirsSignature(globalDir, dir string) (sig string, ok bool) {
 	return b.String(), true
 }
 
+// cloneRoleTemplateSummaries 深拷贝角色摘要及成员切片，缓存命中/写入与 Projection 返回值互不共享可变结构。
+func cloneRoleTemplateSummaries(in []ui.RoleTemplateSummary) []ui.RoleTemplateSummary {
+	if in == nil {
+		return nil
+	}
+	out := make([]ui.RoleTemplateSummary, len(in))
+	for i, rt := range in {
+		out[i] = rt
+		out[i].Members = append([]ui.RoleMemberSummary(nil), rt.Members...)
+	}
+	return out
+}
+
 // roleCatalog 返回 dir 工作区覆盖 + globalDir 用户覆盖 + 内置模板合并后的摘要（真实 roles.LoadAll）。
 // 结果按 dir 缓存，缓存键另含两侧角色目录的条目签名（文件新增/删除/改写会改变签名）；LoadAll 失败
 // 时保守返回一条 Enabled=false 的 Error 摘要供 UI 显示修复，错误结果按同一签名缓存，文件修复后重载。
+//
+// P7a 起摘要携带真实成员/sandbox/覆盖标记；MembersEditable 仅对内置 analyst/coder/reviewer 置 true
+// （P7a 的成员配置只支持内置三角色，自定义角色如 security 仍只读展示：MembersEditable=false，UI 不显示
+// 可保存编辑/恢复入口）；LocalEngine 全部保持零值 false。保存/恢复角色成员只写模板文件，由
+// roles_config.go 主动失效本缓存，下一次 Projection 重新 LoadAll。
 func (b *Backend) roleCatalog(dir string) []ui.RoleTemplateSummary {
 	sig, sigOK := roleDirsSignature(b.globalDir, dir)
 	if sigOK {
 		b.roleCacheMu.Lock()
 		if ent, ok := b.roleCache[dir]; ok && ent.signature == sig {
-			out := append([]ui.RoleTemplateSummary(nil), ent.templates...)
+			out := cloneRoleTemplateSummaries(ent.templates)
 			b.roleCacheMu.Unlock()
 			return out
 		}
@@ -215,14 +233,23 @@ func (b *Backend) roleCatalog(dir string) []ui.RoleTemplateSummary {
 	} else {
 		out = make([]ui.RoleTemplateSummary, 0, len(tpls))
 		for _, t := range tpls {
+			members := make([]ui.RoleMemberSummary, 0, len(t.Members))
+			for _, m := range t.Members {
+				members = append(members, ui.RoleMemberSummary{
+					LocalID: m.LocalID, MemberID: string(m.MemberID), AgentID: m.AgentID,
+					Model: m.Model.Selected, ModelMode: m.Model.Mode,
+				})
+			}
 			out = append(out, ui.RoleTemplateSummary{
 				ID: t.Decl.ID, Name: t.Decl.Name, Enabled: !t.Decl.Disabled, Source: t.Source,
+				Members: members, Sandbox: t.Decl.Sandbox,
+				MembersEditable: builtinRoleIDs[t.Decl.ID], Modified: t.Modified,
 			})
 		}
 	}
 	if sigOK {
 		b.roleCacheMu.Lock()
-		b.roleCache[dir] = roleCatalogCacheEntry{signature: sig, templates: append([]ui.RoleTemplateSummary(nil), out...)}
+		b.roleCache[dir] = roleCatalogCacheEntry{signature: sig, templates: cloneRoleTemplateSummaries(out)}
 		b.roleCacheMu.Unlock()
 	}
 	return out
@@ -346,6 +373,14 @@ func (b *Backend) newSession(cmd ui.Command) error {
 		dir = sess.Dir
 		role = sess.DefaultRole
 		model, driverID, _ = defaultMemberFacts(sess)
+		if b.boot != nil {
+			// WithDriverBoot 的已解析冻结绑定中 Driver 是驱动种类（如 dsh-native），不是可再解析的实例
+			// selector；同一种类存在多个实例时按种类解析会歧义（拒绝猜测）。P7a 起 coder/reviewer 可为
+			// 多个实例成员，新会话继承应取默认成员（声明序首个启用成员）实际解析到的实例 ID；该实例已不
+			// 在 b.instances 或未解析时留空，由下一次 ResolveBindings 按既有规则选择可用实例（不借用其它
+			// 成员、不猜种类）。boot 为 nil 的 P2 legacy 路径继续继承草稿 Driver 字符串，保持原行为。
+			driverID = b.defaultMemberInstanceID(sess)
+		}
 	}
 	if explicitDir != "" {
 		dir = explicitDir
@@ -436,6 +471,26 @@ func (b *Backend) closeDraft(cmd ui.Command) error {
 	}
 	b.lastWarning = ""
 	return nil
+}
+
+// defaultMemberInstanceID 返回冻结会话默认成员（defaultMemberID，声明序首个启用成员）已解析的实例 ID；
+// 空=无默认成员/未解析/该实例已不在 b.instances 启动快照（重启后旧实例消失但同驱动另有可用实例时，
+// 让下一次 ResolveBindings 用空 selector 的既有规则选可用实例，而不是继承失效实例 ID 或歧义的 Driver kind）。
+func (b *Backend) defaultMemberInstanceID(sess engine.SessionState) string {
+	member := defaultMemberID(sess)
+	if member == "" {
+		return ""
+	}
+	agentID := sess.Bindings[member].AgentID
+	if agentID == "" {
+		return ""
+	}
+	for _, inst := range b.instances {
+		if inst.ID == agentID {
+			return agentID
+		}
+	}
+	return ""
 }
 
 // buildSessionBindings 按冻结角色逐成员生成会话绑定：模板显式给出的 AgentID 与 pick 模型优先保留；

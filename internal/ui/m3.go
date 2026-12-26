@@ -71,6 +71,12 @@ type M3View struct {
 	QueuedInputs       []QueuedInput
 	InputPlaceholder   string
 	MemberScopedEvents string // 详情面板当前过滤的成员/事件范围说明
+	// RoleTemplates 是当前活动工作区的角色模板摘要（含成员、sandbox、可编辑/覆盖标记），深拷贝自 M1 视图。
+	// DiscoveryInstances 是发现层全部实例（含不可用实例的真实状态/原因），供角色成员编辑器只列 available 选项。
+	// RoleEdit 是 controller 本地的角色成员编辑草稿（不持久化、不改投影）；无草稿时为 nil。
+	RoleTemplates      []RoleTemplateSummary
+	DiscoveryInstances []DriverInstance
+	RoleEdit           *RoleEditView
 }
 
 // M3Controller 协调 M1 会话命令、群聊展示状态（折叠/草稿/排队）与成员详情导航。
@@ -113,6 +119,9 @@ type M3Controller struct {
 	cardSubmitting *m3CardSubmitting
 	// sessionEpoch 在 resetSessionViewLocked 时递增；切换会话前启动的异步确认完成后据此不把结果写回新会话。
 	sessionEpoch uint64
+	// roleEdit 是角色成员编辑器的本地草稿（P7a）；仅由角色编辑方法修改，保存/恢复/取消/切换会话时清空。
+	// 它不是投影事实，保存成功后不本地改 RoleTemplates，下一次 View 读真实投影。
+	roleEdit *roleEditDraft
 }
 
 // NewM3Controller 创建绑定 M1Engine 的 M3 桌面控制器。
@@ -980,6 +989,7 @@ func (c *M3Controller) resetSessionViewLocked() {
 	c.messages = nil
 	c.cardDrafts = nil
 	c.pendingConfirm = nil
+	c.roleEdit = nil
 	c.sessionEpoch++
 	c.cardSubmitting = nil
 	mode := detailModeForWidth(c.width)
@@ -1375,6 +1385,9 @@ func (c *M3Controller) View() M3View {
 		Running:            running,
 		QueuedInputs:       append([]QueuedInput(nil), c.inbox.Queued...),
 		InputPlaceholder:   layout.InputPlaceholder,
+		RoleTemplates:      cloneRoleTemplateSummaries(m1v.RoleTemplates),
+		DiscoveryInstances: cloneDriverInstances(p.Discovery.Instances),
+		RoleEdit:           c.roleEditViewLocked(),
 	}
 	if v.ChatRunID == "" {
 		v.ChatRunID = c.inbox.RunID

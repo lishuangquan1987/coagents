@@ -519,6 +519,17 @@ type M3Actions struct {
 	SetReviewedDiff   func(v bool)
 	ConfirmCardAction func(cardID, action string) bool
 	CancelCardConfirm func()
+	// 角色团队成员配置回调（P7a）：只把用户意图交给 M3Controller 本地草稿或 Backend 局部模板命令
+	// （set-role-members/restore-role-default），不改冻结会话规则、不发 Engine 命令。SaveRoleDraft
+	// 返回 true 仅表示命令被接受；成功后由下一次 View 的真实投影更新角色行。
+	OpenRoleEditor     func(roleID string)
+	CloseRoleEditor    func()
+	AddRoleMember      func()
+	RemoveRoleMember   func(index int)
+	SetRoleMemberField func(index int, field, value string)
+	SetRoleDraftScope  func(scope string)
+	SaveRoleDraft      func() bool
+	RestoreRoleDefault func(roleID, scope string)
 }
 
 // RenderM3Desktop 用 mygo-antdesign v2 控件把 M3View 渲染为保留模式控件树。
@@ -647,6 +658,30 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	if in.CancelCardConfirm == nil {
 		in.CancelCardConfirm = c.CancelCardConfirm
 	}
+	if in.OpenRoleEditor == nil {
+		in.OpenRoleEditor = func(id string) { _ = c.OpenRoleEditor(id) }
+	}
+	if in.CloseRoleEditor == nil {
+		in.CloseRoleEditor = c.CloseRoleEditor
+	}
+	if in.AddRoleMember == nil {
+		in.AddRoleMember = func() { _ = c.AddRoleMember() }
+	}
+	if in.RemoveRoleMember == nil {
+		in.RemoveRoleMember = func(i int) { _ = c.RemoveRoleMember(i) }
+	}
+	if in.SetRoleMemberField == nil {
+		in.SetRoleMemberField = func(i int, field, value string) { _ = c.SetRoleMemberField(i, field, value) }
+	}
+	if in.SetRoleDraftScope == nil {
+		in.SetRoleDraftScope = func(scope string) { _ = c.SetRoleDraftScope(scope) }
+	}
+	if in.SaveRoleDraft == nil {
+		in.SaveRoleDraft = func() bool { return c.SaveRoleDraft() == nil }
+	}
+	if in.RestoreRoleDefault == nil {
+		in.RestoreRoleDefault = func(roleID, scope string) { _ = c.RestoreRoleDefault(roleID, scope) }
+	}
 	return in
 }
 
@@ -677,6 +712,8 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	// 卡片输入信号在整棵控件树生命周期内复用（不是每次 snapshot 新建），避免 ui.Dynamic
 	// 重跑时丢失自由文本回答/确认原因；值由 View 的草稿/确认快照同步，变化经 M3Actions 回控制器。
 	cardSigs := newM3CardSignals()
+	// 角色成员编辑器的控件信号同样在整棵树生命周期内复用（按草稿下标），每次渲染从 View.RoleEdit 单向回填。
+	roleSigs := newM3RoleTeamSignals()
 
 	snapshot := func() M3View {
 		if rev != nil {
@@ -788,6 +825,13 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					ant.Tag(modelLabel(v.DriverID), ant.TagCyan())
 				})
 			})
+		})
+
+		// 角色团队配置卡：展示每角色真实成员/来源/可用实例；仅 MembersEditable=true 的 engine 后端显示
+		// 编辑/恢复入口。编辑为 controller 本地草稿，保存只组 set-role-members 局部命令，不改冻结会话。
+		ui.Dynamic(func() {
+			v := snapshot()
+			renderM3RoleTeams(v, actions, roleSigs)
 		})
 
 		// 中部：窄窗整页 page 模式时群聊让位给整页详情；宽窗为群聊 + 右侧 drawer。
