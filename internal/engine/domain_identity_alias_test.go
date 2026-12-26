@@ -3,6 +3,7 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -222,5 +223,95 @@ func TestAdmitAndCoverageDetectAliasRepoIdentityOverlap(t *testing.T) {
 	}
 	if evidenceCoversKey(ev, agent.DomainKey{Kind: "path", Identity: otherRepo, Resource: "src/a.txt"}) {
 		t.Fatal("evidenceCoversKey must not match a different physical repo")
+	}
+}
+
+// TestManualResolveAndIsScopeReleasedAliasAware 固化人工解除/释放查询的别名感知：预留以真实 repo 身份登记后，
+// 经 junction/symlink 别名 ScopeRef 的 ManualResolve 必须命中同一写键，但 ReleasedScopes 台账仍写回原存储的
+// 真实 ScopeRef 字符串（不改写持久化身份）；真实/别名查询均 released，同 repo 其他路径、另一物理 repo 同名路径
+// 与越界别名资源不得被释放。
+func TestManualResolveAndIsScopeReleasedAliasAware(t *testing.T) {
+	base := t.TempDir()
+	realRepo := filepath.Join(base, "real-repo")
+	otherRepo := filepath.Join(base, "other-repo")
+	for _, d := range []string{realRepo, otherRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	alias := filepath.Join(base, "alias-repo")
+	makeAutoCommitLink(t, alias, realRepo)
+
+	sm, err := NewScopeManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewScopeManager: %v", err)
+	}
+	defer func() { _ = sm.Close() }()
+	const intent = "scope-manual-alias"
+	realA := agent.DomainKey{Kind: "path", Identity: realRepo, Resource: "src/a.txt"}
+	realB := agent.DomainKey{Kind: "path", Identity: realRepo, Resource: "src/b.txt"}
+	aliasA := agent.DomainKey{Kind: "path", Identity: alias, Resource: "src/a.txt"}
+	aliasB := agent.DomainKey{Kind: "path", Identity: alias, Resource: "src/b.txt"}
+	otherA := agent.DomainKey{Kind: "path", Identity: otherRepo, Resource: "src/a.txt"}
+	if _, err := sm.Reserve(ScopeIntent{
+		IntentID: intent, Member: "coder.c1", RunID: "run-manual-alias", RepoIdentity: realRepo,
+		WriteKeys: []agent.DomainKey{realA, realB}, Revision: 1,
+	}); err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	for name, k := range map[string]agent.DomainKey{"real-a": realA, "alias-a": aliasA, "real-b": realB, "alias-b": aliasB, "other-a": otherA} {
+		if released, rerr := sm.IsScopeReleased(intent, k); rerr != nil || released {
+			t.Fatalf("before ManualResolve %s must not be released: released=%v err=%v", name, released, rerr)
+		}
+	}
+
+	// 越界：同一物理 repo 的未预留路径、另一物理 repo 的同名路径都必须被拒绝且不改台账。
+	for name, ref := range map[string]string{
+		"alias-out-of-bounds":  DomainScopeRef(agent.DomainKey{Kind: "path", Identity: alias, Resource: "src/other.txt"}),
+		"other-repo-same-path": DomainScopeRef(otherA),
+	} {
+		if _, merr := sm.ManualResolve(ManualResolve{IntentID: intent, ScopeRef: ref, Confirmed: true, EvidenceRef: "ev-" + name}); merr == nil {
+			t.Fatalf("%s must be rejected as not belonging to the reservation", name)
+		}
+	}
+	if ts, ok, terr := sm.Tombstone(intent); terr != nil || !ok || len(ts.ReleasedScopes) != 0 || containsString(ts.ProofRefs, "ev-alias-out-of-bounds") || containsString(ts.ProofRefs, "ev-other-repo-same-path") {
+		t.Fatalf("rejected ManualResolve must leave ledger untouched: ok=%v err=%v ts=%+v", ok, terr, ts)
+	}
+
+	got, err := sm.ManualResolve(ManualResolve{IntentID: intent, ScopeRef: DomainScopeRef(aliasA), Confirmed: true, EvidenceRef: "alias-manual-a"})
+	if err != nil {
+		t.Fatalf("ManualResolve alias a: %v", err)
+	}
+	if want := []string{DomainScopeRef(realA)}; !reflect.DeepEqual(got.ReleasedScopes, want) {
+		t.Fatalf("alias ManualResolve must release the original stored real ScopeRef, got=%v want=%v", got.ReleasedScopes, want)
+	}
+	for name, k := range map[string]agent.DomainKey{"real-a": realA, "alias-a": aliasA} {
+		if released, rerr := sm.IsScopeReleased(intent, k); rerr != nil || !released {
+			t.Fatalf("%s must be released after alias ManualResolve: released=%v err=%v", name, released, rerr)
+		}
+	}
+	for name, k := range map[string]agent.DomainKey{"real-b": realB, "alias-b": aliasB, "other-a": otherA} {
+		if released, rerr := sm.IsScopeReleased(intent, k); rerr != nil || released {
+			t.Fatalf("%s must remain unreleased after alias ManualResolve of a: released=%v err=%v", name, released, rerr)
+		}
+	}
+	got, err = sm.ManualResolve(ManualResolve{IntentID: intent, ScopeRef: DomainScopeRef(aliasB), Confirmed: true, EvidenceRef: "alias-manual-b"})
+	if err != nil {
+		t.Fatalf("ManualResolve alias b: %v", err)
+	}
+	want := []string{DomainScopeRef(realA), DomainScopeRef(realB)}
+	if !reflect.DeepEqual(got.ReleasedScopes, want) {
+		t.Fatalf("both alias ManualResolve calls must store only original real ScopeRefs: got=%v want=%v", got.ReleasedScopes, want)
+	}
+	if !allTombstoneKeysReleased(got) {
+		t.Fatalf("both keys released via aliases should make all keys released: %+v", got)
+	}
+	for _, k := range []agent.DomainKey{aliasA, aliasB} {
+		if released, rerr := sm.IsScopeReleased(intent, k); rerr != nil || !released {
+			t.Fatalf("alias key %+v must report released: released=%v err=%v", k, released, rerr)
+		}
+	}
+	if released, rerr := sm.IsScopeReleased(intent, otherA); rerr != nil || released {
+		t.Fatalf("other repo same path must remain unreleased: released=%v err=%v", released, rerr)
 	}
 }

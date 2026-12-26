@@ -1012,7 +1012,8 @@ func (m *ScopeManager) ManualResolve(req ManualResolve) (ScopeTombstone, error) 
 	if !req.Confirmed || strings.TrimSpace(req.EvidenceRef) == "" || strings.TrimSpace(req.ScopeRef) == "" || strings.TrimSpace(req.IntentID) == "" {
 		return ScopeTombstone{}, errors.New("ManualResolve 必须 Confirmed=true 且提供非空 ScopeRef 与 EvidenceRef")
 	}
-	if _, ok := parseDomainScopeRef(req.ScopeRef); !ok {
+	wantKey, ok := parseDomainScopeRef(req.ScopeRef)
+	if !ok {
 		return ScopeTombstone{}, fmt.Errorf("非法 ScopeRef: %s", req.ScopeRef)
 	}
 	return m.updateTomb(req.IntentID, "manual-resolve", "scope="+req.ScopeRef+" ref="+req.EvidenceRef, func(ts *ScopeTombstone) error {
@@ -1023,7 +1024,7 @@ func (m *ScopeManager) ManualResolve(req ManualResolve) (ScopeTombstone, error) 
 		}
 		for _, k := range ts.WriteKeys {
 			ref := DomainScopeRef(k)
-			if ref == req.ScopeRef {
+			if scopeRefMatchesStoredKey(req.ScopeRef, wantKey, k) {
 				found = true
 				releasedSet[ref] = true
 			}
@@ -1082,6 +1083,9 @@ func (m *ScopeManager) IsScopeReleased(intentID string, key agent.DomainKey) (bo
 	ref := DomainScopeRef(key)
 	for _, r := range ts.ReleasedScopes {
 		if r == ref {
+			return true, nil
+		}
+		if want, ok := parseDomainScopeRef(r); ok && scopeRefMatchesStoredKey(r, want, key) {
 			return true, nil
 		}
 	}

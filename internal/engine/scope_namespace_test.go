@@ -310,6 +310,67 @@ func TestSharedScopeAdoptsLegacyUnnamespacedReservationForSameRepo(t *testing.T)
 	}
 }
 
+// TestSharedScopeAdoptsLegacyUnnamespacedReservationAcrossRepoAlias 固化 legacy 采用的身份别名感知：
+// 旧版本持久化墓碑的 RepoIdentity 是真实路径，升级后同 store 载入的已启动步骤经 junction/symlink 别名
+// 表达同一物理 repo 时，仍必须沿用旧未命名空间预约（否则另建 salted 预留会与旧预约冲突或重复预留）。
+func TestSharedScopeAdoptsLegacyUnnamespacedReservationAcrossRepoAlias(t *testing.T) {
+	base := t.TempDir()
+	realRepo := filepath.Join(base, "real-repo")
+	if err := os.MkdirAll(realRepo, 0o755); err != nil {
+		t.Fatalf("mkdir real repo: %v", err)
+	}
+	alias := filepath.Join(base, "alias-repo")
+	makeAutoCommitLink(t, alias, realRepo)
+	shared := filepath.Join(base, "shared-scope")
+	root := filepath.Join(base, "engine-data")
+	run, step := sharedScopeNamespaceStep(t, realRepo)
+	step.Status = StepInterrupted
+	step.StartedAt = nowUTC()
+	run.NeedsHuman = true
+	// 旧版本墓碑保存真实 repo 身份（旧代码当时以 realRepo 运行并预留）。
+	preReserveLegacyUnnamespacedScope(t, shared, run, step)
+
+	// 升级后的持久化 run 改以别名路径表达同一物理 repo。
+	run.Repo = alias
+	run.Cwd = alias
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	persistScopeNamespaceRun(t, st, run)
+	e, err := NewEngine(Config{Store: st, Runner: NoopRunner{}, ScopeDir: shared})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewEngine shared scope: %v", err)
+	}
+	defer func() { _ = e.Close(); _ = st.Close() }()
+
+	loaded := e.runs[run.ID]
+	if loaded == nil || loaded.Steps[step.ID] == nil {
+		t.Fatalf("setup: persisted run/step must be loaded from disk: run=%v", loaded != nil)
+	}
+	loadedStep := loaded.Steps[step.ID]
+	if loadedStep.ScopeIntentID != "" {
+		t.Fatalf("setup: persisted legacy step must have empty ScopeIntentID, got %q", loadedStep.ScopeIntentID)
+	}
+	if canonicalRepoIdentity(loaded) == realRepo || !sameDomainLocation(loaded.Repo, realRepo) {
+		t.Fatalf("setup: loaded run must use a real alias of the legacy repo: loaded=%q legacy=%q", canonicalRepoIdentity(loaded), realRepo)
+	}
+	if err := e.reserveScopeTombstone(loaded, loadedStep); err != nil {
+		t.Fatalf("re-reserving a persisted legacy step via repo alias must keep working: %v", err)
+	}
+	if loadedStep.ScopeIntentID != "" || scopeIntentID(loadedStep) != "scope-"+step.ID {
+		t.Fatalf("alias same physical repo legacy reservation must be adopted unsalted: field=%q id=%q", loadedStep.ScopeIntentID, scopeIntentID(loadedStep))
+	}
+	if ts, ok, terr := e.scopes.Tombstone("scope-" + step.ID); terr != nil || !ok || ts.Phase != ScopePhaseReserved || ts.RepoIdentity != realRepo {
+		t.Fatalf("legacy tombstone must stay the active reservation with original identity: ok=%v err=%v ts=%+v", ok, terr, ts)
+	}
+	salted := "scope-" + scopeIntentNamespaceForStore(root) + "-" + step.ID
+	if _, ok, terr := e.scopes.Tombstone(salted); terr != nil || ok {
+		t.Fatalf("alias adoption must not create a second namespaced reservation: ok=%v err=%v id=%s", ok, terr, salted)
+	}
+}
+
 // TestSharedScopeDoesNotAdoptLegacySameRepoFromAnotherDataRoot 回归 task-62 I-1：legacy 采用只能针对
 // 本 store 启动时载入的既有步骤。另一数据根（即使同一仓库、同 run/step ID）留下的未命名空间墓碑（active
 // 或 allReleased）不得被本进程新数据根的新步骤采用；新根必须使用自己的 salted IntentID 并成功预留。

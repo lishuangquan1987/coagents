@@ -1706,7 +1706,7 @@ func (e *Engine) reserveScopeTombstone(st *RunState, s *Step) error {
 		legacy := "scope-" + s.ID
 		keepLegacy := false
 		if e.legacyScopeSteps[st.ID+"\x00"+s.ID] {
-			if ts, ok, terr := e.scopes.Tombstone(legacy); terr == nil && ok && ts.RepoIdentity == canonicalRepoIdentity(st) {
+			if ts, ok, terr := e.scopes.Tombstone(legacy); terr == nil && ok && sameDomainLocation(ts.RepoIdentity, canonicalRepoIdentity(st)) {
 				keepLegacy = true
 			}
 		}

@@ -378,6 +378,19 @@ func parseDomainScopeRef(ref string) (agent.DomainKey, bool) {
 	return agent.DomainKey{Kind: parts[0], Identity: parts[1], Resource: parts[2]}, true
 }
 
+// scopeRefMatchesStoredKey 判断一个 ScopeRef（已解析为 want）是否指向已存储写键 k：引用字符串完全相等，
+// 或 kind/资源完全相同、仅仓库身份是同一物理目录的别名（Windows 大小写、junction、symlink）。
+// 只放宽身份别名，不改写已持久化的 ScopeRef/写键字符串；精确匹配仍是第一条快路径。
+func scopeRefMatchesStoredKey(ref string, want, k agent.DomainKey) bool {
+	if DomainScopeRef(k) == ref {
+		return true
+	}
+	if want.Kind != k.Kind || want.Resource != k.Resource || want.Identity == k.Identity {
+		return false
+	}
+	return sameDomainLocation(want.Identity, k.Identity)
+}
+
 func pathScopeCovers(parent, child string) bool {
 	if parent == "" || parent == "." {
 		return true
