@@ -1557,17 +1557,44 @@ func scopeIntentID(s *Step) string {
 // （见 resolveDirAliasPath；Windows 的 EvalSymlinks 不解析 junction，需 Readlink 兜底）；数据根被移动/
 // 改名/换别名会得到新命名空间，旧 salted 墓碑留在共享目录成为不可见遗留（不自动清理）。
 func scopeIntentNamespaceForStore(root string) string {
+	canon := canonicalizeAliasPath(root)
+	sum := sha256.Sum256([]byte(canon))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// canonicalizeAliasPath 返回 Abs→解析 symlink/junction 别名→Clean→平台大小写折叠（Windows/darwin，与代理层
+// owns 路径折叠口径一致）后的规范路径串。命名空间派生与“是否不同仓库”的比较共用此口径。
+func canonicalizeAliasPath(root string) string {
 	canon := filepath.Clean(root)
 	if abs, err := filepath.Abs(root); err == nil {
 		canon = abs
 	}
 	canon = filepath.Clean(resolveDirAliasPath(canon, 0))
-	// 与代理层 owns 路径大小写折叠口径一致（Windows/darwin 默认大小写不敏感），避免同根换大小写后命名空间漂移。
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		canon = strings.ToLower(canon)
 	}
-	sum := sha256.Sum256([]byte(canon))
-	return hex.EncodeToString(sum[:])[:12]
+	return canon
+}
+
+// reposProvablyDifferent 判断旧墓碑的 RepoIdentity 与当前 run 的仓库是否可证明为不同的仓库。
+// 只有两端都是可读目录、文件身份不同（os.SameFile=false）且规范化别名路径（canonicalizeAliasPath）不同
+// 才返回 true；同一物理目录经大小写、junction、symlink 别名访问均返回 false；任一端缺失/不可证也返回 false
+// （保守，不放宽）。仅用于显式共享 ScopeDir 下跨数据根 canAdmit 的成员级放宽：不能把同一物理仓库判成
+// 两个不同仓库。注意 DomainKey.Identity 仍按原始路径记录（别名下 domainKeysConflict 仍可能漏判），属既有残余。
+func reposProvablyDifferent(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	ca, cb := canonicalizeAliasPath(a), canonicalizeAliasPath(b)
+	if ca == "" || cb == "" || ca == cb {
+		return false
+	}
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA != nil || errB != nil || !fa.IsDir() || !fb.IsDir() {
+		return false
+	}
+	return !os.SameFile(fa, fb)
 }
 
 // resolveDirAliasPath 解析目录路径中的符号链接与 Windows junction，得到稳定的真实路径串。
@@ -1594,6 +1621,27 @@ func resolveDirAliasPath(path string, depth int) string {
 		return path
 	}
 	return filepath.Join(resolveDirAliasPath(parent, depth+1), filepath.Base(path))
+}
+
+// scopeIntentIDNamespace 返回 salted IntentID（"scope-<12 hex>-<stepID>"）的数据根命名空间；
+// 旧格式（"scope-"+stepID）或自定义 IntentID 返回 ""。仅用于显式共享 ScopeDir 的跨根调度隔离判断。
+func scopeIntentIDNamespace(intentID string) string {
+	const prefix = "scope-"
+	if !strings.HasPrefix(intentID, prefix) {
+		return ""
+	}
+	rest := intentID[len(prefix):]
+	if len(rest) < 14 || rest[12] != '-' {
+		return ""
+	}
+	ns := rest[:12]
+	for i := 0; i < len(ns); i++ {
+		c := ns[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return ns
 }
 
 func scopeIntentForStep(st *RunState, s *Step) ScopeIntent {

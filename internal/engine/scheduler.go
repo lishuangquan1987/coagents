@@ -223,12 +223,24 @@ func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
 			if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
 				return false, "存在 Unknown 写域 tombstone，阻断新写入: " + ts.IntentID
 			}
+			// 显式共享 ScopeDir 时，其它数据根的 salted 预留（phase=Reserved 且仓库可证明为另一仓库）
+			// 不按成员名阻断本根写者：否则旧数据根 awaiting-merge 的 active 预留会全局挡住新数据根（不同仓库）
+			// 的调度，让命名空间隔离在最常见场景失效。只跳过成员级阻断，仍须通过下方写键冲突检查与 Unknown 屏障；
+			// 同仓库（含大小写/junction/symlink 别名同一物理仓库，reposProvablyDifferent=false）、legacy 未命名空间、
+			// Cancelling/Abandoned 仍走原有保守阻断。
+			// 判定顺序：先做廉价的 namespace/成员比较再 canonicalize（EvalSymlinks+stat 较贵，同根墓碑在
+			// namespace 相等时短路）；crossRootOnly 只被下面两个 ts.Member==step.MemberID 分支消费，故先要求同成员。
+			tsNS := scopeIntentIDNamespace(ts.IntentID)
+			crossRootOtherRepo := e.scopeIntentNamespace != "" && ts.Phase == ScopePhaseReserved &&
+				ts.Member == string(step.MemberID) && ts.RepoIdentity != "" &&
+				tsNS != "" && tsNS != e.scopeIntentNamespace &&
+				reposProvablyDifferent(ts.RepoIdentity, canonicalRepoIdentity(st))
 			// 正常完成步骤的有限写域预留：同成员下一写者继承（成员互斥已保证串行），跨成员按路径冲突检查。
 			// Unknown 已在上面先阻断，不能被“同成员某步完成”提前豁免。
-			if ts.Member == string(step.MemberID) && e.tombstoneFromDoneStep(ts.IntentID) {
+			if ts.Member == string(step.MemberID) && !crossRootOtherRepo && e.tombstoneFromDoneStep(ts.IntentID) {
 				continue
 			}
-			if ts.Member != "" && ts.Member == string(step.MemberID) && !step.ReadOnly {
+			if ts.Member != "" && ts.Member == string(step.MemberID) && !step.ReadOnly && !crossRootOtherRepo {
 				return false, "成员存在未解除的写域 tombstone: " + ts.IntentID
 			}
 			cand := step.ActionPlan.WriteKeys

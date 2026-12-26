@@ -485,6 +485,179 @@ func TestSharedScopeNamespaceStableAcrossJunctionAlias(t *testing.T) {
 	}
 }
 
+// TestCrossDataRootActiveReservedTombstoneDoesNotBlockDifferentRepoAdmission 固化 Round 20 残余①中可安全收紧的
+// 最常见场景：旧数据根 awaiting-merge 的 active 预留（Phase=Reserved）仍留在显式共享 ScopeDir 中。新数据根
+// （不同仓库、同 ws-1-run-1 / step ID / 成员）的 canAdmit 不应仅因成员名相同而被旧根的 salted 预留全局挡住；
+// 只按写键冲突检查（仓库身份不同 → 不冲突）后放行，reserve 与 Admit 也放行。同仓库的旧根 active 预留仍
+// 保守阻断（不改变现有跨 run 安全）；Cancelling/Abandoned/Unknown 也仍走原有全局保守阻断（未在本次放宽）。
+func TestCrossDataRootActiveReservedTombstoneDoesNotBlockDifferentRepoAdmission(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "shared-scope")
+	rootA := filepath.Join(t.TempDir(), "engine-data-a")
+	rootB := filepath.Join(t.TempDir(), "engine-data-b")
+	rootC := filepath.Join(t.TempDir(), "engine-data-c")
+	repoA, repoB := t.TempDir(), t.TempDir()
+
+	// 旧数据根 A：真实预留保持 active Reserved（不发布/不释放），关闭引擎后墓碑留在共享目录。
+	stA, err := store.Open(rootA)
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	eA, err := NewEngine(Config{Store: stA, Runner: NoopRunner{}, ScopeDir: shared})
+	if err != nil {
+		_ = stA.Close()
+		t.Fatalf("NewEngine A: %v", err)
+	}
+	runA, stepA := sharedScopeNamespaceStep(t, repoA)
+	if err := eA.reserveScopeTombstone(runA, stepA); err != nil {
+		t.Fatalf("reserve A: %v", err)
+	}
+	tsA, ok, terr := eA.scopes.Tombstone(scopeIntentID(stepA))
+	if terr != nil || !ok || tsA.Phase != ScopePhaseReserved || allTombstoneKeysReleased(tsA) {
+		t.Fatalf("old root A must leave an active Reserved tombstone: ok=%v err=%v ts=%+v", ok, terr, tsA)
+	}
+	if cerr := eA.Close(); cerr != nil {
+		t.Fatalf("close A: %v", cerr)
+	}
+	_ = stA.Close()
+
+	// 新数据根 B（不同仓库）：旧根 active 预留不得以成员名阻断调度。
+	stB, err := store.Open(rootB)
+	if err != nil {
+		t.Fatalf("store.Open B: %v", err)
+	}
+	eB, err := NewEngine(Config{Store: stB, Runner: NoopRunner{}, ScopeDir: shared})
+	if err != nil {
+		_ = stB.Close()
+		t.Fatalf("NewEngine B: %v", err)
+	}
+	runB, stepB := sharedScopeNamespaceStep(t, repoB)
+	if ok, why := eB.canAdmit(runB, stepB); !ok {
+		_ = eB.Close()
+		_ = stB.Close()
+		t.Fatalf("new data root B (different repo) must be admissible despite old root A's active Reserved tombstone: %s", why)
+	}
+	if err := eB.reserveScopeTombstone(runB, stepB); err != nil {
+		_ = eB.Close()
+		_ = stB.Close()
+		t.Fatalf("reserve B: %v", err)
+	}
+	tsB, ok, terr := eB.scopes.Tombstone(scopeIntentID(stepB))
+	if terr != nil || !ok || tsB.Phase != ScopePhaseReserved {
+		t.Fatalf("root B salted tombstone missing: ok=%v err=%v ts=%+v", ok, terr, tsB)
+	}
+	keyB := append([]agent.DomainKey{stepB.ActionPlan.WriteKeys.Keys[0]}, outboxDomainKeys(runB, stepB)...)
+	if dec := eB.scopes.Admit(ScopeRequest{
+		IntentID: scopeIntentID(stepB), ScopeRevision: tsB.Revision, Member: "coder.c1", RunID: runB.ID,
+		Kind: "tool", ToolName: "write", Plan: stepB.ActionPlan,
+		Write: agent.DomainSet{Complete: true, Keys: keyB}, Frozen: ScopePermission{Sandbox: "workspace-write"},
+	}); !dec.Allowed {
+		t.Fatalf("new data root B (different repo) must admit writes/outbox despite old root A's active tombstone: %+v", dec)
+	}
+	// 旧根 A 的墓碑在整个过程中保持原样（未被采用/释放/修改）。
+	if tsA2, ok2, err2 := eB.scopes.Tombstone(scopeIntentID(stepA)); err2 != nil || !ok2 || tsA2.Phase != ScopePhaseReserved || allTombstoneKeysReleased(tsA2) {
+		t.Fatalf("old root A's active tombstone must stay intact: ok=%v err=%v ts=%+v", ok2, err2, tsA2)
+	}
+	if cerr := eB.Close(); cerr != nil {
+		t.Fatalf("close B: %v", cerr)
+	}
+	_ = stB.Close()
+
+	// 同仓库（RepoIdentity 相同）的旧根 active 预留：仍走原有成员级保守阻断（当前残余，不因跨根命名空间放宽）。
+	stC, err := store.Open(rootC)
+	if err != nil {
+		t.Fatalf("store.Open C: %v", err)
+	}
+	eC, err := NewEngine(Config{Store: stC, Runner: NoopRunner{}, ScopeDir: shared})
+	if err != nil {
+		_ = stC.Close()
+		t.Fatalf("NewEngine C: %v", err)
+	}
+	defer func() { _ = eC.Close(); _ = stC.Close() }()
+	runC, stepC := sharedScopeNamespaceStep(t, repoA)
+	if okC, whyC := eC.canAdmit(runC, stepC); okC {
+		t.Fatalf("same-repo old-root active Reserved tombstone must still block conservatively; why=%q", whyC)
+	} else if !strings.Contains(whyC, "成员存在未解除的写域 tombstone") && !strings.Contains(whyC, "冲突") {
+		t.Fatalf("same-repo conservative block should name tombstone or key conflict: %q", whyC)
+	}
+}
+
+// TestCrossDataRootSameRepoAliasStillBlocked 回归 task-65 I-1：旧数据根留有 active Reserved salted 墓碑时，
+// 新数据根若使用旧仓库的物理别名（Windows junction/symlink，或 Windows 大小写变体），不得被误判为“不同 repo”
+// 而放宽同成员保护。reposProvablyDifferent 必须把同一物理目录判为 false；canAdmit 仍按成员级保守阻断。
+func TestCrossDataRootSameRepoAliasStillBlocked(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "shared-scope")
+	rootA := filepath.Join(t.TempDir(), "engine-data-a")
+	realRepo := t.TempDir()
+	stA, err := store.Open(rootA)
+	if err != nil {
+		t.Fatalf("store.Open A: %v", err)
+	}
+	eA, err := NewEngine(Config{Store: stA, Runner: NoopRunner{}, ScopeDir: shared})
+	if err != nil {
+		_ = stA.Close()
+		t.Fatalf("NewEngine A: %v", err)
+	}
+	runA, stepA := sharedScopeNamespaceStep(t, realRepo)
+	if err := eA.reserveScopeTombstone(runA, stepA); err != nil {
+		t.Fatalf("reserve A: %v", err)
+	}
+	tsA, ok, terr := eA.scopes.Tombstone(scopeIntentID(stepA))
+	if terr != nil || !ok || tsA.Phase != ScopePhaseReserved || allTombstoneKeysReleased(tsA) {
+		t.Fatalf("old root A must leave an active Reserved tombstone: ok=%v err=%v ts=%+v", ok, terr, tsA)
+	}
+	if cerr := eA.Close(); cerr != nil {
+		t.Fatalf("close A: %v", cerr)
+	}
+	_ = stA.Close()
+
+	aliasRepo := filepath.Join(t.TempDir(), "repo-alias")
+	makeAutoCommitLink(t, aliasRepo, realRepo)
+	if same, sameErr := sameExistingDir(aliasRepo, realRepo); sameErr != nil || !same {
+		t.Fatalf("setup: alias must point to the same physical repo: same=%v err=%v", same, sameErr)
+	}
+	aliasRun, _ := sharedScopeNamespaceStep(t, aliasRepo)
+	if reposProvablyDifferent(tsA.RepoIdentity, canonicalRepoIdentity(aliasRun)) {
+		t.Fatalf("same physical repo through alias must not be provably different: tombstoneRepo=%q aliasRepo=%q", tsA.RepoIdentity, canonicalRepoIdentity(aliasRun))
+	}
+	assertBlocked := func(name, repoPath string) {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "engine-data-"+name)
+		st, serr := store.Open(root)
+		if serr != nil {
+			t.Fatalf("store.Open %s: %v", name, serr)
+		}
+		e, eerr := NewEngine(Config{Store: st, Runner: NoopRunner{}, ScopeDir: shared})
+		if eerr != nil {
+			_ = st.Close()
+			t.Fatalf("NewEngine %s: %v", name, eerr)
+		}
+		defer func() { _ = e.Close(); _ = st.Close() }()
+		run, step := sharedScopeNamespaceStep(t, repoPath)
+		okAdmit, why := e.canAdmit(run, step)
+		if okAdmit {
+			t.Fatalf("%s: same physical repo (alias/case variant) must still be blocked conservatively; why=%q", name, why)
+		}
+		if !strings.Contains(why, "成员存在未解除的写域 tombstone") && !strings.Contains(why, "冲突") {
+			t.Fatalf("%s: conservative block should name tombstone or key conflict: %q", name, why)
+		}
+	}
+	assertBlocked("alias", aliasRepo)
+
+	// Windows 大小写变体同一物理目录：同样必须保守阻断（Windows 文件系统默认大小写不敏感）。
+	caseRepo := strings.ToUpper(realRepo)
+	if caseRepo != realRepo {
+		fi, cerr := os.Stat(caseRepo)
+		fj, rerr := os.Stat(realRepo)
+		if cerr == nil && rerr == nil && fi.IsDir() && fj.IsDir() && os.SameFile(fi, fj) {
+			caseRun, _ := sharedScopeNamespaceStep(t, caseRepo)
+			if reposProvablyDifferent(tsA.RepoIdentity, canonicalRepoIdentity(caseRun)) {
+				t.Fatalf("case-variant same physical repo must not be provably different: tombstoneRepo=%q caseRepo=%q", tsA.RepoIdentity, canonicalRepoIdentity(caseRun))
+			}
+			assertBlocked("case", caseRepo)
+		}
+	}
+}
+
 // TestSharedScopeDoesNotAdoptLegacyReservationFromAnotherRepo 固化混合版本/多数据根边界：共享目录里来自
 // 另一仓库的旧未命名空间墓碑不得捕获新数据根的步骤；新步骤应使用带命名空间的 IntentID 并成功预留，
 // 不受另一仓库旧预留（不同写键身份）影响。
