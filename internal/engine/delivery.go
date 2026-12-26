@@ -843,6 +843,19 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			_ = e.persistRun(st.ID)
 			return
 		}
+		if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+			e.markPendingReworkNeedsHuman(st, step)
+			step.Status = StepNeedsHuman
+			step.Err = err.Error()
+			pkg.Status = PkgNeedsHuman
+			pkg.Reason = err.Error()
+			st.NeedsHuman = true
+			st.Reason = err.Error()
+			_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
+				fmt.Sprintf("步骤 %s（成员 %s，类型 rework）自动提交写者改动失败：%s", step.ID, step.MemberID, err.Error()))
+			_ = e.persistRun(st.ID)
+			return
+		}
 		step.Status = StepDone
 		{
 			// 打回已交付并允许写入后，确认消耗该打回轮并推进代码版本；随后交回审查（不预生成打回命令）。
@@ -874,6 +887,18 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		// initial / continue / resume / cold-start
 		if step.WorkPackageID != "" {
 			if pkg := st.Packages[step.WorkPackageID]; pkg != nil {
+				if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+					step.Status = StepNeedsHuman
+					step.Err = err.Error()
+					pkg.Status = PkgNeedsHuman
+					pkg.Reason = err.Error()
+					st.NeedsHuman = true
+					st.Reason = err.Error()
+					_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
+						fmt.Sprintf("步骤 %s（成员 %s）自动提交写者改动失败：%s", step.ID, step.MemberID, err.Error()))
+					_ = e.persistRun(st.ID)
+					return
+				}
 				step.Status = StepDone
 				pkg.Status = PkgAwaitingReview
 				pkg.CodeVersion++
@@ -1226,6 +1251,7 @@ func (e *Engine) startReworkAttempt(st *RunState, pkg *PackageState, reviewer ag
 		scoped = append(scoped, verdict.ScopedIssue{Member: reviewer, Issue: is})
 	}
 	prompt := verdict.BuildReworkPrompt(pkg.ID, scoped)
+	prompt += dshWriterCommitGuidance(sess, pkg.Assignee)
 	e.seq++
 	attemptNo := pkg.ReworkRounds + 1
 	spec := StepSpec{
