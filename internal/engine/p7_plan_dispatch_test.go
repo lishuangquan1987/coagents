@@ -104,11 +104,23 @@ func p7BaseRoles(coders, reviewers []string) []agent.FrozenRole {
 	return roles
 }
 
+// p7TestReviewCfg 是 P7b 测试 runner 在 P7c 自动派审启用后为 review step 提供的合法 reviewMeta 声明（按包）。
+type p7TestReviewCfg struct {
+	Files     []string
+	ACs       []string
+	Toolchain string
+}
+
 // p7DispatchRunner 生成脚本化 runner：analyst 只读无包步骤按调用序号写 outbox/spec.md|plan.json|questions.json；
-// 包写者步骤在共享 worktree 的 owns[0] 写入并真实 git commit + 写成员 outbox/report.md；其它步骤（例如 P7b 不应
-// 自动产生的 review step）立即以错误返回，让测试能观察假派审/假通过。
-func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite) *scriptedRunner {
+// 包写者步骤在共享 worktree 的 owns[0] 写入并真实 git commit + 写成员 outbox/report.md；P7c 起写者完成会触发自动
+// 审阅，review step 按可选 reviewPlans 写出合法 outbox/review.json（含 reviewMeta）；未配置 review 计划的 review step
+// 仍以错误返回（用于防空派审/假通过）。
+func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite, reviewPlans ...map[string]p7TestReviewCfg) *scriptedRunner {
 	r := &scriptedRunner{}
+	var reviewPlan map[string]p7TestReviewCfg
+	if len(reviewPlans) > 0 {
+		reviewPlan = reviewPlans[0]
+	}
 	var mu sync.Mutex
 	analystCalls := 0
 	r.fn = func(_ int, spec StepSpec, _ func(StepEvent)) (StepResult, error) {
@@ -138,6 +150,37 @@ func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite) *scr
 				}
 			}
 			return StepResult{SessionID: sid, Final: "analyst artifacts written", ExitCode: 0, Delivered: true, WriteState: WriteNone}, nil
+		}
+		if spec.Kind == StepKindReview {
+			cfg, ok := reviewPlan[spec.WorkPackageID]
+			if !ok {
+				return StepResult{Err: fmt.Errorf("P7b 测试 runner 未给 review step 配置 reviewMeta: pkg=%s shard=%s", spec.WorkPackageID, spec.ShardID), ExitCode: 1, WriteState: WriteUnknown}, nil
+			}
+			files := append([]string(nil), cfg.Files...)
+			if len(files) == 0 {
+				files = append([]string(nil), spec.Owns...)
+			}
+			toolchain := cfg.Toolchain
+			if toolchain == "" {
+				toolchain = "go1.27.3-test"
+			}
+			raw, merr := json.Marshal(map[string]any{
+				"verdict": "pass", "summary": "P7 测试审阅通过 " + spec.WorkPackageID, "issues": []any{},
+				"reviewMeta": map[string]any{
+					"files": files, "coveredAcs": append([]string(nil), cfg.ACs...), "toolchain": toolchain,
+				},
+			})
+			if merr != nil {
+				return StepResult{Err: merr, ExitCode: 1, WriteState: WriteUnknown}, nil
+			}
+			odir := filepath.Join(spec.Cwd, ".coagents", "outbox", string(spec.MemberID))
+			if err := os.MkdirAll(odir, 0o755); err != nil {
+				return StepResult{Err: err, ExitCode: 1, WriteState: WriteUnknown}, nil
+			}
+			if err := os.WriteFile(filepath.Join(odir, "review.json"), raw, 0o644); err != nil {
+				return StepResult{Err: err, ExitCode: 1, WriteState: WriteUnknown}, nil
+			}
+			return StepResult{SessionID: sid, Final: "review written", ExitCode: 0, Delivered: true, WriteState: WriteNone}, nil
 		}
 		if spec.WorkPackageID != "" && !spec.ReadOnly {
 			if len(spec.Owns) == 0 {
@@ -334,6 +377,9 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 			return p7AnalystWrite{Spec: spec, Plan: plan}
 		}
 		return p7AnalystWrite{}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
+		"WP-2": {Files: []string{"src/b.txt"}, ACs: []string{"AC-1", "AC-2"}},
 	})
 	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
 	analystStep := p7WaitStepTerminal(t, fx.e, runID, fx.analystStepID)
@@ -351,6 +397,15 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 		s := p7PackageStep(t, rr, "WP-2", StepKindInitial)
 		return s.Status == StepQueued && strings.Contains(s.Reason, "依赖包 WP-1")
 	})
+	// P7c 起 WP-1 写者 WriteWritten 后自动派审并由真实 gated pass 登记 manual pending；WP-2 仍等在依赖发布。
+	if reviewStep := p7WaitStepTerminal(t, fx.e, runID, "review-WP-1-v1-WP-1-sh1"); reviewStep.Status != StepDone {
+		t.Fatalf("P7c auto review for WP-1 should complete done: %+v", reviewStep)
+	}
+	waitCond(t, 45*time.Second, "WP-1 auto review pass registers manual pending", func() bool {
+		rr := p7Run(fx.e, runID)
+		ps := rr.Packages["WP-1"]
+		return !rr.NeedsHuman && ps != nil && ps.Status == PkgPassed && ps.PendingDigest != "" && ps.ReviewPassed
+	})
 	rr = p7Run(fx.e, runID)
 	if rr.NeedsHuman || rr.Reason != "" {
 		t.Fatalf("valid plan must not leave needs-human after WP-1 completes: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
@@ -361,13 +416,16 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 	if len(rr.PackageOrder) != 2 || rr.PackageOrder[0] != "WP-1" || rr.PackageOrder[1] != "WP-2" {
 		t.Fatalf("package order must follow plan order: %v", rr.PackageOrder)
 	}
-	if len(rr.StepOrder) != 3 {
-		t.Fatalf("expected exactly analyst + 2 package initial steps (no review/rework auto steps in P7b), got %v", rr.StepOrder)
+	if len(rr.StepOrder) != 4 {
+		t.Fatalf("expected analyst + 2 package initial steps + 1 auto review step for WP-1 (P7c), got %v", rr.StepOrder)
 	}
-	for _, id := range rr.StepOrder {
-		if s := rr.Steps[id]; s != nil && s.Kind == StepKindReview {
-			t.Fatalf("P7b must not auto-dispatch review steps: %+v", s)
-		}
+	reviewsWP1 := p7cStepsOf(rr, "WP-1", StepKindReview)
+	if len(reviewsWP1) != 1 || reviewsWP1[0].ID != "review-WP-1-v1-WP-1-sh1" || reviewsWP1[0].MemberID != "reviewer.r1" ||
+		reviewsWP1[0].ShardID != "WP-1-sh1" || reviewsWP1[0].ReviewRound != 1 || reviewsWP1[0].Status != StepDone {
+		t.Fatalf("WP-1 must get exactly one real auto review step bound to its shard: %+v", reviewsWP1)
+	}
+	if got := p7cStepsOf(rr, "WP-2", StepKindReview); len(got) != 0 {
+		t.Fatalf("WP-2 must not get a review step before its writer runs: %+v", got)
 	}
 
 	// 权威 handoff root：原字节与 artifact SHA 一致；公共读取不混入 members/。
@@ -411,8 +469,8 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 	if p1.Assignee != "coder.c1" || p2.Assignee != "coder.c2" {
 		t.Fatalf("empty assignees must round-robin by package index: WP-1=%s WP-2=%s", p1.Assignee, p2.Assignee)
 	}
-	if p1.Status != PkgAwaitingReview || p2.Status == PkgPublished {
-		t.Fatalf("WP-1 should await review after writer done; WP-2 must not be published: WP-1=%s WP-2=%s", p1.Status, p2.Status)
+	if p1.Status != PkgPassed || p1.PendingDigest == "" || !p1.ReviewPassed || p2.Status == PkgPublished {
+		t.Fatalf("WP-1 should pass auto review into manual pending; WP-2 must not be published: WP-1=%s pending=%q WP-2=%s", p1.Status, p1.PendingDigest, p2.Status)
 	}
 	for _, pkg := range []*PackageState{p1, p2} {
 		if !pkg.AutoReview {
@@ -779,6 +837,9 @@ func TestP7PlanDispatchRejectsInvalidPlansWithoutSideEffects(t *testing.T) {
 				return p7AnalystWrite{Spec: p7SpecTwoAC, Plan: badPlan}
 			}
 			return p7AnalystWrite{Spec: p7SpecTwoAC, Plan: goodPlan}
+		}, map[string]p7TestReviewCfg{
+			"WP-1": {Files: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
+			"WP-2": {Files: []string{"src/b.txt"}, ACs: []string{"AC-2"}},
 		})
 		fx := startP7PlanDispatchFixture(t, runID, roles, runner)
 		p7WaitStepTerminal(t, fx.e, runID, fx.analystStepID)
@@ -844,6 +905,9 @@ func TestP7PlanDispatchDefersOnBlockingQuestionsAndDispatchesAfterAnswer(t *test
 		}
 		// 回答续步刻意不写 spec/plan：必须能跨步骤找到最近已收集 artifact。
 		return p7AnalystWrite{}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
+		"WP-2": {Files: []string{"src/b.txt"}, ACs: []string{"AC-2"}},
 	})
 	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
 	first := p7WaitStepTerminal(t, fx.e, runID, fx.analystStepID)
@@ -934,12 +998,22 @@ func TestP7PlanDispatchIsIdempotent(t *testing.T) {
 			return p7AnalystWrite{Spec: spec, Plan: plan}
 		}
 		return p7AnalystWrite{Spec: secondSpec, Plan: secondPlan}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
+		"WP-2": {Files: []string{"src/b.txt"}, ACs: []string{"AC-2"}},
 	})
 	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
 	p7WaitStepTerminal(t, fx.e, runID, fx.analystStepID)
 	p7WaitPackages(t, fx.e, runID, 2)
-	// 等 WP-1 写者真实完成，确保 analyst 续步（读域 Unknown）可在 WP-1 不再 running 后获准启动。
+	// 等 WP-1 写者真实完成并被 P7c 自动审阅通过（只读审阅 step 终结、包登记 manual pending），
+	// 确保快照包含这条合法 review step，且 analyst 续步（读域 Unknown）在 WP-1 不再 running 后可获准启动。
 	p7WaitPackageStepStatus(t, fx.e, runID, "WP-1", StepKindInitial, StepDone)
+	p7WaitStepTerminal(t, fx.e, runID, "review-WP-1-v1-WP-1-sh1")
+	waitCond(t, 45*time.Second, "WP-1 auto review pass registers manual pending", func() bool {
+		rr := p7Run(fx.e, runID)
+		ps := rr.Packages["WP-1"]
+		return !rr.NeedsHuman && ps != nil && ps.Status == PkgPassed && ps.PendingDigest != "" && ps.ReviewPassed
+	})
 	rootBefore := p7ReadRunHandoff(t, fx.e, runID, "plan.json")
 	specBefore := p7ReadRunHandoff(t, fx.e, runID, "spec.md")
 	stepsBefore := len(p7Run(fx.e, runID).StepOrder)
@@ -1020,6 +1094,11 @@ func TestP7PlanDispatchCoderRoundRobinAndExplicitAssignee(t *testing.T) {
 			return p7AnalystWrite{Spec: p7SpecAC1, Plan: plan}
 		}
 		return p7AnalystWrite{}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/p1.txt"}, ACs: []string{"AC-1"}},
+		"WP-2": {Files: []string{"src/p2.txt"}, ACs: []string{"AC-1"}},
+		"WP-3": {Files: []string{"src/p3.txt"}, ACs: []string{"AC-1"}},
+		"WP-4": {Files: []string{"src/p4.txt"}, ACs: []string{"AC-1"}},
 	})
 	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
 	p7WaitStepTerminal(t, fx.e, runID, fx.analystStepID)
@@ -1063,7 +1142,8 @@ func TestP7PlanDispatchCoderRoundRobinAndExplicitAssignee(t *testing.T) {
 }
 
 // TestP7PlanDispatchReviewerRotationOneShardPerPackage 覆盖：每包恰 1 个 shard（<pkgID>-sh1），Member 按包索引
-// 对冻结 reviewer 列表轮转，RequiredAC=包 ACs 独立副本，Sandbox=read-only，RoleID=reviewer；P7b 不生成 review step。
+// 对冻结 reviewer 列表轮转，RequiredAC=包 ACs 独立副本，Sandbox=read-only，RoleID=reviewer；P7c 起 WP-1 写者
+// 完成后按其轮转 reviewer/shard 自动派 1 个只读 review step，其余包仍因依赖待发布而排队、尚未派审。
 func TestP7PlanDispatchReviewerRotationOneShardPerPackage(t *testing.T) {
 	const runID = "run-p7-reviewers"
 	roles := p7BaseRoles([]string{"c1", "c2"}, []string{"r1", "r2", "r3"})
@@ -1078,6 +1158,11 @@ func TestP7PlanDispatchReviewerRotationOneShardPerPackage(t *testing.T) {
 			return p7AnalystWrite{Spec: p7SpecTwoAC, Plan: plan}
 		}
 		return p7AnalystWrite{}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/p1.txt"}, ACs: []string{"AC-1"}},
+		"WP-2": {Files: []string{"src/p2.txt"}, ACs: []string{"AC-2"}},
+		"WP-3": {Files: []string{"src/p3.txt"}, ACs: []string{"AC-1", "AC-2"}},
+		"WP-4": {Files: []string{"src/p4.txt"}, ACs: []string{"AC-1"}},
 	})
 	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
 	p7WaitStepTerminal(t, fx.e, runID, fx.analystStepID)
@@ -1085,6 +1170,18 @@ func TestP7PlanDispatchReviewerRotationOneShardPerPackage(t *testing.T) {
 	if rr.NeedsHuman || rr.Reason != "" {
 		t.Fatalf("valid plan must dispatch: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
 	}
+	// 等 WP-1 写者完成并被自动只读审阅通过，再断言最终步骤集（避免与异步 review step 创建竞态）。
+	p7WaitPackageStepStatus(t, fx.e, runID, "WP-1", StepKindInitial, StepDone)
+	reviewStep := p7WaitStepTerminal(t, fx.e, runID, "review-WP-1-v1-WP-1-sh1")
+	if reviewStep.Status != StepDone {
+		t.Fatalf("WP-1 auto review step should complete done: %+v", reviewStep)
+	}
+	waitCond(t, 45*time.Second, "WP-1 auto review pass registers manual pending", func() bool {
+		rr := p7Run(fx.e, runID)
+		ps := rr.Packages["WP-1"]
+		return !rr.NeedsHuman && ps != nil && ps.Status == PkgPassed && ps.PendingDigest != "" && ps.ReviewPassed
+	})
+	rr = p7Run(fx.e, runID)
 	wantReviewer := map[string]string{"WP-1": "reviewer.r1", "WP-2": "reviewer.r2", "WP-3": "reviewer.r3", "WP-4": "reviewer.r1"}
 	wantACs := map[string][]string{
 		"WP-1": {"AC-1"}, "WP-2": {"AC-2"}, "WP-3": {"AC-1", "AC-2"}, "WP-4": {"AC-1"},
@@ -1113,14 +1210,31 @@ func TestP7PlanDispatchReviewerRotationOneShardPerPackage(t *testing.T) {
 			t.Fatalf("package %s shard RequiredAC must be a deep copy", id)
 		}
 	}
-	// 仅 4 个包 initial 步骤 + analyst 步骤；P7b 不自动派 review step（P7c 才接）。
+	// 共 analyst + 4 个包 initial + WP-1 的 1 个自动只读 review step；WP-2/3/4 尚未写、不派审。
+	var reviews []*Step
 	for _, id := range rr.StepOrder {
 		if s := rr.Steps[id]; s != nil && s.Kind == StepKindReview {
-			t.Fatalf("P7b must not create auto review steps: %+v", s)
+			reviews = append(reviews, s)
 		}
 	}
-	if len(rr.StepOrder) != 5 {
-		t.Fatalf("expected analyst + 4 package steps only, got %v", rr.StepOrder)
+	if len(reviews) != 1 {
+		t.Fatalf("expected exactly one auto review step (WP-1) with dependents still queued, got %d: %v", len(reviews), rr.StepOrder)
+	}
+	rs := reviews[0]
+	if rs.ID != "review-WP-1-v1-WP-1-sh1" || rs.WorkPackageID != "WP-1" || rs.ShardID != "WP-1-sh1" ||
+		rs.ReviewRound != 1 || rs.MemberID != "reviewer.r1" || rs.RoleID != "reviewer" || rs.Status != StepDone ||
+		!rs.ReadOnly || rs.Worktree != p7PackageStep(t, rr, "WP-1", StepKindInitial).Worktree {
+		t.Fatalf("WP-1 auto review step binding mismatch: %+v", rs.StepSpec)
+	}
+	for _, id := range []string{"WP-2", "WP-3", "WP-4"} {
+		for _, rid := range rr.StepOrder {
+			if s := rr.Steps[rid]; s != nil && s.Kind == StepKindReview && s.WorkPackageID == id {
+				t.Fatalf("dependents must not be auto-reviewed before writer done/publish: %+v", s)
+			}
+		}
+	}
+	if len(rr.StepOrder) != 6 {
+		t.Fatalf("expected analyst + 4 package initial + 1 WP-1 review step, got %v", rr.StepOrder)
 	}
 	evs := p7RunEvents(t, fx.e, runID, "plan.dispatched")
 	if len(evs) != 1 {

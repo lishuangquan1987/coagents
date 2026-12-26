@@ -190,6 +190,11 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	if err := copyAuthorityToWorktree(authDir, step.HandoffInput, workDir); err != nil {
 		return fmt.Errorf("copy handoff to worktree: %w", err)
 	}
+	// P7c I-3：AutoReview 的 review step 启动前隔离该 reviewer 上一轮留存在 worktree outbox 的 review.json，
+	// 让本轮 before snapshot 不含旧 key；本轮重写相同字节才会产生新 ArtifactRecord，不写则无产物 fail-closed。
+	if err := e.quarantineAutoReviewOutbox(st, step, workDir); err != nil {
+		return fmt.Errorf("quarantine previous auto-review outbox: %w", err)
+	}
 	before, err := snapshotOutbox(workDir, step.MemberID)
 	if err != nil {
 		return fmt.Errorf("snapshot outbox before step: %w", err)
@@ -785,7 +790,15 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			if len(raw) == 0 && ev.Final != "" {
 				raw = []byte(ev.Final)
 			}
-			if len(raw) > 0 {
+			if pkg.AutoReview {
+				// P7c：自动审阅只走 reviewMeta → ShardMeta → cmdSubmitReviewGated，绝不调用 legacy applyReview
+				// （后者对 shards>0 会直接 needs-human）；raw 为空、分片/轮次不匹配也 fail-closed，不重派、不假通过。
+				if len(raw) == 0 {
+					e.failAutoReview(st, pkg, "自动审阅者未产出 review.json")
+				} else {
+					e.submitAutoShardReview(st, pkg, step, raw)
+				}
+			} else if len(raw) > 0 {
 				if err := e.applyReview(st, pkg, step.MemberID, raw); err != nil {
 					var perr *reviewProtocolError
 					if !errors.As(err, &perr) && !errors.Is(err, errFeedWrite) {
@@ -841,14 +854,19 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			// 新 HEAD 已真实产出：旧候选/旧分片裁定/旧 blocker 不再代表当前候选，必须先失效再等待新审阅。
 			e.invalidateReviewCandidateForNewHead(st, pkg)
 			_ = e.feedStepDone(st, step, completedRec.Seq)
-			// 若已有 review 返回在 ReviewRaw 中可直接处理
-			raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
-			if len(raw) == 0 {
-				raw = outboxReviewIfPresent(meta.Artifacts)
-			}
-			if len(raw) > 0 {
-				if err := e.applyReview(st, pkg, pkg.ReviewMember, raw); err != nil {
-					_ = err
+			if pkg.AutoReview {
+				// P7c：打回/续改真实写入后按新候选 CodeVersion 自动派发只读审阅。
+				e.dispatchAutoReviews(st, pkg, step)
+			} else {
+				// 若已有 review 返回在 ReviewRaw 中可直接处理
+				raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
+				if len(raw) == 0 {
+					raw = outboxReviewIfPresent(meta.Artifacts)
+				}
+				if len(raw) > 0 {
+					if err := e.applyReview(st, pkg, pkg.ReviewMember, raw); err != nil {
+						_ = err
+					}
 				}
 			}
 		}
@@ -861,13 +879,18 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				pkg.CodeVersion++
 				pkg.Reason = "执行完成，等待审查"
 				_ = e.feedStepDone(st, step, completedRec.Seq)
-				// 若运行中已产出 review 或修复文件，则按审查校验；不根据 final 文本伪造审查结论
-				raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
-				if len(raw) == 0 {
-					raw = outboxReviewIfPresent(meta.Artifacts)
-				}
-				if len(raw) > 0 {
-					_ = e.applyReview(st, pkg, step.MemberID, raw)
+				if pkg.AutoReview {
+					// P7c：写者真实写入后自动派发只读审阅；writer 步骤内的 review 原始文本不参与自动审阅。
+					e.dispatchAutoReviews(st, pkg, step)
+				} else {
+					// 若运行中已产出 review 或修复文件，则按审查校验；不根据 final 文本伪造审查结论
+					raw := firstRaw(ev.ReviewRaw, meta.ReviewRaw)
+					if len(raw) == 0 {
+						raw = outboxReviewIfPresent(meta.Artifacts)
+					}
+					if len(raw) > 0 {
+						_ = e.applyReview(st, pkg, step.MemberID, raw)
+					}
 				}
 			} else {
 				step.Status = StepDone

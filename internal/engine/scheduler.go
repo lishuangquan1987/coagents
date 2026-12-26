@@ -54,6 +54,7 @@ func (e *Engine) scheduleAfterChange() {
 					step.Err = err.Error()
 					st.NeedsHuman = true
 					st.Reason = err.Error()
+					recordAutoReviewLaunchFailure(st, step, err.Error())
 					if perr := e.persistRun(st.ID); perr != nil {
 						step.Err += "; persist launch failure: " + perr.Error()
 					}
@@ -104,6 +105,28 @@ func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
 			sameBackend := step.BackendSessionID != "" && other.BackendSessionID == step.BackendSessionID
 			if sameMember || sameBackend {
 				return false, fmt.Sprintf("成员 %s 在 run %s 已有在飞步骤 %s（同一后端 session 不并发）", other.MemberID, otherRun.ID, other.ID)
+			}
+		}
+	}
+	// 1b. 共享 worktree 的审阅互斥：review（StepKindReview/TargetReview）与同一 worktree 内任何其它在飞
+	// 步骤不得并发。只检查在飞（running/cancelling）状态——queued review 不得挡住正常步骤，多个 queued
+	// review 由 scheduleAfterChange 依次准入（先到先跑，其余看到在飞 review 等待），不会互锁。若允许并发，
+	// 共享 outbox 的 foreignBefore/foreignAfter 会把并发步骤的正常写入误归因给 review（越权→needs-human/
+	// lock reviewer），review 的 outbox 写入也会污染其它步骤。
+	for _, otherRun := range e.runs {
+		for _, other := range otherRun.Steps {
+			if other == nil || (otherRun.ID == st.ID && other.ID == step.ID) {
+				continue
+			}
+			if other.Status != StepRunning && other.Status != StepCancelling {
+				continue
+			}
+			wt := stepWorktreeIdentity(step)
+			if wt == "" || wt != stepWorktreeIdentity(other) {
+				continue
+			}
+			if stepIsReview(step) || stepIsReview(other) {
+				return false, fmt.Sprintf("同一 worktree %s 的审阅步骤与在飞步骤 %s 互斥（共享 outbox/候选阅读不得并发）", wt, other.ID)
 			}
 		}
 	}
@@ -265,6 +288,19 @@ func (e *Engine) canAdmit(st *RunState, step *Step) (bool, string) {
 	return true, ""
 }
 
+// stepIsReview 判断步骤是否审阅步骤；自动审阅同时携带 StepKindReview 与 TargetReview。
+func stepIsReview(s *Step) bool {
+	return s != nil && (s.Kind == StepKindReview || s.TargetReview)
+}
+
+// stepWorktreeIdentity 返回步骤实际运行的 worktree（优先 Worktree，缺失回退 Cwd）；空串表示未知。
+func stepWorktreeIdentity(s *Step) string {
+	if s == nil {
+		return ""
+	}
+	return firstNonEmpty(s.Worktree, s.Cwd)
+}
+
 func (e *Engine) storeTombstoneResolved(id string) bool {
 	// 检查该 store tombstone ID（格式 intentID 或 intentID:key）对应的步骤是否已证实停止且非 Abandoned
 	for _, st := range e.runs {
@@ -328,6 +364,9 @@ func (e *Engine) enqueueStep(st *RunState, step *Step) {
 	e.queue = append(e.queue, &queuedJob{RunID: st.ID, StepID: step.ID, Spec: step.StepSpec, Seq: e.seq})
 }
 
+// Deprecated: P7c 起自动审阅只走 dispatchAutoReviews → buildReviewPrompt → submitAutoShardReview（带
+// ShardID/ReviewRound 与真实 gate 收齐）；本旧 helper 保留仅为历史定义、生产路径不再调用（其非确定审阅者选择、
+// reviewer binding cwd 与非 gated 派审语义不安全）。
 func (e *Engine) enqueueReviewForPackage(st *RunState, pkg *PackageState) {
 	// 为打回包派独立 review 步骤（若已有该包 reviewer step 在跑则不重复）
 	for _, s := range st.Steps {
