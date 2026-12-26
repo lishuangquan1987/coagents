@@ -1,14 +1,14 @@
-# Coagents 实现计划交接进度说明（2026-12-26 上午 P6/P7a/P7b 完成后更新）
+# Coagents 实现计划交接进度说明（2026-12-26 下午 P7c 完成后更新）
 
-> 用户于 2026-12-25 上午曾要求停止并写交接（见 §5）；随后同一长期目标（goal id `goal-9580b567-fb91-4507-9288-dba002daa6de`）继续执行：Round 7 完成 P3，Round 8 完成 P4a/P4b（只读卡片、问题回答、放弃确认），Round 9 完成 P4c（人工放行 + 真实 Git 人工合并），Round 10 完成 P4d-1（review 卡 `retry` → `rework.retry` 直接重试打回），Round 11 完成 P4d-2（`manual.rework` 人工打回），Round 12 完成 P5（`coagents-cli run`/`sessions` 切真实 Engine），**Round 13 完成 P6 小切片（共享权限 parser）、P7 冻结设计、P7a（角色多成员/多实例团队配置：roles+workbench+M3 UI）与 P7b（analyst 计划→工作包 Engine 自动派发，opt-in AutoReview/单 shard/轮转/幂等）**；P7c（自动审阅/真实 Gate 提交）、P7d（每成员 worktree）、P7e（协作 E2E）与最终整体验证仍待做。所有子代理均已停止，无后台任务在写文件；文档提交后工作树应干净。
-> **当前权威状态在 §0 与 §12（Round 13，P4a–P4d、P5、P6 小切片、P7a/P7b 完成；P7c–e/最终整体验证待做）。** §1–§11 是更早轮次（P2/P3/P4a/P4b/P4c/P4d-1/P4d-2/P5）的历史记录；涉及 P4d-2 的旧“未做/未接线”描述以 §10 为准，涉及 CLI 的旧 LocalEngine 描述以 §11 为准，涉及 P7 的以 §12 与 `docs/superpowers/p7-collaboration-plan.md` 为准（`scan/probe/doctor` 仍为控制面；桌面默认仍 `LocalEngine`）。
+> 用户于 2026-12-25 上午曾要求停止并写交接（见 §5）；随后同一长期目标（goal id `goal-9580b567-fb91-4507-9288-dba002daa6de`）继续执行：Round 7 完成 P3，Round 8 完成 P4a/P4b，Round 9 完成 P4c，Round 10 完成 P4d-1，Round 11 完成 P4d-2，Round 12 完成 P5（`coagents-cli run`/`sessions` 切真实 Engine），Round 13 完成 P6 小切片（共享权限 parser）、P7 冻结设计、P7a（角色多成员/多实例团队配置）与 P7b（analyst 计划→工作包 Engine 自动派发），**Round 14 完成 P7c（自动审阅派发 + `reviewMeta` + 复用 `cmdSubmitReviewGated`/ReviewGate 的自动 gated 提交；含并发只读互斥、root 权威 spec Coverage、跨轮同字节 review 隔离/跨卷安全 quarantine）**；P7d（每成员 worktree）、P7e（协作 E2E）与最终整体验证仍待做。所有子代理均已停止，无后台任务在写文件；文档提交后工作树应干净。
+> **当前权威状态在 §0 与 §13（Round 14，P4a–P4d、P5、P6 小切片、P7a/P7b/P7c 完成；P7d/P7e/最终整体验证待做）。** §1–§12 是更早轮次的历史记录；涉及 P4d-2 以 §10 为准，CLI 以 §11 为准，P7a/P7b 以 §12 为准，**P7c 以 §13 为准**；P7 设计权威 `docs/superpowers/p7-collaboration-plan.md`（§4.6 已按 Round 14 实现经验补记于 §13.3/design §29）。`scan/probe/doctor` 仍为控制面；桌面默认仍 `LocalEngine`。
 
 ---
 
-## 0. 立即读这份「先做什么」（2026-12-26 上午，P6/P7a/P7b 完成后，当前权威）
+## 0. 立即读这份「先做什么」（2026-12-26 下午，P7c 完成后，当前权威）
 
-1. **仓库现场**：分支 `feat/coagents-plan`。Round 8 提交依次为 `6b87f47`（P4a UI）、`65ac233`（P4a Engine）、`df518fb`（P4a workbench）、`2105b36`（P4b Engine）、`885aebd`（P4b 客户端）、`44bff8f`/`e62a0eb`（P4 交接文档）；Round 9 提交为 `dd08197`（P4c Engine）、`d5d07ce`（P4c 客户端）、`844bb96`（P4c 交接文档）；Round 10 提交为 `104c21f`（P4d-1 Engine）、`9021b92`（P4d-1 客户端）、`788a017`（P4d-1 交接文档）；Round 11 提交为 `3d3f2c3`（P4d-2 Engine）、`702260a`（P4d-2 客户端）、`10d35e0`（P4d-2 交接文档）；Round 12 提交为 `1a050b7`（P5：CLI run/sessions 切 Engine，9 文件）、`8f47802`（P5 文档）；**Round 13 提交为 `c2733db`（P6：共享 permission parser）、`fd5c164`（P7 冻结设计 `docs/superpowers/p7-collaboration-plan.md`）、`736708b`（P7b：Engine 计划→工作包自动派发，4 文件 +2742）、`1b3f906`（P7a：角色多成员/多实例团队配置，12 文件 +3625/-13）**，再到本次交接/文档提交。Round 12/13 期间 push 多次因网络失败（连接 github.com:443 失败/连接中止），重试后成功；文档提交后请核对 `git rev-parse HEAD origin/feat/coagents-plan`，若 ahead 再 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String`（偶发网络失败重试；以 rev-parse 结果为准；§12.2 记录最终同步状态）。接手先 `git status --short --branch`、`git log --oneline -10` 确认。
-2. **先读**：本文件 **§12（Round 13 P6/P7a/P7b 详情、审核修复、验证、残余、P7c–e 入口）** → `docs/superpowers/p7-collaboration-plan.md`（P7 冻结设计，583 行）→ `docs/design.md` §28（本轮落地记录）→ P5 查 §11/design §27，P4d-2 的冻结契约查 §10.3/§10.4/design §26，P4d-1/P4c 查 §9/§8/design §25/§24，P4a/P4b 查 §7，P3 查 §6/`p3-runner-plan.md`。初始总计划 `docs/superpowers/plans/2026-12-23-implementation.md`。
+1. **仓库现场**：分支 `feat/coagents-plan`。Round 8 提交依次为 `6b87f47`（P4a UI）、`65ac233`（P4a Engine）、`df518fb`（P4a workbench）、`2105b36`（P4b Engine）、`885aebd`（P4b 客户端）、`44bff8f`/`e62a0eb`（P4 交接文档）；Round 9 提交为 `dd08197`（P4c Engine）、`d5d07ce`（P4c 客户端）、`844bb96`（P4c 交接文档）；Round 10 提交为 `104c21f`（P4d-1 Engine）、`9021b92`（P4d-1 客户端）、`788a017`（P4d-1 交接文档）；Round 11 提交为 `3d3f2c3`（P4d-2 Engine）、`702260a`（P4d-2 客户端）、`10d35e0`（P4d-2 交接文档）；Round 12 提交为 `1a050b7`（P5：CLI run/sessions 切 Engine，9 文件）、`8f47802`（P5 文档）；Round 13 提交为 `c2733db`（P6：共享 permission parser）、`fd5c164`（P7 冻结设计）、`736708b`（P7b：Engine 计划→工作包自动派发）、`1b3f906`（P7a：角色多成员/多实例团队配置）、`c1dc481`（Round 13 文档）；**Round 14 提交为 `eeb85ed`（P7c：自动审阅派发 + `reviewMeta` + 自动 gated 提交，5 文件 +3019/-33）**，再到本次交接/文档提交。Round 12–14 期间 push 多次因网络失败（连接 github.com:443 失败/连接中止），重试后成功；文档提交后请核对 `git rev-parse HEAD origin/feat/coagents-plan`，若 ahead 再 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String`（偶发网络失败重试；以 rev-parse 结果为准）。接手先 `git status --short --branch`、`git log --oneline -10` 确认。
+2. **先读**：本文件 **§13（Round 14 P7c：自动审阅派发/reviewMeta/gated 提交、四轮独立审核与修复、验证、残余、P7d/P7e 入口）** → `docs/design.md` §29（P7c 记录）/§28（Round 13 记录）→ `docs/superpowers/p7-collaboration-plan.md`（P7 冻结设计，§4.6/§5/§6/§7）→ Round 13 查 §12，P5 查 §11/design §27，P4d-2 查 §10.3/§10.4/design §26，P4d-1/P4c 查 §9/§8，P4a/P4b 查 §7，P3 查 §6/`p3-runner-plan.md`。初始总计划 `docs/superpowers/plans/2026-12-23-implementation.md`。
 3. **环境命令前缀（PowerShell 每次必设）**：
    ```powershell
    $env:GOTOOLCHAIN='local'; $env:CGO_ENABLED='0'; $env:GOPROXY='off'
@@ -16,11 +16,11 @@
    - push 用 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String` 并核对 `git rev-parse HEAD origin/feat/coagents-plan`（PowerShell 会把 stderr 进度显示成 RemoteException；偶发网络失败重试）。
    - 源码编辑只用 `edit`/`apply_patch`/`write`，禁止用 PowerShell 编辑源文件（编码会坏中文）；子代理一律不做 git 写操作，主控精确 `git add <具体文件>`（禁止 `git add -A`）。共享任务写集要拆开，避免同文件并发改。
 4. **当前产品状态（别误以为已上线）**：
-   - **已完成 P1a/P1b/P2a/P3a–P3d、P4a/P4b/P4c/P4d-1/P4d-2、P5、P6 小切片、P7a/P7b**：Engine 持久化事实、workbench 控制面 + 命令桥、M3 会话列表/详情、driverboot、StopFacts 回流、绑定预检、runlock、`OpenEngineApp`、`-backend engine` opt-in；**P4a 只读卡片**；**P4b 问题回答/放弃确认**；**P4c 人工复核放行 + 真实 Git 人工合并**；**P4d-1 review 卡 `retry` 直接重试打回**；**P4d-2 `manual.rework` 人工打回**；**P5 `coagents-cli run`/`sessions` 切真实 Engine**；**P6 小切片：`driverboot.ParsePermissionModes` 统一桌面/CLI 权限 env parser（`c2733db`）**；**P7 冻结设计（`fd5c164`，`docs/superpowers/p7-collaboration-plan.md`）**；**P7a 角色多成员/多实例团队配置（`1b3f906`）**：`roles.RestoreWorkspaceDefault`、workbench `set-role-members`/`restore-role-default`、M3 内联角色团队卡片/草稿/恢复；仅内置 analyst/coder/reviewer 可编辑，LocalEngine/自定义角色只读；保留生效模板 prompt/owns/sandbox/schema，校验可用实例/模型/整组 `ResolveBindings` 预检零副作用，只影响新会话不碰冻结会话；默认成员按 `FrozenRules.Roles` 声明序，重启恢复会话/草稿的 Dir 视为已打开工作区；**P7b analyst 计划→工作包 Engine 自动派发（`736708b`）**：仅只读无包 analyst Done 步骤有权威 `plan.json` artifacts 时，SHA 校验并 `IndexSpecACs` 取非空 KnownACs、冻结 coder/reviewer 轮转、严格包 ID/AC/owns 大小写折叠重叠/全序依赖链校验、权威 handoff 写入、`registerPackages`（`AutoReview=true` + 每包单只读 `ReviewShards`）、确定性审计 event/feed、needs-human 屏障/自有拒绝原因归属/幂等/回滚。细节见 §7–§12 与 `p7-collaboration-plan.md`。
-   - **默认后端仍是 LocalEngine**（桌面 `-backend local`）；`-backend engine` 仍 opt-in。**P7a/P7b 只在 `-backend engine`（workbench/Engine）生效**；`coagents-cli run`/`sessions` 已切真实 Engine（P5），`scan/probe/doctor` 仍控制面（LocalEngine/discovery）。P6 仅共享 parser；`SessionService`/`RecoveryService` 弃用审计见 §12.4；**默认后端切换仍 defer**（P7c–e/真实驱动/全量验证完成前不切）。`CmdManualRework`/`ManualReworkPayload`/`CardActionRework`/`PendingManualRework` 已实现；`workbench.SubmitCardCommand` 白名单仍为 `questions.answer`/`stop.abandon`/`manual.approve`/`package.merge`/`rework.retry`/`manual.rework`（`set-role-members`/`restore-role-default` 是 `Backend.Submit` 的局部模板命令，不进卡片白名单）；`package.publish` 仍是旧“状态确认”语义（不做 Git 合并）。M3 步骤详情 retry/rework 仍 disabled。**P7 验收缺口（关键）：P7c 未做——自动审阅 step 派发、reviewMeta 解析、自动 gated submit 未接线，所以 P7b 自动派发包写完后停在 `AwaitingReview`（无 enabled merge 卡、无假通过）；P7d 未做——仍共享 worktree（写者提交在用户当前工作树/分支，自动 plan 强制全序 depends 链**串行**，不是每成员 worktree 并行/隔离）；P7e 真实 Engine/git/fake Agent 的 analyst→多 coder→多 reviewer→人工 merge 端到端闭环未验。默认角色仍必须只读（写角色仍被真实拒绝、`coagents-cli run -role coder` 仍拒）；无自动 analyst 终验、无同包多 reviewer 分片、无 work=auto 生产入口。**
+   - **已完成 P1a/P1b/P2a/P3a–P3d、P4a/P4b/P4c/P4d-1/P4d-2、P5、P6 小切片、P7a/P7b/P7c**：Engine 持久化事实、workbench 控制面 + 命令桥、M3 会话列表/详情、driverboot、StopFacts 回流、绑定预检、runlock、`OpenEngineApp`、`-backend engine` opt-in；**P4a 只读卡片**；**P4b 问题回答/放弃确认**；**P4c 人工复核放行 + 真实 Git 人工合并**；**P4d-1 review 卡 `retry` 直接重试打回**；**P4d-2 `manual.rework` 人工打回**；**P5 `coagents-cli run`/`sessions` 切真实 Engine**；**P6 小切片：`driverboot.ParsePermissionModes` 统一桌面/CLI 权限 env parser（`c2733db`）**；**P7 冻结设计（`fd5c164`，`docs/superpowers/p7-collaboration-plan.md`）**；**P7a 角色多成员/多实例团队配置（`1b3f906`）**：`roles.RestoreWorkspaceDefault`、workbench `set-role-members`/`restore-role-default`、M3 内联角色团队卡片/草稿/恢复；仅内置 analyst/coder/reviewer 可编辑，LocalEngine/自定义角色只读；保留生效模板 prompt/owns/sandbox/schema，校验可用实例/模型/整组 `ResolveBindings` 预检零副作用，只影响新会话不碰冻结会话；默认成员按 `FrozenRules.Roles` 声明序，重启恢复会话/草稿的 Dir 视为已打开工作区；**P7b analyst 计划→工作包 Engine 自动派发（`736708b`）**：仅只读无包 analyst Done 步骤有权威 `plan.json` artifacts 时，SHA 校验并 `IndexSpecACs` 取非空 KnownACs、冻结 coder/reviewer 轮转、严格包 ID/AC/owns 大小写折叠重叠/全序依赖链校验、权威 handoff 写入、`registerPackages`（`AutoReview=true` + 每包单只读 `ReviewShards`）、确定性审计 event/feed、needs-human 屏障/自有拒绝原因归属/幂等/回滚；**P7c 自动审阅派发 + `reviewMeta` + 自动 gated 提交（`eeb85ed`）**：写者 `WriteWritten` 完成后为 AutoReview 包派确定性只读 review step（Cwd=候选写者 worktree、ShardID/ReviewRound=CodeVersion、reviewer RolePrompt/Schema/空写 ActionPlan），review 完成只经 `reviewMeta{files,coveredAcs,toolchain}` + 真实 `IndexSpecACs(root spec)` Coverage → `ShardMeta` → `cmdSubmitReviewGated`/ReviewGate 收齐（不替 reviewer 补声明、不进 legacy `applyReview`）；缺/错/无效 meta、缺/损 root spec、stale round、WriteNone/Unknown 均 fail-closed needs-human；pass→ReviewPassed/ApprovedSHA/ReviewCandidateSHA/Pending*→enabled merge 卡；自动 fail→rework→新 ReviewRound→复审；同 worktree review 与在飞步骤互斥；自动 review 启动前跨卷安全隔离上一轮 reviewer `review.json`（同字节重写可重现、本轮不写绝不复用旧 pass）；launch 失败归约 pkg NeedsHuman。细节见 §7–§13、design §28/§29 与 `p7-collaboration-plan.md`。
+   - **默认后端仍是 LocalEngine**（桌面 `-backend local`）；`-backend engine` 仍 opt-in。**P7a/P7b/P7c 只在 `-backend engine`（workbench/Engine）生效**；`coagents-cli run`/`sessions` 已切真实 Engine（P5），`scan/probe/doctor` 仍控制面（LocalEngine/discovery）。P6 仅共享 parser；`SessionService`/`RecoveryService` 弃用审计见 §12.4；**默认后端切换仍 defer**（P7d/P7e/真实驱动/全量验证完成前不切）。`CmdManualRework`/`ManualReworkPayload`/`CardActionRework`/`PendingManualRework` 已实现；`workbench.SubmitCardCommand` 白名单仍为 `questions.answer`/`stop.abandon`/`manual.approve`/`package.merge`/`rework.retry`/`manual.rework`（`set-role-members`/`restore-role-default` 是 `Backend.Submit` 的局部模板命令，不进卡片白名单）；`package.publish` 仍是旧“状态确认”语义（不做 Git 合并）。M3 步骤详情 retry/rework 仍 disabled。**P7 验收缺口（关键）：P7c 已做（自动审阅派发/reviewMeta/自动 gated 提交/pass→pending→merge 卡 enabled 已在 Engine 真测试验证）；P7d 未做——仍共享 worktree（写者提交在用户当前工作树/分支，自动 plan 强制全序 depends 链**串行**，不是每成员 worktree 并行/隔离）；P7e 真实 Engine/git/fake Agent 的 analyst→多 coder→多 reviewer→人工 `package.merge` 跨包端到端闭环未验（P7c 只有 Engine 级分段：plan 派发→自动 review→gated pass→pending/merge 卡，无 M3 全链路 E2E）。另：`coagents-cli run` 与 P7 自动派发的等待语义未调整——P7c 后 run 可能在包已审待人工合并（无在飞步骤）时被 CLI `run.finish` 报 completed（协作未合并）；P7e 需决定/明确提示未合并状态。默认角色仍必须只读（写角色仍被真实拒绝、`coagents-cli run -role coder` 仍拒）；无自动 analyst 终验、无同包多 reviewer 并发（P7b 每包单 shard 轮转；多 shard 仅测试构造串行）、无 work=auto 生产入口。**
    - **真实产品门仍 BLOCKED**：P3e 未执行/未授权真实模型/真窗/安装；本地测试只证明接线/拒绝/不伪造，不是实机 PASS。`m1.real-entry`/`m1.real-window`/`m1.real-install`/`m3.real-window` 仍 BLOCKED，不得填 PASS。
-5. **下一步：P7c → P7d → P7e → 最终整体验证**（P7 冻结设计见 `docs/superpowers/p7-collaboration-plan.md` §4.6/§5/§6/§7；Round 13 详情见 §12）：
-   - **P7c（必须，下一步第一优先：自动审阅派发 + gated 提交）**：新增 `dispatchAutoReviews(st,pkg)`（仅 `pkg.AutoReview && AwaitingReview && 写者 StepDone 且 WriteState==WriteWritten && !ReviewPassed && len(ReviewShards)>0`；每轮 `ReviewRound=pkg.CodeVersion` 去重；review StepSpec：Kind=Review、ShardID=spec.ShardID、ReviewRound=CodeVersion、Member=spec.Member（冻结只读 reviewer）、Cwd/Worktree=候选写者 worktree（`packageCandidateWriter`）、空写 ActionPlan+role outbox、FrozenRulesDigest、由 fillRoleStepSpec 给 reviewer RolePrompt/Schema；同批 loop 内建/入队，写者 Done/rework Done 路径调用；WriteNone/Unknown→needs-human 不审；旧 `AutoReview=false` 包完全不派、旧测试零改动；弃用旧 `enqueueReviewForPackage`）；`StepKindReview` 自动分支不调用 legacy `applyReview`（有 shards 会 needs-human），改 `submitAutoShardReview`：从 reviewer outbox review.json 的额外顶层 `reviewMeta{files[],coveredAcs[],toolchain}` 只做客观映射（Engine 不替 reviewer 补声明；从权威 spec.md IndexSpecACs 生成 Coverage SourceRef/SpanDigest；缺/错/未全覆盖→needs-human），计算候选=writer HEAD，调用既有 `cmdSubmitReviewGated`（ReviewGate 收齐→Approved→ReviewCandidateSHA/ApprovedSHA/ReviewPassed→`publishPassedPackage`→manual `registerManualGatedPassPending`→merge 卡 enabled）；reviewer 为空/未产出 reviewMeta/超时→needs-human 不假通过；自动 rework 完成→新 CodeVersion→再派新 review（不派 review 的自激）；重启部分 shard 仍 Unknown/人工接管。设计 §4.6。
+5. **下一步：P7d → P7e → 最终整体验证**（P7c 已在 Round 14 完成，详见 §13；P7 冻结设计见 `docs/superpowers/p7-collaboration-plan.md` §4.6/§5/§6/§7；Round 13 详情见 §12。以下 P7c 条目保留为历史实现说明，下一步从 P7d 开始）：
+   - **P7c（已完成 `eeb85ed`，历史实现说明；最终语义/审核修复见 §13.3，勿按本段初始方案重做）**：新增 `dispatchAutoReviews(st,pkg)`（仅 `pkg.AutoReview && AwaitingReview && 写者 StepDone 且 WriteState==WriteWritten && !ReviewPassed && len(ReviewShards)>0`；每轮 `ReviewRound=pkg.CodeVersion` 去重；review StepSpec：Kind=Review、ShardID=spec.ShardID、ReviewRound=CodeVersion、Member=spec.Member（冻结只读 reviewer）、Cwd/Worktree=候选写者 worktree（`packageCandidateWriter`）、空写 ActionPlan+role outbox、FrozenRulesDigest、由 fillRoleStepSpec 给 reviewer RolePrompt/Schema；同批 loop 内建/入队，写者 Done/rework Done 路径调用；WriteNone/Unknown→needs-human 不审；旧 `AutoReview=false` 包完全不派、旧测试零改动；弃用旧 `enqueueReviewForPackage`）；`StepKindReview` 自动分支不调用 legacy `applyReview`（有 shards 会 needs-human），改 `submitAutoShardReview`：从 reviewer outbox review.json 的额外顶层 `reviewMeta{files[],coveredAcs[],toolchain}` 只做客观映射（Engine 不替 reviewer 补声明；从权威 spec.md IndexSpecACs 生成 Coverage SourceRef/SpanDigest；缺/错/未全覆盖→needs-human），计算候选=writer HEAD，调用既有 `cmdSubmitReviewGated`（ReviewGate 收齐→Approved→ReviewCandidateSHA/ApprovedSHA/ReviewPassed→`publishPassedPackage`→manual `registerManualGatedPassPending`→merge 卡 enabled）；reviewer 为空/未产出 reviewMeta/超时→needs-human 不假通过；自动 rework 完成→新 CodeVersion→再派新 review（不派 review 的自激）；重启部分 shard 仍 Unknown/人工接管。设计 §4.6。
    - **P7d（强烈建议，并行/隔离分水岭）**：在 plan 校验/分配后 `registerPackages` 前用 `worktree.NewManager/CreateMemberWorktreeAt` 为每个写成员建每成员 worktree/branch（`Worktrees[pkgID]` 传入，`st.BaseOID`），失败原子清理/不删既有；同成员多包需 depends 链，不同成员独立包可并行；review Cwd=候选写者 worktree；`main` 工作树/HEAD 不被写者触碰；保留 `canColdStart` 保守 needs-human 限制（不偷偷放宽 cwd）；补真实测试（每成员 worktree/main 不变/独立包 AuditDiff 干净/同成员无依赖拒绝/失败回滚/冷启动限制）。设计 §5 C3/C2。若暂不做 P7d，必须继续强制全序依赖链并在文案/验收中写“串行共享工作树，非并行/隔离”。
    - **P7e（必须）**：真实 Engine/git + fake Agent 的协作闭环 E2E：打开工作区→P7a 配置多成员/多实例→analyst 写 spec/plan→P7b 自动派发（多 coder 轮转、多 reviewer 轮转单 shard）→P7c 自动审阅/gated pass/pending→M3 `package.merge` 真实 Git 合并入 mission→依赖包放行→第二包合并；覆盖 review fail→自动 rework→复审 pass、缺 reviewMeta 不通过、旧 P4c/P4d/P4d-1/旧自动合并测试回归；文档（design §29/HANDOFF）。另需评估 `coagents-cli run` 与 P7 自动派发的交互：**当前 P7b 让 CLI run 的 analyst 也可能自动派包；P7c 未做时包停在 AwaitingReview 而 run 无在飞/无 pending 问题，CLI 可能 `run.finish` 并报 completed（但工作包未审未合并）**——P7c 及 P7e 需决定 CLI 等待/结果语义（或明确限定/在输出声明未合并），不能把“run completed”误当协作完成。**不要把 P7a/P7b 完成误当验收目标完成。**
    - **最终整体验证**（Round 11–13 未跑项）：全仓 `go test ./...`、全量 `go vet ./...`、三端交叉 build、acceptance-check/`-tags=coagents_acceptance` vet、cmd 测试、真窗/真模型/安装（未授权则如实 BLOCKED）；P7c/d/e 完成后需重跑 engine 全包（P7b 改 delivery/state，Round 13 未跑 engine 全包）、workbench 全包（P7a 改 workbench/ui）、UI 全包；P4d/P5 残余与 P7 观察项见 §12.4。
@@ -33,8 +33,8 @@
    - **Engine**：新增 `CardActionRetry="retry"`；review 卡是唯一 retry 宿主，发出条件在审阅证据/真实 gate 之外增加 `RetryableRework || PendingRework!=nil`；无审阅证据时 verdict unknown、Gate.Known=false/无 Shards，不声称通过/收齐。每张 review 卡唯一非危险 `{Action:"retry", Label:"重试打回", CommandKind:"rework.retry", Enabled, Reason, Dangerous:false}`。`retryReworkClaim` 顺序：pkg nil → st nil → run gate（`st.Finished`/`st.NeedsHuman`）→ Published/Done → `PendingRework!=nil` → `!RetryableRework` → package gate（仅 `pkg.Status==PkgPending` 且 `!pkg.ReviewPassed`，**PendingDigest/PendingCandidateSHA/PendingManualOnly 不参与**）→ frozenMember/锁 → 额度（`ReworkRounds>=MaxRounds`，无 MaxRounds=0 豁免）→ enabled。**不要重新加 pending 字段闸门**：ManualOnly pending 后到 blocker 时合法恢复路径是自动 rework WriteNone 后 retry；旧 pending 在 blocker/`PkgPending` 下不可 merge/approve，retry 产出新 HEAD 时 `invalidateReviewCandidateForNewHead` 清 pending。handler 保留旧 `!RetryableRework||PendingRework!=nil` plain error 缓存失败分支，之后、状态变更之前调用同一 run/package gate；命中 `ErrBadCommand/Status rejected` 不缓存、零副作用；成员锁/额度仍只在 claim 禁用，直接 API 仍 startReworkAttempt 失败→needs-human→feed→cached failure。`cmdRetryRework` 严格要求非空精确 `Command.RunID`（`e.runs[cmd.RunID]`，无 active 回退），payload.RunID 可选但非空须相等，PackageID 非空存在；malformed/错绑定 `ErrBadCommand`/`ErrNotFound`/`ErrCandidateMismatch` 不缓存。
    - **客户端**：workbench `SubmitCardCommand` 白名单新增 `rework.retry`（P4d-1 时点保留 P4b/P4c 四 kind、manual.rework/retry/rework 仍 `ErrCommandNotWired`；P4d-2 已另加 manual.rework 危险动作，见 §10，retry/rework 作为动作名仍不支持）；`cardCommandUsesCachedFailureRetry` 仅 `manual.approve/package.merge` false，answer/abandon/rework.retry true（同 ID 成功由 ledger Duplicate 幂等；旧 Submit 白名单不扩）。UI 常量 `m3CardActionRetry="retry"`、`m3CardCommandKindReworkRetry="rework.retry"`，payload 精确 2 键 `{"runId":card.RunID,"packageId":card.PackageID}`；actionID `m3CardActionID("rework.retry", RunID, CardID, PackageID)`；`CardAction(cardID,"retry")` 重读最新 View、校验 review/Enabled/kind/RunID/PackageID/活动会话/sink，**非危险直接同步发送**（不建 pendingConfirm、不问 ReviewedDiff/Reason、不设 CardSubmitting），成功条件 `err==nil && (Accepted||Duplicate)` 只清 Notice、不本地改卡/Retryable/不写 feed/不清无关确认；失败 Notice 真实错误；危险动作异步提交在飞（`CardSubmitting!=nil`）时 retry 被顶层 guard 拒绝并 Notice「正在提交…」；渲染仅 review→retry，始终非危险、disabled 显示真实/通用原因，Enabled 缺绑定不渲染可点；P4d-1 时点 manual.rework 不渲染不执行；**P4d-2 已另加 `rework` 动作/白名单/危险确认（见 §10），不得复用 retry 直发路径。**
 8. **P4c 行为/约定（仍适用；详见 §8.3/§8.4 全文；P4d-2 的 pending/失效/卡片扩展见 §10）**：`package.merge` 严格 RunID + `Confirmed`/非空 Actor + work=manual + `PendingDigest`/`PendingCandidateSHA` 精确匹配 + pending 文件/摘要/归属/规则一致；按真实 Git 祖先/审计/parents-tree 对账；当前 known gate failed/blocked 或 durable `LastIssues` blocker 恒阻断（连同 durable blocker 优先于任何新 known 状态）；`MissionDir/BaseOID/Repo/MissionRef` mission 上下文缺失/不可用 → 不登记 pending、merge 禁用/拒绝；成功才 `PkgPublished`+MergeCommit+mode=manual 事件/feed+释放 closedSteps 写域；冲突/未决/无法证明 → needs-human 保留 pending/现场；manual-only 严格保持 `ReviewPassed=false`、`ApprovedSHA` 空、feed 不称审查通过；同 ID ledger 幂等、已发布且证明成立新 ID 幂等返回不重复 merge。`manual.approve` 仅 work=manual、状态 Reviewing/NeedsHuman、候选==ReviewCandidateSHA、ReviewPassed=false、gate 非完整通过、无 blocker/durable blocker、上下文可用；`ReviewedDiff+Confirmed+Reason+Actor`；仅登记 `ManualOnly=true` pending/`PkgAwaitingAcceptance`/人工证据 `CountedAsAutoPass=false`，不 merge、不改 ReviewGate 自动统计。**approval 与 merge 卡同包互斥**（有 merge 卡即不发 approval；P4d-2 起 approval/merge 各可多一个 rework 动作，见 §10）；`work=auto` 无人工动作。客户端：approve/merge 动作均先进入危险确认（approve 必勾 ReviewedDiff+原因；merge 需原因）；payload 精确 6 键（approve 含 reviewedDiff/confirmed/reason/actor；merge 含 expectedDigest/confirmed/reason/actor；不含 runId）；稳定 actionID 覆盖全部授权绑定；确认时重读最新卡并重核 RunID/PackageID/Candidate/ExpectedDigest/Enabled/Publish/StepID/输入变化；成功清确认不本地改状态，失败保留。**默认 `ConfirmCardAction`（mygo 默认层）对 approve/merge（P4d-2 起也含 rework）走 `ConfirmCardActionAsync` 非渲染 goroutine + `M3View.CardSubmitting`**（等待文案按动作区分；同步 `ConfirmCardAction` 留给测试/直接调用；answer/abandon 保持同步）；提交中重复/修改输入/取消被拒或被忽略，跨会话 epoch/token 隔离；`manual.approve`/`package.merge`/`manual.rework` 不做 workbench cached-failure 换 ID 重试（answer/abandon/rework.retry 保留）。P4b `questions.answer`/`stop.abandon` 全部语义不变（§7.3）。
-9. **验证基线**（Round 13 P6/P7a/P7b，详见 §12.2；Round 12 P5 见 §11.2；Round 11 Engine 全包 PASS 1050.321s 见 §10.2）：P6 `go test ./internal/driverboot ./cmd/coagents ./cmd/coagents-cli -count=1` PASS（提交后 `2.950s`/`0.515s`/`7.871s`；审核 `2.418s`/`0.530s`/`6.376s`），`TestParsePermissionModes` 22 子测+独立性测试；P7b 最终复审 `TestP7PlanDispatch` **PASS `237.479s`**（15 顶层/23 子测；实现者 `250.849s`），关键旧回归 PASS `67.786s`/`117.471s`，提交后 smoke `3.722s`、vet/build exit0；P7a `^TestP7Role` 最终 **PASS `34.338s`**（11 顶层/38 子测；审核员 `34.369s`），UI 全包 PASS `18.952s`/`20.799s`；workbench 全包：实现者 PASS `489.629s`，审核员一次 FAIL `354.359s` 仅旧 P4c `TestBackendP4cPackageMergeWarningsBecomeNotice` 的 Windows Git `R6016` 噪声、隔离 PASS `15.37s`；首轮审核员全包 FAIL `485.278s` 仅旧 P5 `TestRunEngineTurnDoesNotReportCompletedWhenFinishPersistenceFails` 的 Git 噪声、隔离 PASS `4.85s`、`^TestRunEngineTurn` 组 PASS `33.251s`；主控提交后首次 P7Role 出现 `TestP7RoleEditAfterRestartAcceptsRestoredSessionWorkspace` 在 `M3 OpenWorkspace` 的 Git 瞬时校验失败（报“非 Git 工作区”），隔离 PASS `2.16s`、`-count=3` PASS `15.695s`、安静完整 P7Role PASS `34.338s`；P7b 首轮审核也遇一次 `TestP7PlanDispatch.../reviewer_sandbox_is_not_read-only` 的 fixture `git worktree add exit status 0xffffffff` 噪声、隔离 PASS `5.13s`。Round 13（及旧轮未跑）**未跑**：`internal/engine` 全包（P7b 改 delivery/state 后尚未全包；Round 11 旧树 PASS `1050.321s`）、全仓 `go test ./...`、全量 `go vet ./...`、三端完整交叉 build、acceptance-check/tag vet、`cmd/coagents` 本轮复测（P6 改了 main.go；`go test ./cmd/coagents` 已随 P6 包级 PASS `0.515s`）、真窗/真模型/安装（未授权 BLOCKED）、`-race`（CGO=0）。不要声称未跑项 PASS；Windows 噪声按隔离复跑如实记录、未改断言。
-10. 旧 §0（Round 7/P3、Round 8 交接、Round 9 P4c、Round 10 P4d-1、Round 11 P4d-2、Round 12 P5）已由本节替换；§1–§11 是更早历史（§8 P4c、§9 P4d-1、§10 P4d-2、§11 P5），**§12 是 Round 13 P6/P7a/P7b 详细交接（当前权威）**。
+9. **验证基线（Round 14 P7c 为当前，详见 §13.2；Round 13 P6/P7a/P7b 数字保留在 §12.2 与 design §28，为历史；Round 12 P5 见 §11.2；Round 11 Engine 全包旧树 PASS 1050.321s 见 §10.2）**：**Round 14 P7c**：审核员 `^TestP7AutoReview` **20 顶层/30 子测 PASS `277.200s`**（实现者 `241.243s`；I-4 定向 `37.099s`），`^TestP7PlanDispatch` **PASS `218.421s`**（实现者 `189.404s`），重点旧回归 **PASS `69.001s`/`108.675s`/`226.624s`**，审核员 overlay 7 探针 **PASS `54.439s`**（含真实 C:/E: 跨卷直测+全链路）；主控提交后（`eeb85ed`）I-4 定向 smoke **PASS `30.382s`**、`go vet ./internal/engine`/`go build ./...`/`git diff --check` exit0、push 成功 origin 已同步。**Round 14 未跑（不得声称 PASS）**：`internal/engine` 全包（P7b/P7c 改 delivery/scheduler 后当前树未全包；Round 11 旧树 `1050.321s` 不代表当前）、全仓 `go test ./...`、全量 `go vet ./...`、三端完整交叉 build、acceptance-check/tag vet、真窗/真模型/安装（未授权 BLOCKED）、`-race`（CGO=0）；P7d/P7e 尚未实现。**以下为 Round 13 历史数字**（Round 13 P6/P7a/P7b，详见 §12.2；Round 12 P5 见 §11.2；Round 11 Engine 全包 PASS 1050.321s 见 §10.2）：P6 `go test ./internal/driverboot ./cmd/coagents ./cmd/coagents-cli -count=1` PASS（提交后 `2.950s`/`0.515s`/`7.871s`；审核 `2.418s`/`0.530s`/`6.376s`），`TestParsePermissionModes` 22 子测+独立性测试；P7b 最终复审 `TestP7PlanDispatch` **PASS `237.479s`**（15 顶层/23 子测；实现者 `250.849s`），关键旧回归 PASS `67.786s`/`117.471s`，提交后 smoke `3.722s`、vet/build exit0；P7a `^TestP7Role` 最终 **PASS `34.338s`**（11 顶层/38 子测；审核员 `34.369s`），UI 全包 PASS `18.952s`/`20.799s`；workbench 全包：实现者 PASS `489.629s`，审核员一次 FAIL `354.359s` 仅旧 P4c `TestBackendP4cPackageMergeWarningsBecomeNotice` 的 Windows Git `R6016` 噪声、隔离 PASS `15.37s`；首轮审核员全包 FAIL `485.278s` 仅旧 P5 `TestRunEngineTurnDoesNotReportCompletedWhenFinishPersistenceFails` 的 Git 噪声、隔离 PASS `4.85s`、`^TestRunEngineTurn` 组 PASS `33.251s`；主控提交后首次 P7Role 出现 `TestP7RoleEditAfterRestartAcceptsRestoredSessionWorkspace` 在 `M3 OpenWorkspace` 的 Git 瞬时校验失败（报“非 Git 工作区”），隔离 PASS `2.16s`、`-count=3` PASS `15.695s`、安静完整 P7Role PASS `34.338s`；P7b 首轮审核也遇一次 `TestP7PlanDispatch.../reviewer_sandbox_is_not_read-only` 的 fixture `git worktree add exit status 0xffffffff` 噪声、隔离 PASS `5.13s`。Round 13（及旧轮未跑）**未跑**：`internal/engine` 全包（P7b 改 delivery/state 后尚未全包；Round 11 旧树 PASS `1050.321s`）、全仓 `go test ./...`、全量 `go vet ./...`、三端完整交叉 build、acceptance-check/tag vet、`cmd/coagents` 本轮复测（P6 改了 main.go；`go test ./cmd/coagents` 已随 P6 包级 PASS `0.515s`）、真窗/真模型/安装（未授权 BLOCKED）、`-race`（CGO=0）。不要声称未跑项 PASS；Windows 噪声按隔离复跑如实记录、未改断言。
+10. 旧 §0（Round 7/P3、Round 8 交接、Round 9 P4c、Round 10 P4d-1、Round 11 P4d-2、Round 12 P5）已由本节替换；§1–§11 是更早历史（§8 P4c、§9 P4d-1、§10 P4d-2、§11 P5），**§13 是 Round 14 P7c 详细交接（当前权威）；§12 是 Round 13 P6/P7a/P7b 历史交接**。
 
 ---
 
@@ -63,7 +63,7 @@
 
 ---
 
-## 2. 历史状态（2026-12-24 上午接手后更新；历史记录，最新见 §0/§12；原 2.1–2.4 的未提交现场已全部落地提交）
+## 2. 历史状态（2026-12-24 上午接手后更新；历史记录，最新见 §0/§13；原 2.1–2.4 的未提交现场已全部落地提交）
 
 ### 2.1 已完成并推送的新提交（在 98f0b45 之后的 789a3ed/e3642e8 基础上）
 
@@ -164,16 +164,18 @@
 
 ---
 
-## 3. 接续顺序（2026-12-26 上午，P6/P7a/P7b 完成后更新）
+## 3. 接续顺序（Round 14 P7c 完成后更新；P7c 条目为历史，下一步 P7d）
+
+> **Round 14 更新（当前入口）**：P7c 已完成并提交/推送为 `eeb85ed`（自动审阅派发 + `reviewMeta` + 自动 gated 提交；四轮独立审核修复 I-1~I-4）；当前 HEAD 为 `eeb85ed` 加本次文档提交。**下一步：P7d（每成员 worktree/隔离并行）→ P7e（真实协作 E2E + CLI 未合并语义）→ 最终整体验证**；详见 §13.5 与 `docs/superpowers/p7-collaboration-plan.md` §5 C3/§6/§7。下面第 2 条的 P7c 为 Round 13 历史方案（其中「当前 P7c 未做」等措辞过时，以 §13.3 为准）；P7a/P7b/P4/P5 冻结契约不变。
 
 1. **先确认现场**：`git status --short --branch` 应 clean；核对 `git rev-parse HEAD origin/feat/coagents-plan`（Round 13 实现提交 `c2733db`/`fd5c164`/`736708b`/`1b3f906`；push 多次网络失败后重试；文档提交后若 ahead 重试 `cmd /c "git push origin feat/coagents-plan" 2>&1 | Out-String`）。`git log --oneline -10` 应见 Round 12 的 `1a050b7`/`8f47802` 与 Round 13 的 4 个提交及本次文档提交。先跑 `go vet ./...`、`go build ./...` 作为起始基线（Round 13 只做 scoped vet/build 与包级测试；全仓/engine 全包/交叉/acceptance 未跑，见 §12.2）。
 2. **下一步顺序：P7c（自动审阅/gated 提交）→ P7d（每成员 worktree）→ P7e（协作 E2E）→ 最终整体验证**（P7 冻结设计见 `docs/superpowers/p7-collaboration-plan.md`；Round 13 详见 §12）：
-   - **P7c（下一步第一优先）**：按设计 §4.6 新增 `dispatchAutoReviews`（`AutoReview && AwaitingReview && WriteWritten && !ReviewPassed && len(ReviewShards)>0`，按 `ReviewRound=pkg.CodeVersion` 去重，review StepSpec：Kind=Review/ShardID/ReviewRound/Member=spec.Member 只读 reviewer/Cwd=候选写者 worktree/空写 ActionPlan+role outbox/Schema=review；写者 Done/rework Done 后调用；WriteNone/Unknown→needs-human；旧 AutoReview=false 包不派、旧测试零改动）；`StepKindReview` 自动分支改走 `submitAutoShardReview`（从 reviewer outbox `review.json` 额外顶层 `reviewMeta{files[],coveredAcs[],toolchain}` 客观映射、IndexSpecACs 生成 Coverage，不替 reviewer 补声明；缺/错/未覆盖→needs-human；算候选=writer HEAD；复用 `cmdSubmitReviewGated` 收齐→Approved→pending→merge 卡）。**不做 P7c 前自动派发包永远停在 AwaitingReview，无 enabled merge 卡。**
-   - **P7d（强烈建议；并行/隔离分水岭）**：按设计 §5 C3 在 plan 校验/分配后、registerPackages 前为写成员建每成员 worktree/branch 并传 `Worktrees[pkgID]`（st.BaseOID、失败原子清理、不删既有）；同成员多包需依赖链，不同成员独立包可并行；review Cwd=候选写者 worktree；main 工作树/HEAD 不被触碰；保留 `canColdStart` 保守 needs-human。未做 P7d 时必须继续强制全序依赖链并将文案限定为“串行共享工作树，非并行/隔离”。
+   - **P7c（已在 Round 14 完成 `eeb85ed`；以下为 Round 13 历史方案，最终语义/审核修复见 §13.3）**：按设计 §4.6 新增 `dispatchAutoReviews`（`AutoReview && AwaitingReview && WriteWritten && !ReviewPassed && len(ReviewShards)>0`，按 `ReviewRound=pkg.CodeVersion` 去重，review StepSpec：Kind=Review/ShardID/ReviewRound/Member=spec.Member 只读 reviewer/Cwd=候选写者 worktree/空写 ActionPlan+role outbox/Schema=review；写者 Done/rework Done 后调用；WriteNone/Unknown→needs-human；旧 AutoReview=false 包不派、旧测试零改动）；`StepKindReview` 自动分支改走 `submitAutoShardReview`（从 reviewer outbox `review.json` 额外顶层 `reviewMeta{files[],coveredAcs[],toolchain}` 客观映射、IndexSpecACs 生成 Coverage，不替 reviewer 补声明；缺/错/未覆盖→needs-human；算候选=writer HEAD；复用 `cmdSubmitReviewGated` 收齐→Approved→pending→merge 卡）。**不做 P7c 前自动派发包永远停在 AwaitingReview，无 enabled merge 卡。**
+   - **P7d（下一步第一优先；并行/隔离分水岭）**：按设计 §5 C3 在 plan 校验/分配后、registerPackages 前为写成员建每成员 worktree/branch 并传 `Worktrees[pkgID]`（st.BaseOID、失败原子清理、不删既有）；同成员多包需依赖链，不同成员独立包可并行；review Cwd=候选写者 worktree；main 工作树/HEAD 不被触碰；保留 `canColdStart` 保守 needs-human。未做 P7d 时必须继续强制全序依赖链并将文案限定为“串行共享工作树，非并行/隔离”。P7c 后自动审阅仍需候选写者 worktree；P7d 改每成员 worktree 时 review 的共享 worktree 互斥/isolation 逻辑需一并复核。
    - **P7e（必须）**：真实 Engine/git + fake Agent E2E：P7a 配置多成员/多实例→analyst 写 spec/plan→P7b 自动派发（多 coder 轮转、多 reviewer 单 shard 轮转）→P7c 自动审阅/gated pass/pending→M3 `package.merge` 真实合并→依赖包放行→第二包合并；覆盖 review fail→自动 rework→复审 pass、缺 reviewMeta 不通过、旧 P4/P4自动合并回归。并评估/修正 **P7b 使 CLI run 的 analyst 也可能自动派包** 的交互：P7c 前包停在 AwaitingReview 而 run 无在飞/无 pending 问题时 CLI 可能 finish 报 completed（工作包未审未合并）；P7c/P7e 需定 CLI 等待/结果语义或明确声明未合并，不能把 run completed 当协作完成。
    - P5（§11.3）、P7a/P7b（§12.3、设计）、P4d-2（§10.3）、P4d-1/P4c（§9/§8）冻结契约必须保持；**不要重新加 Pending* 挡 retry；不要削弱 pending/停证/StepKindResume/ReviewGate/写域判据；不要为自动审阅伪造 reviewer 声明或加 legacy/no-shard 合并旁路；不要回退 CLI 的 completed 磁盘确认/finish 安全/只读 sessions。**
 3. **Round 13 已知非阻塞项（详见 §12.4；P5 见 §11.4；P4/P3 旧项见 §10.4/§9.4/§8.4/§7.4）**：P7c/P7d/P7e 未做（自动审阅/gated submit、每成员 worktree、协作 E2E）；P7b 自动派发对所有 Engine 路径（含 CLI run/桌面）生效且 P7c 前包停在 AwaitingReview 的 CLI 语义风险；P7b 自动 plan 在共享 worktree 强制全序依赖链（串行非并行，写者提交在用户工作树/分支）；P7a boot==nil 跳过绑定预检（legacy/嵌入，生产恒 boot≠nil，文档已记）；P7a 自定义角色只读展示；P7a 真实 mygo 窗/信号保持未验；P7b persist 失败仍 `_ = e.persistRun` 既有窗口、handoff 写后失败 root 可能残留（不冒认）；大小写折叠为保守策略（case-sensitive FS 也拒仅大小写不同包 ID/owns）；P7 后 engine 全包/workbench 全包/UI 全包最终树复跑待做；Windows 高负载偶发 Git 噪声/等待超时如实记录（隔离复跑 PASS）。
-4. **最终整体验证**（Round 11–13 未跑项，接手后按改动补跑）：
+4. **最终整体验证**（Round 11–14 未跑项，接手后按改动补跑；Round 14 清单见 §13.2）：
    - `go test ./... -count=1` 全仓；`go vet ./...`；`CGO_ENABLED=0` 三端（windows/darwin/linux）交叉 `go build ./cmd/coagents ./cmd/coagents-cli`；`-tags=coagents_acceptance` 三端 vet `./internal/acceptance ./scripts/acceptance-check`。
    - `go run ./scripts/acceptance-check -stage m1|m2|m3 -os windows` 须仍如实非零 `BLOCKED`（最近已知 JSON exitCode 1/2/1）；核对 `docs/acceptance/{m1,m2,m3}.md` 无预填 PASS。真窗/真模型/安装未授权，仍 BLOCKED。
 5. **产品门 BLOCKED 的真实原因（不可伪造）**：用户未授权真实模型调用、未授权开真桌面窗口、未授权联网安装第三方桥接；本机 PATH 只有 `dsh`（`0.3.0-rc.4`，未跑过真实模型校准证书，状态 `pending-driver`），`claude`/`codex`/`reasonix` 不在 PATH。因此 `m1.real-entry`、`m1.real-window`、`m1.real-install`、`m3.real-window` 客观保持 **BLOCKED**，本地测试绿只证明接线/拒绝/不伪造，不是实机 PASS。
@@ -187,7 +189,7 @@
 
 ---
 
-## 5. Round 6 详细交接（2026-12-25 上午，P2a；历史，最新见 §0/§12）
+## 5. Round 6 详细交接（2026-12-25 上午，P2a；历史，最新见 §0/§13）
 
 ### 5.1 本轮提交、文件与审核
 
@@ -266,7 +268,7 @@
 
 ---
 
-## 6. Round 7 详细交接（2026-12-25 中午，P3 完成；历史记录，最新见 §0/§12）
+## 6. Round 7 详细交接（2026-12-25 中午，P3 完成；历史记录，最新见 §0/§13）
 
 ### 6.1 本轮提交、文件与审核
 
@@ -337,7 +339,7 @@
 
 ---
 
-## 7. Round 8 详细交接（2026-12-25 傍晚，P4a/P4b 完成；历史记录，最新见 §0/§12）
+## 7. Round 8 详细交接（2026-12-25 傍晚，P4a/P4b 完成；历史记录，最新见 §0/§13）
 
 ### 7.1 本轮提交、文件与审核
 
@@ -435,7 +437,7 @@
 
 ---
 
-## 8. Round 9 详细交接（2026-12-25 晚，P4c 完成；历史记录；最新见 §0/§12）
+## 8. Round 9 详细交接（2026-12-25 晚，P4c 完成；历史记录；最新见 §0/§13）
 
 ### 8.1 本轮提交、文件与审核
 
@@ -527,7 +529,7 @@
 
 ---
 
-## 9. Round 10 详细交接（2026-12-26 凌晨，P4d-1 完成；历史记录；最新见 §0/§12）
+## 9. Round 10 详细交接（2026-12-26 凌晨，P4d-1 完成；历史记录；最新见 §0/§13）
 
 ### 9.1 本轮提交、文件与审核
 
@@ -589,7 +591,7 @@
 
 ---
 
-## 10. Round 11 详细交接（2026-12-26 凌晨，P4d-2 完成；历史记录；最新状态以 §0/§12 为准）
+## 10. Round 11 详细交接（2026-12-26 凌晨，P4d-2 完成；历史记录；最新状态以 §0/§13 为准）
 
 ### 10.1 本轮提交、文件与审核
 
@@ -654,7 +656,7 @@
 
 ---
 
-## 11. Round 12 详细交接（2026-12-26 早晨，P5 完成；历史记录；最新状态以 §0/§12 为准）
+## 11. Round 12 详细交接（2026-12-26 早晨，P5 完成；历史记录；最新状态以 §0/§13 为准）
 
 ### 11.1 本轮提交、文件与审核
 
@@ -746,7 +748,7 @@
 
 ---
 
-## 12. Round 13 详细交接（2026-12-26 上午，P6 小切片 + P7 设计 + P7a/P7b 完成；当前权威）
+## 12. Round 13 详细交接（2026-12-26 上午，P6 小切片 + P7 设计 + P7a/P7b 完成；历史记录；最新状态以 §0/§13 为准）
 
 ### 12.1 本轮提交、文件与审核
 
@@ -839,3 +841,88 @@
 - **P7d**：按设计 §5 C3 实现每成员 worktree（Engine plan 派发时创建/Worktrees map/审阅 Cwd/主树不动/失败清理/同成员依赖链/冷启动保守）；若暂不做，保持 §12.4 第 3 条文案不夸大。
 - **P7e**：E2E + 文档（design §29/HANDOFF §13）；处理 CLI run 与自动派发/人工合并的语义（§12.4 第 2 条）；然后最终整体验证：全仓 `go test ./... -count=1`、`go vet ./...`、三端交叉 build、acceptance-check/`-tags=coagents_acceptance`、真窗/真模型/安装（未授权如实 BLOCKED）、engine/workbench/UI 全包安静重跑；`-race` 不可用（CGO=0）不得声称。
 - 长期目标保持 **active** 直到本地可做计划全部完成并评估验收；当前 P7c–e 未完成，**不要现在标 goal complete**。
+
+---
+
+## 13. Round 14 详细交接（2026-12-26 下午，P7c 完成；当前权威）
+
+### 13.1 本轮提交、文件与审核
+
+- **提交 `eeb85ed`**「feat: automate package review dispatch and gated submission」（5 文件 **+3019/-33**；基础 `c1dc481`）；已 push，`origin/feat/coagents-plan == HEAD == eeb85ed`（12:32 核对）。本轮仅 `internal/engine/**` 改动，无其它包变更。
+- 文件：
+  - 新 `internal/engine/p7_auto_review.go`（598 行）：自动审阅派发、review prompt、`reviewMeta` 解析、权威 root spec 的真实 span Coverage 映射、候选 HEAD 核验、自动 gated 提交、fail-closed/feed、quarantine/launch 失败归约。
+  - 新 `internal/engine/p7_auto_review_test.go`（2212 行）：**20 个顶层测试**（顶层名称见 §13.2；含 30 子测），全部真实 Engine/git/store/fake runner + 真实写者 commit，覆盖 I-1~I-4。
+  - 改 `internal/engine/delivery.go`（+55/-…）：`finishStep` default（initial/continue/resume/cold-start）写者完成分支与 `StepKindRework` Done 分支在 `CodeVersion++`/invalidate 后调用 `dispatchAutoReviews(st,pkg,writer)`；`StepKindReview` 分支 `if pkg.AutoReview` 走 `submitAutoShardReview`/`failAutoReview`（绝不进 legacy `applyReview`）；`AutoReview=false` 旧逻辑原样保留。`launchStep` 在复制 handoff 后、before outbox snapshot 前调用 `quarantineAutoReviewOutbox`。
+  - 改 `internal/engine/scheduler.go`（+39/-…）：`canAdmit` 新增同 worktree 审阅与在飞步骤互斥（第 1b 条）；通用 launch 失败分支调用 `recordAutoReviewLaunchFailure`；旧 `enqueueReviewForPackage` 仅加 Deprecated 注释（逻辑未改、生产零调用）。
+  - 改 `internal/engine/p7_plan_dispatch_test.go`（+131/-17）：**经独立审核确认可接受的最小适配**——`p7DispatchRunner` 增可选 review 配置（未配置 review 仍返回错误，保留原守门）；因自动审阅合法行为，CreatesPackages/Idempotent/ReviewerRotation 中“无 review step/3→4 步/AwaitingReview”期望替换为“恰好 1 个 WP-1 review step 精确绑定（ID/Member/ShardID/ReviewRound/Round/Done）+ WP-1 PkgPassed/PendingDigest/ReviewPassed、依赖包仍 queued 无 review”的更强正断言；等待顺序调整后其余 AC/owns/shard 深拷贝/轮转/幂等/handoff/事件/feed 断言原样保留；Rejects 仅 retry 成功子测补配置，Defers/CoderRoundRobin 仅补配置未改断言；**未改任何旧 auto_merge/cards/e2e/manual 测试，未削弱原断言**。
+  - **未改** `publication.go`/`review.go`/`gate.go`/`state.go`：gate/gated 收集/独立只读 reviewer/审计 base/clean/AC coverage/ReviewGate 判据零改动；无 legacy 合并旁路。
+- 审核流程（AGENTS：自审→独立审核→修复→定向复审）：task-39 实现（`impl-p7b-plan-dispatch`）/ task-40 独立只读审核（`review-p7c-auto-review`，新上下文，overlay 探针仅在 TEMP）。四轮：
+  1. **首轮不通过：I-1/I-2/I-3 三个 Important**（均为 fail-closed 方向误拒/证据不一致/竞态，无假通过/gate 绕过）：
+     - I-1 自动 review 与其它只读步骤并发时，共享 worktree 的 foreign-outbox 归因把对方合法 outbox 写入算到 reviewer 头上 → 误判越权 needs-human 并锁 reviewer（审核员真实 Engine 探针：analyst 只读 continue 写自己 outbox 与 review 并行 → review wrong-member-outbox；render 当前 workbench 守卫暂挡但 Engine 公共 `step.submit`/`session.continue` 无守卫，多 shard 同批 review 必现）。
+     - I-2 Coverage 的 `IndexSpecACs` 取“最新 analyst spec artifact”，不是派发时 root/worktree 的权威 spec → 续聊改写/删 AC 后 SpanDigest 与 reviewer 所读不一致或误拒（审核员两个真实 manual.rework 探针）。
+     - I-3 同一 reviewer 后续轮写出**字节完全相同**的 `review.json` 时 collector 因“未变化”跳过 → ArtifactRecord 缺失 → raw 空 → 误报“自动审阅者未产出 review.json”（reviewer 通常只写 outbox；`StepResult.ReviewRaw` 多数不填）。
+  2. 修复后**定向复审：I-1/I-2/I-3 关闭**，但发现 **I-4**：quarantine 用 `os.Rename` 把旧 `review.json` 从 worktree 移到数据根 runDir；默认 Windows 数据根在 C: 而用户仓库常在 D:/E: → 跨卷 rename 失败，第二轮及以后自动审阅无法启动（真实 C:/E: 全链路探针；同时暴露 launch 失败 pkg 停在 Reviewing 的不一致）。
+  3. 修 I-4 后**定向复审通过**：I-1/I-2/I-3/I-4 全关闭，无新阻塞/新缺陷；审核员真实 C:/E: 跨卷直测+全链路 PASS；P7b 测试适配仍判可接受、未削弱原断言。
+- 主控在提交前做范围自审（`delivery.go`/`scheduler.go` diff、P7b 测试 diff 统计、gofmt、`git diff --check`），精确 `git add` 5 文件后提交；提交后（`eeb85ed`）重跑 I-4 定向 smoke **PASS 30.382s**、`go vet ./internal/engine`/`go build ./...`/`git diff --check` exit0，push 一次成功。
+
+### 13.2 本轮实际验证记录（Go 1.27.3，`CGO_ENABLED=0`，`GOTOOLCHAIN=local`，`GOPROXY=off`）
+
+| 验证 | 结果 |
+| --- | --- |
+| `go test ./internal/engine -run '^TestP7AutoReview' -count=1 -v -timeout 1500s` | 审核员最终 **PASS `277.200s`**（**20 顶层/30 子测**）；实现者最终 `241.243s`；修复迭代中间值 `254.052s`/`226.069s`；首轮（11 顶层/18 子）`84.901s`；实现者首轮 `115.395s` |
+| I-4 新测定向（CrossVolumeQuarantineFallback 6 子 + LaunchFailureMarksPackageNeedsHuman + LaunchFailureScopeOnlyAutoReviewReviewStep + QuarantineOnlyAutoReviewReviewSteps） | 审核员 **PASS `37.099s`**；实现者 `32.147s` |
+| `^TestP7PlanDispatch -count=1 -timeout 1500s` | 审核员 **PASS `218.421s`**（复审轮）；实现者 `189.404s`/`155.252s`；I-4 后未再重跑（dispatch/P7b 代码未动） |
+| 重点旧回归（最终） | 审核员 **PASS `69.001s`**：ManualReworkLaunchFailureAndPersistFailure、ManualReworkQueuedResumeLaunchFailureAbortsAndRecovers、ManualReworkWaitsForSettledScopesAndDoesNotConsumeAutoRound、ManualReworkCancelsInFlightWriterViaEngineBeforeStartingResume、M2FrozenParallelPackagesReviewAndRework、OneWriterPerDomainAndMemberParallelAcrossMembers、EngineHardeningReadOnlyContinueCanBeCancelled。前轮另有审核员 `108.675s`（只读并发/调度/人工打回/AutoMerge 重建 gate）与 `226.624s`（AutoMerge×4/ManualWork×2/Cards×3/ManualRework 等）、实现者 `112.641s`、`44.570s`（I-4 后实现者）。更早首轮审核员 `327.511s`（M2Frozen/AutoMerge/ManualWork）与 `363.048s`（ManualRework/CardsQuestion） |
+| 审核员 overlay 探针 | **PASS `54.439s`**（7 个，含真实 C:/E: 跨卷直测与跨卷全链路、同字节/不写语义、并发互斥/root coverage 复测）；I-4 前跨卷探针曾 FAIL 以定位 I-4 |
+| `go vet ./internal/engine`、`go build ./...`、改动 5 文件 `gofmt -l`、`git diff --check` | 审核员/实现者/主控均 exit0 或空输出（最终代码） |
+| 提交后 smoke（`eeb85ed`） | I-4 定向 4 测试 **PASS `30.382s`**；vet/build/diffcheck exit0；`git rev-parse HEAD origin/feat/coagents-plan` 相等 |
+
+- 顶层新测试（20）：`DispatchedOnlyForWrittenAutoReviewPackage`（WriteWritten/WriteNone/WriteUnknown）、`ShardedPackageNeverCallsLegacyApplyReview`、`GatePassRegistersManualPendingAndMergeCard`、`MissingOrInvalidMetaNeverPasses`（8 子）、`FailureRoundTripsReworkAndNewReview`、`RotationAcrossPackages`、`DispatchValidatesShardReviewer`（5 负例）、`LegacyPackagesUnchanged`（AutoReview=false 有/无 shard）、`ShardMetaMapsRealSpecSpans`、`StaleRoundNeverSubmits`、`FailurePreservesUnrelatedRunNeedsHuman`、`MutuallyExcludesConcurrentAnalystContinue`（I-1a）、`MultiShardReviewsRunSerially`（I-1b）、`CoverageUsesDispatchAuthorityRootSpec`（I-2a/b）、`AuthorityRootSpecMissingOrCorruptFailsClosed`（I-2c）、`IdenticalReviewJSONRecollectedPerRound`（I-3a/b）、`QuarantineOnlyAutoReviewReviewSteps`（I-3c+同名后缀）、`CrossVolumeQuarantineFallback`（I-4 6 子）、`LaunchFailureMarksPackageNeedsHuman`、`LaunchFailureScopeOnlyAutoReviewReviewStep`。
+- **未跑（不得声称 PASS）**：`internal/engine` 全包（P7b/P7c 改了 delivery/scheduler，当前树尚未全包；Round 11 旧树 `1050.321s` 不代表当前）、全仓 `go test ./...`、全量 `go vet ./...`、三端完整交叉 build、acceptance-check/`-tags=coagents_acceptance`、真窗/真模型/安装（未授权 BLOCKED）、`-race`（CGO=0）、P7d/P7e（未实现）、`AutoReview+work=auto` 实测。
+- Windows Git 噪声如实记录：实现者 I-3a 首跑遇 `git [rev-parse HEAD]: exit status 1 (error launching git:)`，未改断言，随后父测/定向/全组干净通过；首跑 I-2 drop 子测失败是测试判定误用 `strings.Contains("AC-1")` 匹配说明文字，修为按 `IndexSpecACs` 实际 span 判断后通过（非生产问题）。最终轮审核员/实现者均无噪声失败。
+
+### 13.3 本轮实现语义（写 P7d/P7e 或后续清理必须知道）
+
+**自动审阅派发**（`p7_auto_review.go` `dispatchAutoReviews(st,pkg,writer *Step)`）：
+- 调用点仅两处：`finishStep` default 分支写者完成（initial/continue/resume/cold-start；已置 `AwaitingReview`/`CodeVersion++`/invalidate 旧候选）与 `StepKindRework` Done（已 `CodeVersion++`/invalidate）；无 scheduler 全局扫描。
+- guard：`pkg.AutoReview`；`!pkg.ReviewPassed && pkg.Status==AwaitingReview`；去重遍历 `StepOrder` 同包 `Kind==StepKindReview && ReviewRound==pkg.CodeVersion` 任一状态即整批返回（同轮不重复派）。
+- 任何不满足经 `failAutoReview`：`pkg.Status=PkgNeedsHuman`、`pkg.Reason`/`pkg.AutoBlockedReason` 真原因、`st.NeedsHuman=true`、system feed（cause=`auto-review`）；多包无关 needs-human 原因保留（调用前 run 已有其它原因则失败后恢复；本包原因仍在 pkg 字段）。检查：`len(ReviewShards)>0` → writer 非 nil/本包/非只读 → `Status==StepDone` → `WriteState==WriteWritten` → 冻结 session 存在 → `validateShardACCoverage(pkg)` → `packageCandidateWriter(st,pkg)` worktree 非空。WriteNone/Unknown 原因 `自动审阅未派发：写者写入未证实(WriteState=none|unknown)`。**逐 shard 全量校验后才统一创建**（失败零部分派）。
+- 每个 shard 校验：ShardID 非空且唯一、Sandbox 空或 read-only、Member 非空、冻结 binding+role 存在、`!role.Disabled`、`role.RoleID=="reviewer"`、role sandbox read-only、binding MemberID/role.Member 自洽、step ID 不冲突。step ID=`review-<pkgID>-v<CodeVersion>-<ShardID>`。
+- 创建 StepSpec：`Cwd/Worktree=packageCandidateWriter(st,pkg)`（候选写者 worktree）；`MemberID=shard.Member`、`RoleID=reviewer`；AgentID/Driver/Entry/EntryVersion/BackendSessionID 取自成员 binding；`Kind=StepKindReview`、`Origin=originForSession`、`Prompt=buildReviewPrompt(...)`、`ReadOnly=true`、`TargetReview=true`、`Owns=copy(pkg.Owns)`、`ActionPlan{ID:"ap-"+stepID, MemberID:member, WriteKeys:{Complete:true, Keys:nil}}`、`FrozenRulesDigest=sess.RulesDigest`、`ShardID`、`ReviewRound=CodeVersion`、`Round=CodeVersion`；`fillRoleStepSpec` 填 reviewer RolePrompt/Schema/OutboxOwns。入 `st.Steps/StepOrder` 后 `enqueueStep`（既有 `scheduleAfterChange` defer 启动）；`pkg.Status=PkgReviewing`、`ActiveStepID=最后创建的 review step`、`Reason=已自动派发只读审阅，等待审阅结果`；不创建 rework/merge、不直接 launch、不调 `enqueueReviewForPackage`。多 shard 整批入队后按调度串行（见互斥）。
+- prompt：真实 pkg ID/Goal/Owns/ACs、shard.RequiredAC、RunID、`.coagents/handoff/spec.md|plan.json`（engine 会复制进 worktree）、候选=当前 worktree HEAD、只读约束、唯一可写 `.coagents/outbox/<member>/review.json`（真实 OutboxOwns/角色）、review schema 与额外顶层 `reviewMeta`；示例 JSON 动态使用实际 `pkg.Owns[0]` 与 shard 全部 RequiredAC，toolchain 示例为 `<实际工具链/版本>`；明示 files 非空真实仓库相对文件、coveredAcs 必须覆盖本片全部 RequiredAC 且不得含未要求/未知 AC、toolchain 非空真实、缺/错/空/未覆盖→needs-human；不编造文件/工具链/测试/成员在线/模型/ShardMeta。
+
+**同 worktree 审阅互斥**（`scheduler.go` `canAdmit` 第 1b 条；I-1）：
+- 遍历全部 runs 的**在飞（仅 `StepRunning/StepCancelling`）**步骤；若 `stepWorktreeIdentity(step)==other` 且 `stepIsReview(step)||stepIsReview(other)` → 不准入；`stepWorktreeIdentity=firstNonEmpty(Worktree,Cwd)`，`stepIsReview=Kind==StepKindReview || TargetReview`。Reason=`同一 worktree <wt> 的审阅步骤与在飞步骤 <id> 互斥（共享 outbox/候选阅读不得并发）`。
+- 只判在飞：queued review 不挡其它步骤；多个 queued review 按既有 `scheduleAfterChange` 顺序逐个准入（同一时刻同 worktree 至多 1 个在飞）；非 review 写者原本互斥不变；非 review 只读并发旧行为不变；不改依赖/写域/读域/tombstone/成员锁/队列。多 shard 因此自然串行，防止 foreign-outbox 互相误归因，也不会队列互锁；P7f/未来 per-member worktree 下若多成员不同 worktree 可并发（identity 不同）。
+
+**review 完成**（`delivery.go` `finishStep` `StepKindReview` 分支）：
+- raw 取法沿用 `ReviewRaw/meta.ReviewRaw → outboxReviewIfPresent(meta.Artifacts) → ev.Final`；`if pkg.AutoReview`：raw 空 → `failAutoReview("自动审阅者未产出 review.json")`；非空 → `submitAutoShardReview`。**AutoReview 包的任何 review step 都绝不走 legacy `applyReview`**（含 ShardID 空/未知/stale ReviewRound/Member 不匹配 → fail-closed）；`AutoReview=false` 旧分支（raw 非空 `applyReview`、空 `feedReviewEmptyOutput`、有 shard 的旧 needs-human）原样。
+- `submitAutoShardReview(st,pkg,step,raw)` 顺序校验：raw 非空；`step.ShardID` 非空且 `step.ReviewRound==pkg.CodeVersion`（旧轮结果直接 needs-human `自动审阅结果与当前候选轮次不匹配…`，在 gate 前拦截）；shard 存在且 `spec.Member==step.MemberID`；`verdict.ValidateReview(raw)` 协议校验；`parseAutoReviewMeta`；`buildAutoReviewShardMeta`；候选写者 worktree 非空并 `gitRevParse(wt,"HEAD")` 得完整 40 位 OID（失败/非 OID→needs-human）。**不替 reviewer 补任何声明**。
+- `parseAutoReviewMeta`（仅顶层 `reviewMeta` JSON 对象）：缺/null/非对象/缺字段/空 `files`/空元素/空 `coveredAcs`/空元素/空白 `toolchain` → 错误（needs-human）；未知顶层字段容忍（主体由 `ValidateReview` 校验）。
+- Coverage：`verdict.IndexSpecACs` 的 spec bytes **只读权威 root**——`autoReviewSpecBytes(st)` 读 `st.HandoffDir/spec.md`（为空回退 `e.st.RunDir(st.ID)/handoff/spec.md`）；缺失→`缺少权威 spec.md（run handoff root 不可用）`；**绝不采用派发后 analyst 新 artifact**（I-2 修复；`latestAnalystArtifact` 不再参与 review）。每 `shard.RequiredAC` 必须在 root spec spans 存在；`coveredAcs` 仅允许 RequiredAC（未知/未要求→错误）且须全覆盖（缺→列出缺少 AC）；`Coverage` 每项 `{AC, SourceRef:"spec.md:<StartLine>-<EndLine>", SpanDigest:store.DigestBytes(span.Raw), Complete:true}`。
+- `ShardMeta`：`RequiredAC` 副本、`RequiredFiles=OwnedExact=reviewMeta.files`、`Toolchain=reviewMeta.toolchain`、`Dependencies/RequiredDomains` 显式空数组（非 nil）、`Source="review"`；RunID/Member/Artifact/Base/RuleDigest 留空由 `cmdSubmitReviewGated`/gate resolve。**`reviewMeta.files`/`toolchain` 仅 reviewer 自报 + 非空/TrimSpace 校验（不核文件存在/在 owns 内）：冻结弱防伪边界，非强证明**。
+- 构造 `ReviewSubmitPayload{RunID,PackageID,ReviewerMember:step.MemberID,ReviewRaw,CommitSHA:cand,ShardID:step.ShardID,ShardMeta:meta}` → 直接调用既有 `cmdSubmitReviewGated(st,pkg,step.MemberID,p)`（不复制/不弱化 gate：候选再核验、独立只读 reviewer、规则/审计/写域/clean/AC coverage/ReviewGate 收齐全保留）。
+- 结果：`gerr==nil`/feed 写错误 → 以 gated 状态为准：pass→`ReviewPassed/ApprovedSHA/ReviewCandidateSHA/PendingDigest/PendingCandidateSHA/PendingManualOnly=false`，manual 会登记 pending，merge 卡 `[merge,rework]` enabled（work=auto 复用既有 `publishPassedPackage`/自动合并路径，无旁路；未实测）；blocker→既有 `startReworkAttempt`（同成员/同 worktree/同 backend session、额度/锁/写域不变）；incomplete→保持 `Reviewing`。真实业务错误：若 pkg 尚未 needs-human 则置 NeedsHuman、Reason/AutoBlockedReason 真实错误（追加保留它因），`st.NeedsHuman=true`、`feedNeedsHumanUnlessExplained`；persist 由 finishStep 末尾既有 `persistRun`。
+
+**跨轮 review 隔离 / 跨卷安全 quarantine**（I-3+I-4）：
+- `quarantineAutoReviewOutbox(st,step,workDir)` 在 `launchStep` 中 `copyAuthorityToWorktree` 之后、`snapshotOutbox`(before) 之前调用；仅 `step.Kind==StepKindReview && pkg.AutoReview`；把 `workDir/.coagents/outbox/<step.MemberID>/review.json` 移至 `e.st.RunDir(runID)/outbox-quarantine/<safe(pkgID)>/<safe(stepID)>/review.json`（重名 `review-2.json`… 后缀，不覆盖审计；只增不 GC）。legacy AutoReview=false review step、非 review 步骤不移动（幂等）。
+- `moveAutoReviewOutboxFile(src,dst)`：先尝试 `os.Rename`；**任何 rename 错误**（Windows 跨盘/EXDEV 等）→ `os.ReadFile(src)` → `writeFileAtomic(dst,data)`（runDir 内原子写）→ 回读 dst `bytes.Equal` 校验 → **通过后才 `os.Remove(src)`**；写失败/回读失败/字节不符→尽力清半成品 dst、保留 src、返回错误；删源失败→保留 src 与已验证 dst、返回错误；任何 fallback 失败沿 quarantine→launchStep fail-closed。源删成功才丢源；不跳过 quarantine。
+- 语义：before 快照不含旧 key → reviewer 本轮重写**相同字节**仍被 collector 收集（Artifacts 含 review.json、SHA 匹配）；本轮不写→无产物→raw 空→“自动审阅者未产出 review.json” fail-closed，**绝不回读旧 review.json/复用上轮 pass**。
+- test-only 可替换变量（生产默认原函数）：`autoReviewQuarantineRename=os.Rename`、`autoReviewQuarantineWriteFile=writeFileAtomic`、`autoReviewQuarantineRemoveSource=os.Remove`（当前测试无 `t.Parallel`；并行测试下不可用）。
+- **launch 失败归约**：`recordAutoReviewLaunchFailure(st,step,reason)` 仅 `step.Kind==KindReview && pkg.AutoReview && reason!=""` → `pkg.Status=PkgNeedsHuman`、`pkg.Reason=reason`、`pkg.AutoBlockedReason=reason`；不改 `st.NeedsHuman/st.Reason`、step 字段、`pkg.ActiveStepID`；`scheduler.go` 通用 launch 失败分支在置 step NeedsHuman+run NeedsHuman 后调用；manual resume 特支/legacy/非 review 不误伤。
+
+### 13.4 已知限制、残余与待办（非阻塞，下一轮/最终需记录）
+
+1. **reviewMeta 弱防伪**：`files`/`toolchain` 为 reviewer 自报，仅非空/TrimSpace/非空元素；不校验文件存在、是否在 owns、真实工具链；按设计 §4.6.4/§7.6 的既定“自报+客观映射”边界，不能当强审阅证明。
+2. **P7d 未做**：仍共享 worktree（写者提交在用户当前工作树/分支；自动 plan 强制全序 depends 链**串行**，非并行/每成员隔离；未提交脏树/用户并行编辑风险）；`canColdStart` 在 per-member worktree 下会保守 needs-human；无 P7d per-member worktree/branch/Worktrees map；P7c 互斥以 worktree identity 为键，P7d 改每成员 worktree 后需复核审阅/隔离/写者路径与 quarantine 位置。
+3. **P7e 未做 / 未验**：无真实 Engine/git+fake Agent 的 analyst→多 coder→多 reviewer→M3 `package.merge` 跨包端到端闭环（P7c 仅 Engine 级分段：plan 派发→自动 review→gated pass→pending/merge 卡，无 M3 全链路）；无自动 analyst 终验；无同包多 reviewer 并发（生产每包 1 shard、reviewer 包间轮转；多 shard 仅测试在 writer 完成前追加 shard 验证串行）；无 `work=auto` 生产入口/`AutoReview+work=auto` 自动合并实测（复用既有 gate 完整才 publish/merge 路径，无旁路）。
+4. **CLI run 交互风险**：P7b/P7c 对所有 Engine 路径含 `coagents-cli run` 生效；P7c 后 run 可能在包已审待人工合并（无在飞/无 blocked）时被 CLI `run.finish` 报 completed（协作未合并）；P7e 需处理/明确提示未合并状态，不能把 run completed 当协作完成；`coagents-cli run -role coder` 仍拒。
+5. **残余**：quarantine 审计目录只增不 GC；root spec digest 未固化到 PackageState（Engine 公共命令不再更新 root，但派发后外部直接篡改 root 无漂移检测；worktree 每次 launch 从 root 重拷）；重启/部分 shard 不自动重放（Gate 内存丢失→Unknown/人工）；无效 meta/无产物不自动重派（自动 fail→既有 rework 路径除外）；persist 失败未注入（沿用 finishStep `_ = persistRun` 窗口）；MaxRounds 用尽未另加自动测试；P7c 互斥设计性降低同 worktree 并发（非所有队列排列穷举）；P7b 边界（全序链、大小写折叠、prompt 真实白名单、`boot==nil` 跳过整组预检等）不变；测试夹具 `p7cCommitWriter` 加入 `spec.Kind/spec.ID` 仅修 fake writer 人工 resume 同内容不产生新提交，生产未改；P6 默认切换仍 defer（默认后端仍 `LocalEngine`）。
+6. **未跑**：`internal/engine` 全包（当前树未跑；Round 11 旧树 PASS 1050.321s 不代表当前）、全仓 `go test ./...`、全量 `go vet ./...`、三端完整交叉 build、acceptance-check/`-tags=coagents_acceptance`、真窗/真模型/安装（未授权 BLOCKED）、`-race`（CGO=0）；最终整体验证需安静环境补跑 engine/workbench/UI 全包等。
+
+### 13.5 下一步 P7d/P7e 入口与建议（Round 15 起）
+
+- 先读 `docs/superpowers/p7-collaboration-plan.md` §5 C3（每成员 worktree）、§6（合并/终验/最小闭环）、§7 P7d/P7e、§8 验收、§9 红线；再读 §13.3 与 `internal/engine/{p7_auto_review.go,p7_plan_dispatch.go,scheduler.go,delivery.go,publication.go}`、`internal/worktree`、`internal/workbench` 的 M3 `package.merge`/merge 卡路径。
+- **P7d（下一步第一优先）**：在 plan 校验/分配后、`registerPackages` 前用 `worktree.NewManager/CreateMemberWorktreeAt` 为每个写成员建 per-member worktree/branch（`Worktrees[pkgID]`、`st.BaseOID`）；失败原子清理、不删既有；同成员多包 depends 链（需串行）、不同成员独立包可并行；`main` 工作树/HEAD 不被写者触碰；review `Cwd=候选写者 worktree`；保留 `canColdStart` 保守 needs-human；补真实测试（每成员 worktree main 不变/独立包 AuditDiff 干净/同成员无依赖拒绝/失败回滚/冷启动限制；并复核 P7c review 互斥与 quarantine 在每成员 worktree 下仍正确）。
+- **P7e（必须）**：真实 Engine/git+fake Agent 的协作 E2E：P7a 配置多成员/多实例→analyst 写 spec/plan→P7b 自动派发（多 coder 轮转、多 reviewer 单 shard 轮转）→P7c 自动审阅/gated pass/pending→M3 `package.merge` 真实 Git 合并入 mission→依赖包放行→第二包合并；覆盖 review fail→自动 rework→复审 pass、缺/无效 reviewMeta 不通过、同字节续轮/不写、跨卷 quarantine、旧 P4c/P4d/P4d-1/旧自动合并回归；处理/评估 `coagents-cli run` 等待语义（未合并 pending 不能误报协作完成）与 `AutoReview+work=auto`；文档更新 design §29/HANDOFF §13/§14。
+- **最终整体验证**：全仓 `go test ./... -count=1`、`go vet ./...`、三端 `CGO_ENABLED=0` 交叉 build、acceptance-check/`-tags=coagents_acceptance`、engine/workbench/UI 全包安静重跑、真窗/真模型/安装（未授权如实 BLOCKED，不填 PASS）；`-race` 不可用（CGO=0）如实记录。长期目标保持 **active** 直到本地可做计划全部完成并评估验收；**P7d/P7e/最终验证未完成前不要标 goal complete**。
