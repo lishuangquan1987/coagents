@@ -1173,3 +1173,12 @@
 - **局限（诚实边界）**：`p7eRunner` 是进程内脚本 fake `engine.RunnerFunc`（真实写 spec/plan/outbox、真实 `git add/commit`、脚本 pass reviewMeta），**不经过 AgentRunner/ScopeAdmitGate 工具级 Admit 门，不调用真实 DSH 自动提交（`autoCommitDSHWriterChanges`）/真实 CLI/模型**；本测证明真实 Backend/M3/Engine/worktree/publication/git merge 链路 + 同成员共享 worktree 的 cand1 审计基点/merge parents，**不替代真实模型/真窗/真实 DSH E2E**。
 - **范围/残余**：本轮仅测试新增，无生产代码；未重跑全 workbench/全 engine/全仓（Round 23 全包结果见 §15.16；Round 22 全仓见 §15.15）；真实模型 fail→rework→pass/同成员第二包/Dsh 自动提交端到端仍未跑；真实模型/真窗/多 vendor/安装门仍 BLOCKED，goal 未完成。
 - **提交/推送**：代码提交 `b9aa954`；本节文档随后提交推送，`HEAD==origin` 以最终 rev-parse 为准。
+
+### 15.19 Round 26 补记：最终树 `fc131c4` 的 engine/workbench 全包复跑与推送恢复
+
+- **推送恢复**：Round 25 积压的 `b9aa954`（同成员 P7 测试）与 `fc131c4`（文档+§15.17 格式修复）已成功推送（`d3d7019..fc131c4`，当时 `HEAD==origin==fc131c4`）。
+- **engine 全包（最终树 `fc131c4`）**：`go test ./internal/engine -count=1 -timeout 2400s` → **PASS `ok coagents/internal/engine 1935.682s`**（干净通过；日志 `%TEMP%\round26-engine-full.log`）。这是对 `d255a45`（Round 23 别名感知）→`be9ad53`（Round 24 路径前置短路）→`b9aa954`（仅 workbench 测试）最终树的 engine 全包证据，取代 §15.16 中 d255a45 那次含 R6016 噪声失败的记录。
+- **workbench 全包（最终树 `fc131c4`）**：`go test ./internal/workbench -count=1 -timeout 1800s` → 540.137s，唯一 FAIL `TestP7RoleNewSessionInheritsResolvedInstanceOnlyWhenStillRegistered`（`roles_config_test.go:1300` `open-workspace: workbench: 非 Git 工作区：…\006（请先在该目录手动运行 git init…）`，fixture 临时目录 git init 未生效的环境瞬时噪声）；该测隔离复跑 **PASS 4.507s**。其余 workbench 测试（含新 `TestBackendP7SameMemberDependentPackagesMergeThroughM3`）本次全 PASS。Round 23 在 `d255a45` 上 workbench 整包曾干净 **PASS 590.893s**；最终树新增的 `b9aa954` 仅测试（新测独立 PASS 39.69s、审核员 3/3 PASS），`be9ad53` 为等价短路（审核员穷举 7225+5525 例一致）；故最终树 workbench 仅有 1 次环境瞬时失败、隔离 PASS，未再整包重跑求全绿（如实记录）。
+- **本轮未重跑**：全仓 `go test ./...`（Round 22 在 `358a606` 全过；后续仅 engine/workbench 文件改动，非 engine/workbench 包未受影响）、三端 build/acceptance-tag vet（Round 22 全过，后续改动仅 engine/workbench 内部 Go 代码+测试，未改 cmd/跨端文件；`go vet ./internal/engine`/`./internal/workbench`、gofmt、diff-check 在各轮已过）、`-race`（CGO=0 不可用）。
+- **残余/门禁不变**：真实模型 fail→rework→pass / 同成员第二包真实 DSH 端到端 / 真实别名重复 `-data-dir` 端到端仍未跑；真实模型/真窗 `m3.real-window`（PID 17316 仍响应、CUA 未重试、`package.merge` 未点击）/多 vendor `m1.real-entry`/`m1.real-install` 仍 BLOCKED；`acceptance-check` m1/m2/m3 仍 BLOCKED；goal 未完成，保持 active。
+- **提交/推送**：本轮仅文档；提交后 push，`HEAD==origin` 以最终 rev-parse 为准。

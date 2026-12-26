@@ -928,4 +928,14 @@ runs/<run-id>/
 
 ---
 
+## 39. Round 26 最终树（`fc131c4`）全包复跑与推送恢复
+
+- **推送**：Round 25 积压的 `b9aa954`/`fc131c4` 已成功推送（当时 `HEAD==origin==fc131c4`）；Round 25 文档已修正 §15.17 行首 `+` 格式问题。
+- **engine 全包**：`go test ./internal/engine -count=1 -timeout 2400s` → **PASS 1935.682s**（干净通过，日志 `%TEMP%\round26-engine-full.log`），覆盖最终树的别名感知身份（`d255a45`）、路径前置短路（`be9ad53`）与既有全部 engine 测试；取代 §36 中 `d255a45` 那次含 R6016 噪声失败的记录。
+- **workbench 全包**：`go test ./internal/workbench -count=1 -timeout 1800s` → 540.137s，唯一 FAIL `TestP7RoleNewSessionInheritsResolvedInstanceOnlyWhenStillRegistered`（fixture 临时目录 `git init` 未生效的 `非 Git 工作区` 环境瞬时错误，`roles_config_test.go:1300`）；该测隔离复跑 **PASS 4.507s**；其余（含新 `TestBackendP7SameMemberDependentPackagesMergeThroughM3`）全 PASS。`d255a45` 树上 workbench 整包曾干净 PASS 590.893s；最终树新增仅测试 `b9aa954` 与等价短路 `be9ad53`，未再整包重跑求全绿（如实记录）。
+- **未重跑**：全仓 `go test ./...`（Round 22 `358a606` 全过；后续仅 engine/workbench 内部改动）、三端 build/acceptance-tag vet（Round 22 全过；后续未改跨端/入口文件）、`-race`（CGO=0 不可用）。
+- **残余/门禁不变**：真实模型 fail→rework→pass/同成员第二包真实 DSH 端到端/真实别名重复 `-data-dir` 端到端未跑；真窗 `m3.real-window`（PID 17316 仍响应、CUA 未重试、`package.merge` 未点击）/多 vendor `m1.real-entry`/`m1.real-install`/`acceptance-check` m1/m2/m3 仍 BLOCKED；goal 未完成。详见 HANDOFF §15.19。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
