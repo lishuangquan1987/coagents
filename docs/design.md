@@ -909,4 +909,14 @@ runs/<run-id>/
 
 ---
 
+## 37. Round 24 落地记录（domain 冲突/覆盖检查路径前置短路性能优化）
+
+- **提交**：`be9ad53`「perf: skip identity stat for disjoint path domain keys」；独立审核 task-69 通过（0C/0I）；详见 HANDOFF §15.17。改动仅 `internal/engine/scope.go`。
+- **机制**：`domainKeysConflict` path 分支先规范化路径并判断是否重叠/覆盖，不相交直接 `return false`（不再对每一对跨 repo/别名键 `os.Stat`）；仅路径重叠才做 `sameDomainLocation(a.Identity,b.Identity) || a.Identity=="" || b.Identity==""`。`reservationCoversKey` 的 ts.Paths 循环先判 `pathScopeCovers` 再 identity/空值分支；WriteKeys 循环先判 `pathScopeCovers` 再 `sameDomainLocation`。纯条件短路/重排，语义不变；未改 `sameDomainLocation`、未加缓存、未改写持久化 Identity。
+- **验证（task-69）**：官方别名/共享 scope 8 顶/9 子 PASS（主控 3.940s、审核员 4.463s）；task-68 探针（3136 组合矩阵、Reservation/Evidence/ApplyEvidence/coMerge 12 例/canAdmit alias）重跑 PASS；审核员穷举对照旧 identity-first 实现：`domainKeysConflict` path **7225 例**、`reservationCoversKey` **5525 例**全部一致（含 `""`/`"."`/`"./"`/`"src/"`/`"/"`/`".."` 等）；vet/gofmt/diff-check/build exit0。
+- **性能（审核员实测）**：跨 repo 不相交 `domainKeysConflict` 373ns/次（原 stat）；`ScopeDomainsDisjoint` 10×10 跨 repo 不相交 **35.32µs/次**（旧 ~91.5ms 同路径样本）；alias 不相交 32.19µs；同路径重叠 10.99ms（仍 stat，符合预期）。真 `Admit` 10×10 不相交 keys cross-repo **24.94ms/次**、alias 6.02ms/次（含 store/tombstone 基线），同路径对照 42.21ms；`reservationCoversKey` 20 无关 Paths+1 覆盖 alias 条目 **2.12ms/次**。
+- **残余/范围**：未重跑全 engine/全 workbench/全仓（§36 全包结果属 `d255a45`，本轮语义等价，仅重跑官方 8 顶/9 子 + 探针；`-race` 未跑）；重叠同路径跨 repo 仍付 stat；`sameDomainLocation` 未缓存；`ManualResolve`/`IsScopeReleased`/`DomainScopeRef` 字符串 map/legacy adoption 仍精确比较（保守）；真实模型/真窗/多 vendor/安装门仍 BLOCKED，goal 未完成。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
