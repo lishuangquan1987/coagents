@@ -726,3 +726,196 @@ func TestBackendP7MissingMetaBlocksMergeCard(t *testing.T) {
 		})
 	}
 }
+
+// TestBackendP7SameMemberDependentPackagesMergeThroughM3 覆盖同成员两包（depends 链）的真实 Backend/M3 流程：
+// 仅配置一个 coder 成员 coder.c1；plan 两个包都指派 coder.c1、WP-2 depends WP-1（P7d 校验要求同成员多包有 depends）。
+// analyst(fake Runner 写真实 outbox) → 真实 P7b 自动派发 → WP-1 在 coder.c1 唯一成员 worktree 提交/自动审阅(pass)/
+// pending → M3 危险确认真实 package.merge → WP-2 放行并在同一 worktree 的 WP-1 候选之上提交（git merge-base 审计基点
+// 应为 cand1 而非 run base）→ 自动审阅(pass)/pending → M3 第二次真实合并。断言真实 Git parents/内容/审计基点/
+// 调用序列与 M3 卡；脚本 Runner 不经过 AgentRunner Admit 门，也不调用真实模型/DSH 自动提交（那是真实 E2E 范围）。
+func TestBackendP7SameMemberDependentPackagesMergeThroughM3(t *testing.T) {
+	plan := p7ePlanJSON(
+		p7ePlanPkg{ID: "WP-1", Goal: "同成员链 1：A 模块", Owns: []string{"src/a.txt"}, AC: []string{"AC-1"}, Assignee: "coder.c1"},
+		p7ePlanPkg{ID: "WP-2", Goal: "同成员链 2：B 模块", Owns: []string{"src/b.txt"}, Depends: []string{"WP-1"}, AC: []string{"AC-2"}, Assignee: "coder.c1"},
+	)
+	runner := p7eNewRunner(plan, p7eReviewPass)
+	e := p7eStartWithCoderMembers(t, runner, `[{"localId":"c1","agent":"dsh-a","model":"model-a"}]`)
+	rr := p7eWaitPackages(t, e, 2)
+	if rr.NeedsHuman || rr.Reason != "" || rr.PlanRejectedReason != "" {
+		t.Fatalf("同成员依赖链自动派发后不应 needs-human：reason=%q planRejected=%q", rr.Reason, rr.PlanRejectedReason)
+	}
+	e.mission = rr.MissionRef
+	missionDir := rr.MissionDir
+	wt := p7eMemberWorktreePath(e, "coder.c1")
+	pkg1 := p7eWaitPending(t, e, "WP-1")
+	rr = e.run()
+	if pkg1.Worktree != wt || pkg1.Assignee != "coder.c1" || !pkg1.AutoReview || pkg1.Status != engine.PkgPassed ||
+		!pkg1.ReviewPassed || pkg1.PendingDigest == "" || pkg1.PendingCandidateSHA == "" || pkg1.PendingManualOnly {
+		t.Fatalf("WP-1 pending 应绑定 coder.c1 唯一成员 worktree/AutoReview/gated pass：%+v wantWt=%s", pkg1, wt)
+	}
+	// WP-2 依赖未发布前只能排队，不能调用 Runner。
+	s2Queued := p7eFindStep(rr, "WP-2", engine.StepKindInitial)
+	if s2Queued == nil || s2Queued.Status != engine.StepQueued || !strings.Contains(s2Queued.Reason, "依赖包 WP-1") {
+		t.Fatalf("WP-2 应因依赖 WP-1 未发布排队：%+v", s2Queued)
+	}
+	if got := runner.writerCallsFor("WP-2"); got != 0 {
+		t.Fatalf("WP-1 未发布前 WP-2 写者不得被 Runner 调用：calls=%d", got)
+	}
+	s1 := p7eFindStep(rr, "WP-1", engine.StepKindInitial)
+	if s1 == nil || s1.Status != engine.StepDone || s1.WriteState != engine.WriteWritten ||
+		s1.MemberID != "coder.c1" || s1.Cwd != wt || s1.Worktree != wt {
+		t.Fatalf("WP-1 写者步骤应真实完成在 coder.c1 成员 worktree：%+v", s1)
+	}
+	cand1 := p7eGitOut(t, wt, "rev-parse", "HEAD")
+	if cand1 == e.base || cand1 != pkg1.PendingCandidateSHA || cand1 != pkg1.ApprovedSHA {
+		t.Fatalf("WP-1 真实候选 HEAD 应前进且等于 pending/ApprovedSHA：cand=%s pending=%s approved=%s base=%s",
+			cand1, pkg1.PendingCandidateSHA, pkg1.ApprovedSHA, e.base)
+	}
+	rv1 := p7eStepsOf(rr, "WP-1", engine.StepKindReview)
+	if len(rv1) != 1 || rv1[0].Status != engine.StepDone || rv1[0].MemberID != "reviewer.r1" ||
+		rv1[0].Cwd != wt || rv1[0].Worktree != wt || !rv1[0].ReadOnly || !rv1[0].TargetReview {
+		t.Fatalf("WP-1 自动审阅应由 reviewer.r1 在 coder.c1 候选 worktree 完成：%+v", rv1)
+	}
+	pc1, ok := p7eReadPending(t, e, "WP-1")
+	if !ok || pc1.Published || pc1.CandidateSHA != cand1 || pc1.Digest != pkg1.PendingDigest ||
+		pc1.ReviewedBase != e.base || pc1.MergeCommit != "" {
+		t.Fatalf("WP-1 pending 应绑定精确候选/摘要/审计基点 base 且未发布：ok=%v pc=%+v", ok, pc1)
+	}
+	// 合并前 M3 只有 WP-1 可执行 merge 卡。
+	view := e.m3.View()
+	if ids := p7eEnabledMergePkgIDs(view); len(ids) != 1 || ids[0] != "WP-1" {
+		t.Fatalf("WP-1 pending 阶段应仅 WP-1 merge 动作 enabled：%v", ids)
+	}
+
+	// 1) M3 确认合并 WP-1：真实 --no-ff merge，mission 含 src/a.txt。
+	pub1, merge1 := p7eMergeViaM3(t, e, "WP-1")
+	if pub1.Status != engine.PkgPublished || pub1.MergeCommit != merge1 || merge1 == e.base || merge1 == cand1 {
+		t.Fatalf("WP-1 应真实合并发布：pkg=%+v merge=%s base=%s cand=%s", pub1, merge1, e.base, cand1)
+	}
+	parents1 := strings.Fields(p7eGitOut(t, e.f.repo, "rev-list", "--parents", "-n", "1", merge1))
+	if len(parents1) != 3 || parents1[0] != merge1 || parents1[1] != e.base || parents1[2] != cand1 {
+		t.Fatalf("WP-1 merge commit 应为 --no-ff parents[merge,base,cand1]：%v", parents1)
+	}
+	if gotA, err := os.ReadFile(filepath.Join(missionDir, "src", "a.txt")); err != nil || string(gotA) != p7eCommitContent(e.run(), "WP-1", engine.StepKindInitial) {
+		t.Fatalf("合并 WP-1 后 mission 应含 src/a.txt 真实内容：err=%v content=%q", err, string(gotA))
+	}
+	if _, err := os.Stat(filepath.Join(missionDir, "src", "b.txt")); !os.IsNotExist(err) {
+		t.Fatalf("WP-2 尚未合并，mission 不应出现 src/b.txt：err=%v", err)
+	}
+
+	// 2) WP-2 放行：同一 coder.c1 共享 worktree 在 cand1 之上提交 src/b.txt。
+	pkg2 := p7eWaitPending(t, e, "WP-2")
+	rr = e.run()
+	if rr.NeedsHuman || rr.Reason != "" || rr.PlanRejectedReason != "" {
+		t.Fatalf("WP-2 放行并 pass 后不应 needs-human：%q planRejected=%q", rr.Reason, rr.PlanRejectedReason)
+	}
+	if pkg2.Worktree != wt || pkg2.Assignee != "coder.c1" || !pkg2.AutoReview || pkg2.Status != engine.PkgPassed ||
+		!pkg2.ReviewPassed || pkg2.PendingDigest == "" || pkg2.PendingCandidateSHA == "" || pkg2.PendingManualOnly {
+		t.Fatalf("WP-2 pending 应绑定同一 coder.c1 worktree/AutoReview/gated pass：%+v wantWt=%s", pkg2, wt)
+	}
+	s2 := p7eFindStep(rr, "WP-2", engine.StepKindInitial)
+	if s2 == nil || s2.Status != engine.StepDone || s2.WriteState != engine.WriteWritten ||
+		s2.MemberID != "coder.c1" || s2.Cwd != wt || s2.Worktree != wt {
+		t.Fatalf("WP-2 写者步骤应真实完成在同一 coder.c1 成员 worktree：%+v", s2)
+	}
+	cand2 := p7eGitOut(t, wt, "rev-parse", "HEAD")
+	if cand2 == e.base || cand2 == cand1 || cand2 != pkg2.PendingCandidateSHA || cand2 != pkg2.ApprovedSHA {
+		t.Fatalf("WP-2 候选应是在 cand1 之上的新提交且等于 pending：cand2=%s cand1=%s base=%s", cand2, cand1, e.base)
+	}
+	// cand2 必须包含 WP-1 的提交内容（同一共享 worktree 链式提交）。
+	p7eGitOut(t, wt, "merge-base", "--is-ancestor", cand1, cand2) // 无输出；失败时 p7eGitOut 会 Fatal。
+	p7eGitOut(t, wt, "cat-file", "-e", cand2+":src/a.txt")
+	rv2 := p7eStepsOf(rr, "WP-2", engine.StepKindReview)
+	if len(rv2) != 1 || rv2[0].Status != engine.StepDone || rv2[0].MemberID != "reviewer.r2" ||
+		rv2[0].Cwd != wt || rv2[0].Worktree != wt || !rv2[0].ReadOnly || !rv2[0].TargetReview {
+		t.Fatalf("WP-2 自动审阅应由 reviewer.r2 在 coder.c1 共享 worktree 完成：%+v", rv2)
+	}
+	pc2, ok := p7eReadPending(t, e, "WP-2")
+	if !ok || pc2.Published || pc2.CandidateSHA != cand2 || pc2.Digest != pkg2.PendingDigest || pc2.MergeCommit != "" {
+		t.Fatalf("WP-2 pending 应绑定精确候选 cand2/摘要且未发布：ok=%v pc=%+v", ok, pc2)
+	}
+	// 关键：同成员第二包的审计/审批基点必须是 cand1（merge-base(missionHead=merge1, cand2)），不能复用 run 初始 base；
+	// 否则 AuditDiff 会把 WP-1 的 src/a.txt 误判越界，或把审批证据错配到 base。
+	if pc2.ReviewedBase != cand1 {
+		t.Fatalf("WP-2 pending 的审计基点应为 WP-1 候选 cand1（同成员链 merge-base），got=%q want=%q (runBase=%s)",
+			pc2.ReviewedBase, cand1, e.base)
+	}
+	// WP-2 pending 时仅 WP-2 merge 动作 enabled；WP-1 卡为只读 published。
+	view = e.m3.View()
+	if ids := p7eEnabledMergePkgIDs(view); len(ids) != 1 || ids[0] != "WP-2" {
+		t.Fatalf("WP-1 已发布后应仅 WP-2 merge 动作 enabled：%v", ids)
+	}
+
+	// 3) M3 确认合并 WP-2：第二个真实 merge；mission 同时含两包文件。
+	pub2, merge2 := p7eMergeViaM3(t, e, "WP-2")
+	if pub2.Status != engine.PkgPublished || pub2.MergeCommit != merge2 || merge2 == merge1 || merge2 == cand2 {
+		t.Fatalf("WP-2 应产生第二个真实 merge commit：pkg=%+v merge2=%s merge1=%s cand2=%s", pub2, merge2, merge1, cand2)
+	}
+	rr = e.run()
+	if rr.NeedsHuman || rr.Reason != "" || rr.PlanRejectedReason != "" {
+		t.Fatalf("同成员两包合并后不应 needs-human：%q planRejected=%q", rr.Reason, rr.PlanRejectedReason)
+	}
+	parents2 := strings.Fields(p7eGitOut(t, e.f.repo, "rev-list", "--parents", "-n", "1", merge2))
+	if len(parents2) != 3 || parents2[0] != merge2 || parents2[1] != merge1 || parents2[2] != cand2 {
+		t.Fatalf("WP-2 merge commit 应为 --no-ff parents[merge2,merge1,cand2]：%v", parents2)
+	}
+	if got := p7eGitOut(t, e.f.repo, "rev-parse", e.mission); got != merge2 {
+		t.Fatalf("最终 mission HEAD 应为 %s，实际 %s", merge2, got)
+	}
+	if got := p7eGitOut(t, e.f.repo, "rev-list", "--merges", "--count", e.mission); got != "2" {
+		t.Fatalf("最终 mission 应恰有两个真实 merge commits，实际 %s", got)
+	}
+	finalRR := e.run()
+	for _, tc := range []struct {
+		id, cand, digest, merge, pendingMerge string
+	}{{"WP-1", cand1, pkg1.PendingDigest, merge1, merge1}, {"WP-2", cand2, pkg2.PendingDigest, merge2, merge2}} {
+		pkg := finalRR.Packages[tc.id]
+		if pkg == nil || pkg.Status != engine.PkgPublished || !pkg.ReviewPassed || !pkg.AutoReview ||
+			pkg.MergeCommit != tc.merge || pkg.ApprovedSHA != tc.cand || pkg.PendingCandidateSHA != tc.cand ||
+			pkg.PendingDigest != tc.digest || pkg.PendingManualOnly || pkg.Worktree != wt || pkg.Assignee != "coder.c1" {
+			t.Fatalf("最终包 %s 应为同成员 worktree 上 AutoReview pass+published 精确候选/merge：%+v", tc.id, pkg)
+		}
+		pc, ok := p7eReadPending(t, e, tc.id)
+		if !ok || !pc.Published || pc.MergeCommit != tc.pendingMerge || pc.CandidateSHA != tc.cand || pc.Digest != tc.digest || pc.ManualOnly {
+			t.Fatalf("最终 pending %s 应为 Published 且绑定精确摘要/merge：ok=%v pc=%+v", tc.id, ok, pc)
+		}
+	}
+	for _, tc := range []struct{ rel, kind, pkg string }{
+		{"src/a.txt", engine.StepKindInitial, "WP-1"},
+		{"src/b.txt", engine.StepKindInitial, "WP-2"},
+	} {
+		b, err := os.ReadFile(filepath.Join(missionDir, filepath.FromSlash(tc.rel)))
+		want := p7eCommitContent(rr, tc.pkg, tc.kind)
+		if err != nil || string(b) != want || want == "" {
+			t.Fatalf("最终 mission 文件 %s 应为 %s 真实提交内容：err=%v content=%q want=%q", tc.rel, tc.pkg, err, string(b), want)
+		}
+		if _, err := os.Stat(filepath.Join(e.f.repo, filepath.FromSlash(tc.rel))); !os.IsNotExist(err) {
+			t.Fatalf("main 工作树不得出现 %s：err=%v", tc.rel, err)
+		}
+	}
+	p7eAssertMainUntouched(t, e)
+	finalView := e.m3.View()
+	if ids := p7eEnabledMergePkgIDs(finalView); len(ids) != 0 {
+		t.Fatalf("两包发布后不得再有 enabled merge 动作：%v", ids)
+	}
+	for _, id := range []string{"WP-1", "WP-2"} {
+		card, ok := p7eFindMergeCard(finalView, id)
+		if !ok {
+			t.Fatalf("最终 M3 缺少 %s published merge 卡：%+v", id, finalView.Cards)
+		}
+		p7eAssertPublishedCard(t, card, *finalRR.Packages[id])
+	}
+	// 真实 Runner 只做：1 analyst + WP-1 writer/reviewer + WP-2 writer/reviewer，无额外/重复调用。
+	calls := runner.snapshot()
+	analystCalls, writerCalls, reviewerCalls := p7eCallCounts(calls)
+	if len(calls) != 5 || analystCalls != 1 || writerCalls != 2 || reviewerCalls != 2 ||
+		runner.writerCallsFor("WP-1") != 1 || runner.writerCallsFor("WP-2") != 1 {
+		t.Fatalf("同成员链真实 Runner 调用序列应为 1 analyst+2 writer+2 reviewer：calls=%+v", calls)
+	}
+	// 两次 writer 调用都必须来自同一 coder.c1 成员、同一共享 worktree。
+	for _, c := range calls {
+		if c.WorkPackageID != "" && c.Kind != string(engine.StepKindReview) && (c.MemberID != "coder.c1" || c.Worktree != wt || c.Cwd != wt) {
+			t.Fatalf("同成员链两包写者都应在 coder.c1 的共享 worktree 执行：%+v wantWt=%s", c, wt)
+		}
+	}
+}

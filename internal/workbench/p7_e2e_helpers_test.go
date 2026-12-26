@@ -269,14 +269,20 @@ type p7eFixture struct {
 // analyst 输入；Engine 注入 p7eRunner，session.start 走默认规范 MissionRef（空）以真实建 mission 分支/worktree。
 func p7eStart(t *testing.T, runner *p7eRunner) *p7eFixture {
 	t.Helper()
+	return p7eStartWithCoderMembers(t, runner, p7eCoderMembers)
+}
+
+// p7eStartWithCoderMembers 同 p7eStart，但允许测试只配置一个 coder 成员（同成员多包依赖链用）。
+func p7eStartWithCoderMembers(t *testing.T, runner *p7eRunner, coderMembers string) *p7eFixture {
+	t.Helper()
 	e := newP7RoleEnv(t)
 	hits := &atomic.Int64{}
 	f := newFixtureWithRunner(t, hits, engine.RunnerFunc(runner.run))
 	f.missionRef = ""
 	base := p7eGitOut(t, f.repo, "rev-parse", "HEAD")
 	b := p7NewBackend(t, e, f, workbench.WithGlobalDir(e.globalDir), workbench.WithMissionRef(""))
-	if err := b.Submit(p7SetMembers("coder", "user", f.repo, p7eCoderMembers)); err != nil {
-		t.Fatalf("真实 Backend set-role-members coder(c1/c2) 失败: %v", err)
+	if err := b.Submit(p7SetMembers("coder", "user", f.repo, coderMembers)); err != nil {
+		t.Fatalf("真实 Backend set-role-members coder 失败: %v", err)
 	}
 	if err := b.Submit(p7SetMembers("reviewer", "user", f.repo, p7eReviewerMembers)); err != nil {
 		t.Fatalf("真实 Backend set-role-members reviewer(r1/r2) 失败: %v", err)
