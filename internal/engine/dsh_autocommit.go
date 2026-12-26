@@ -17,15 +17,16 @@ import (
 	"coagents/internal/worktree"
 )
 
-// autoCommitDSHWriterChanges 只处理 DSH 写者在首个写步骤（HEAD 仍等于 run BaseOID）且模型已实际写盘、
+// autoCommitDSHWriterChanges 处理 DSH 写者（首个写步骤、同成员后续包或 rework 续改）已实际写盘、
 // 但未能自行 commit 的情况：Windows 链接 worktree 的 Git 元数据在工作区外，DSH workspace-write
-// 沙箱拒绝 git add/commit。Engine 作为受信宿主，仅当所有已改/新增文件都位于该包 owns 内时，
+// 沙箱拒绝 git add/commit。Engine 作为受信宿主，仅当相对当前 HEAD 的所有已改/新增文件都位于该包 owns 内时，
 // 才把这些改动提交到当前成员分支；任何 owns 外改动都拒绝并交 needs-human，不替模型掩盖越界。
 //
 // 审计范围是 index vs HEAD（已暂存）、工作树 vs HEAD（--no-renames）与未跟踪文件的并集，
 // 防止“已暂存 owns 外内容但工作树还原”或 rename detection 隐藏源路径；提交后再次核对实际
 // 提交路径全部属于已验集合。被 gitignore 的 owns 外文件不属于候选提交（不会进入 commit），
-// 保留为已知边界。只对 HEAD 仍等于 baseOID 的首个写步骤生效，其它步骤/已自行提交不做代提交。
+// 保留为已知边界。允许 HEAD 已从 baseOID 前进（模型先自行 commit、上一包合并后的候选、rework 的候选），
+// 但要求 HEAD 是运行 base 的后代（分支被改写/孤儿历史拒绝）；若 HEAD==base 且干净则自然 no-op。
 func autoCommitDSHWriterChanges(ctx context.Context, baseOID, workDir, pkgID string, owns []string) (bool, string, error) {
 	if strings.TrimSpace(baseOID) == "" || strings.TrimSpace(workDir) == "" || strings.TrimSpace(pkgID) == "" {
 		return false, "", nil
@@ -34,9 +35,10 @@ func autoCommitDSHWriterChanges(ctx context.Context, baseOID, workDir, pkgID str
 	if err != nil {
 		return false, "", fmt.Errorf("读取写者 worktree HEAD: %w", err)
 	}
-	if !strings.EqualFold(head, baseOID) {
-		// 写者已自行提交（HEAD 已前进）或非首次写者：不代提交，保留原语义。
-		return false, "", nil
+	// 审计相对当前 HEAD（不是固定 base）：模型可能已自行提交部分工作、上一包候选或 rework 候选已在 HEAD。
+	// 只允许仍从本次 run base 派生出的历史，拒绝被改写为孤儿/无关历史的成员分支。
+	if _, err := gitOutputRead(ctx, workDir, "merge-base", "--is-ancestor", baseOID, "HEAD"); err != nil {
+		return false, "", fmt.Errorf("写者 worktree HEAD 不是本次运行 base 的后代（分支被改写？），拒绝自动提交: %w", err)
 	}
 	stagedOut, err := gitOutputRead(ctx, workDir, "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--")
 	if err != nil {

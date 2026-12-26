@@ -101,7 +101,7 @@ func TestAutoCommitDSHWriterChangesRejectsOutOfOwns(t *testing.T) {
 	}
 }
 
-func TestAutoCommitDSHWriterChangesSkipsCleanOrAlreadyCommitted(t *testing.T) {
+func TestAutoCommitDSHWriterChangesCleanNoopAndCommitsOnTopOfModelCommit(t *testing.T) {
 	dir, base := newAutoCommitRepo(t)
 	ctx := context.Background()
 	if committed, _, err := autoCommitDSHWriterChanges(ctx, base, dir, "WP-1", []string{"src/a.txt"}); err != nil || committed {
@@ -110,13 +110,136 @@ func TestAutoCommitDSHWriterChangesSkipsCleanOrAlreadyCommitted(t *testing.T) {
 	autoWrite(t, dir, "src/a.txt", "committed by model\n")
 	autoGitOK(t, dir, "add", "-A")
 	autoGitOK(t, dir, "commit", "-q", "-m", "WP-1 coder commit")
+	modelHead := strings.TrimSpace(autoGitOK(t, dir, "rev-parse", "HEAD"))
 	autoWrite(t, dir, "src/a.txt", "later uncommitted change\n")
-	committed, _, err := autoCommitDSHWriterChanges(ctx, base, dir, "WP-1", []string{"src/a.txt"})
-	if err != nil || committed {
-		t.Fatalf("when HEAD already advanced beyond base, engine must not auto-commit later changes: committed=%v err=%v", committed, err)
+	committed, sha, err := autoCommitDSHWriterChanges(ctx, base, dir, "WP-1", []string{"src/a.txt"})
+	if err != nil || !committed || sha == "" || sha == modelHead {
+		t.Fatalf("owned dirty changes after a model commit must be auto-committed on top of HEAD: committed=%v sha=%q err=%v", committed, sha, err)
 	}
-	if status := autoGitOK(t, dir, "status", "--porcelain"); !strings.Contains(status, "src/a.txt") {
-		t.Fatalf("later uncommitted change must remain for review/rework, status=%q", status)
+	history := strings.Fields(autoGitOK(t, dir, "rev-list", "HEAD"))
+	if len(history) != 3 || history[0] != sha || history[1] != modelHead || history[2] != base {
+		t.Fatalf("auto-commit must add one commit on top of the model commit, preserving base history: %v", history)
+	}
+	if got := strings.TrimSpace(autoGitOK(t, dir, "show", "HEAD:src/a.txt")); got != "later uncommitted change" {
+		t.Fatalf("auto-commit must capture the later owned change: %q", got)
+	}
+	if status := autoGitOK(t, dir, "status", "--porcelain"); strings.Contains(status, "src/a.txt") {
+		t.Fatalf("owned change should be clean after auto-commit, status=%q", status)
+	}
+
+	// 模型已自行提交后，若后续脏改动越出 owns，仍必须拒绝，不得在候选之上掩盖越界。
+	autoWrite(t, dir, "README.md", "out-of-owns later change\n")
+	committed2, _, err2 := autoCommitDSHWriterChanges(ctx, base, dir, "WP-1", []string{"src/a.txt"})
+	if err2 == nil || committed2 || !strings.Contains(err2.Error(), "README.md") {
+		t.Fatalf("out-of-owns dirty change after model commit must be rejected: committed=%v err=%v", committed2, err2)
+	}
+	if head := strings.TrimSpace(autoGitOK(t, dir, "rev-parse", "HEAD")); head != sha {
+		t.Fatalf("rejected auto-commit must not move HEAD: got %s want %s", head, sha)
+	}
+	if status := autoGitOK(t, dir, "status", "--porcelain"); !strings.Contains(status, "README.md") {
+		t.Fatalf("rejected out-of-owns change must remain visible for audit, status=%q", status)
+	}
+}
+
+func TestAutoCommitDSHWriterChangesCommitsReworkOnTopOfCandidate(t *testing.T) {
+	repo, base, wt := newAutoCommitMemberWorktree(t)
+	autoWrite(t, wt, "src/a.txt", "candidate one\n")
+	committed, cand, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-1", []string{"src/a.txt"})
+	if err != nil || !committed || cand == base {
+		t.Fatalf("initial candidate auto-commit failed: committed=%v cand=%q err=%v", committed, cand, err)
+	}
+	// rework 在候选 HEAD（非 run base）之上再次修改同一 owns 文件：必须允许并追加提交。
+	autoWrite(t, wt, "src/a.txt", "candidate two after rework\n")
+	committed2, reworkSHA, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-1", []string{"src/a.txt"})
+	if err != nil || !committed2 || reworkSHA == "" || reworkSHA == cand {
+		t.Fatalf("rework on top of candidate HEAD must be auto-committed: committed=%v sha=%q err=%v", committed2, reworkSHA, err)
+	}
+	history := strings.Fields(autoGitOK(t, wt, "rev-list", "HEAD"))
+	if len(history) != 3 || history[0] != reworkSHA || history[1] != cand || history[2] != base {
+		t.Fatalf("rework must add one commit on top of the candidate, preserving base: %v", history)
+	}
+	names := strings.Fields(autoGitOK(t, wt, "show", "--name-only", "--format=", "HEAD"))
+	if len(names) != 1 || names[0] != "src/a.txt" {
+		t.Fatalf("rework commit must contain exactly the owned file: %v", names)
+	}
+	if got := strings.TrimSpace(autoGitOK(t, wt, "show", "HEAD:src/a.txt")); got != "candidate two after rework" {
+		t.Fatalf("rework commit content mismatch: %q", got)
+	}
+	if mainHead := strings.TrimSpace(autoGitOK(t, repo, "rev-parse", "refs/heads/main")); mainHead != base {
+		t.Fatalf("main branch must not move across rework auto-commits: got %s want %s", mainHead, base)
+	}
+}
+
+func TestAutoCommitDSHWriterChangesCommitsSecondPackageOnTopOfFirst(t *testing.T) {
+	repo, base, wt := newAutoCommitMemberWorktree(t)
+	autoWrite(t, wt, "src/a.txt", "package one\n")
+	committed1, firstSHA, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-1", []string{"src/a.txt"})
+	if err != nil || !committed1 || firstSHA == base {
+		t.Fatalf("first package auto-commit failed: committed=%v sha=%q err=%v", committed1, firstSHA, err)
+	}
+	// 同成员第二包（depends 满足后）在共享 worktree 的候选 HEAD 之上写自己的 owns。
+	autoWrite(t, wt, "src/b.txt", "package two\n")
+	committed2, secondSHA, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-2", []string{"src/b.txt"})
+	if err != nil || !committed2 || secondSHA == "" || secondSHA == firstSHA {
+		t.Fatalf("second package on shared worktree must be auto-committed on top of first candidate: committed=%v sha=%q err=%v", committed2, secondSHA, err)
+	}
+	history := strings.Fields(autoGitOK(t, wt, "rev-list", "HEAD"))
+	if len(history) != 3 || history[0] != secondSHA || history[1] != firstSHA || history[2] != base {
+		t.Fatalf("second package must add one commit on top of the first candidate: %v", history)
+	}
+	names := strings.Fields(autoGitOK(t, wt, "show", "--name-only", "--format=", "HEAD"))
+	if len(names) != 1 || names[0] != "src/b.txt" {
+		t.Fatalf("second package commit must contain only its owns (not prior package files): %v", names)
+	}
+	if status := autoGitOK(t, wt, "status", "--porcelain"); status != "" {
+		t.Fatalf("member worktree should be clean after both auto-commits: %q", status)
+	}
+	if mainHead := strings.TrimSpace(autoGitOK(t, repo, "rev-parse", "refs/heads/main")); mainHead != base {
+		t.Fatalf("main branch must not move across same-member multi-package auto-commits: got %s want %s", mainHead, base)
+	}
+}
+
+func TestAutoCommitDSHWriterChangesSecondPackageRejectsPriorDirtyOutsideOwns(t *testing.T) {
+	repo, base, wt := newAutoCommitMemberWorktree(t)
+	autoWrite(t, wt, "src/a.txt", "package one\n")
+	_, firstSHA, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-1", []string{"src/a.txt"})
+	if err != nil {
+		t.Fatalf("first package auto-commit failed: %v", err)
+	}
+	autoWrite(t, wt, "README.md", "leftover dirty from prior work outside second owns\n")
+	autoWrite(t, wt, "src/b.txt", "package two\n")
+	committed, _, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-2", []string{"src/b.txt"})
+	if err == nil || committed || !strings.Contains(err.Error(), "README.md") {
+		t.Fatalf("second package must reject prior dirty files outside its owns: committed=%v err=%v", committed, err)
+	}
+	if head := strings.TrimSpace(autoGitOK(t, wt, "rev-parse", "HEAD")); head != firstSHA {
+		t.Fatalf("rejected second-package auto-commit must not move HEAD: got %s want %s", head, firstSHA)
+	}
+	if status := autoGitOK(t, wt, "status", "--porcelain"); !strings.Contains(status, "README.md") || !strings.Contains(status, "src/b.txt") {
+		t.Fatalf("rejected changes must remain visible for audit, status=%q", status)
+	}
+	if mainHead := strings.TrimSpace(autoGitOK(t, repo, "rev-parse", "refs/heads/main")); mainHead != base {
+		t.Fatalf("main branch must not move on rejected auto-commit: got %s want %s", mainHead, base)
+	}
+}
+
+func TestAutoCommitDSHWriterChangesRejectsUnrelatedHistory(t *testing.T) {
+	_, base, wt := newAutoCommitMemberWorktree(t)
+	autoGitOK(t, wt, "checkout", "-q", "--orphan", "orphan-branch")
+	autoWrite(t, wt, "src/a.txt", "orphan history\n")
+	autoGitOK(t, wt, "add", "-A")
+	autoGitOK(t, wt, "commit", "-q", "-m", "orphan commit")
+	orphanHead := strings.TrimSpace(autoGitOK(t, wt, "rev-parse", "HEAD"))
+	autoWrite(t, wt, "src/a.txt", "change after orphan\n")
+	committed, _, err := autoCommitDSHWriterChanges(context.Background(), base, wt, "WP-1", []string{"src/a.txt"})
+	if err == nil || committed || !strings.Contains(err.Error(), "不是本次运行 base 的后代") {
+		t.Fatalf("auto-commit must reject a member branch not descended from run base: committed=%v err=%v", committed, err)
+	}
+	if head := strings.TrimSpace(autoGitOK(t, wt, "rev-parse", "HEAD")); head != orphanHead {
+		t.Fatalf("rejected unrelated history must not move HEAD: got %s want %s", head, orphanHead)
+	}
+	if status := autoGitOK(t, wt, "status", "--porcelain"); !strings.Contains(status, "src/a.txt") {
+		t.Fatalf("rejected change must remain visible for audit, status=%q", status)
 	}
 }
 
