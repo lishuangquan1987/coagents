@@ -254,6 +254,7 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 		}
 	}
 
+	e.inheritWriterScopeIntent(st, step)
 	if err := e.reserveScopeTombstone(st, step); err != nil {
 		return fmt.Errorf("reserve scope tombstone: %w", err)
 	}
@@ -1065,6 +1066,9 @@ func (e *Engine) unlockMemberIfStopped(st *RunState, step *Step, facts *agent.St
 	if !sd.Stopped {
 		return
 	}
+	// 继承共享预留的续改步骤被取消并收到完整停证时，只解锁成员进程互斥，绝不通过下面的兜底
+	// 逐键释放回路绕过 tryReleaseScope 的共享守卫去释放初始写者预留（否则候选未发布/交接即失去写域保护）。
+	sharedHeld := e.scopeIntentSharedWithWriter(st, step) && !e.sharedScopeReleaseAllowed(st, step)
 	// 尝试按已覆盖写键释放（非 Abandoned）；Abandoned 保持 Phase=Abandoned
 	e.tryReleaseScope(st, step)
 	tsAfter, ok2, _ := e.scopes.Tombstone(intentID)
@@ -1072,7 +1076,9 @@ func (e *Engine) unlockMemberIfStopped(st *RunState, step *Step, facts *agent.St
 		// ProvenStopped 但写键证据未全释放：对于取消步骤的 tombstone，确认工具/效果证据齐全即可解锁成员进程互斥，
 		// 但写域 tombstone 仍保留直到显式证据释放。这里按 I3「ProvenStopped 且 tombstone 写键已释放或闭合」解锁：
 		// 先补执行器关闭证据闭合全部写键（非 Abandoned）。
-		if tsAfter.Phase != ScopePhaseAbandoned {
+		if sharedHeld {
+			// 共享初始写者预留仍受保护：不得在此补闭合；仅解除成员进程锁，由发布/auto pass/人工交接显式释放。
+		} else if tsAfter.Phase != ScopePhaseAbandoned {
 			for _, k := range tsAfter.WriteKeys {
 				_, _ = e.scopes.ApplyEvidence(ScopeEvidence{
 					IntentID: intentID, ScopeRef: DomainScopeRef(k), Kind: "executor-closed",
@@ -1082,6 +1088,10 @@ func (e *Engine) unlockMemberIfStopped(st *RunState, step *Step, facts *agent.St
 		} else {
 			return // Abandoned 维持不自动解锁（人工决定已落盘，保持保守阻断直到明确处理）
 		}
+	}
+	if sharedHeld {
+		e.clearMemberStopLock(st, step, "已收到完整停止证明，解除成员进程锁；共享的初始写者写域预留仍保留至发布或人工交接")
+		return
 	}
 	e.clearMemberStopLock(st, step, "已收到完整停止证明且写域证据闭合，解除成员锁")
 }
@@ -1106,12 +1116,19 @@ func (e *Engine) lockScopeTombstones(st *RunState, step *Step) {
 func (e *Engine) tryReleaseScope(st *RunState, step *Step) {
 	// 已证 ProvenStopped 时释放本步预留写域 tombstone；Abandoned 的墓碑绝不消除
 	intentID := scopeIntentID(step)
+	// 继承共享预留的续改步骤（rework/manual resume）自身 WriteNone/取消/失败时不得提前释放
+	// 初始写者的写域预留（否则候选尚未合并/交接就失去写域保护）；只有发布、auto pass 闭合或
+	// 人工打回交接（PendingManualRework）这些显式释放路径才能释放共享预留守卫。
+	if e.scopeIntentSharedWithWriter(st, step) && !e.sharedScopeReleaseAllowed(st, step) {
+		return
+	}
 	ts, ok, err := e.scopes.Tombstone(intentID)
 	if err != nil || !ok || ts.Phase == ScopePhaseAbandoned || ts.Phase == ScopePhaseSettled {
 		return
 	}
 	// 对 UnknownWrite（空集合但 Unknown 声明）墓碑，ApplyEvidence 需至少覆盖一个真实键；
-	// 此处逐键释放完整写键，全部释放后 Phase 置 settled。
+	// 此处逐键释放完整写键（ReleasedScopes 覆盖全部写键；ApplyEvidence 不会把 Phase 置 settled，
+	// 后续由发布/交接/显式收口流程处理阶段）。
 	if len(ts.WriteKeys) == 0 {
 		return
 	}
@@ -1120,6 +1137,85 @@ func (e *Engine) tryReleaseScope(st *RunState, step *Step) {
 			IntentID: intentID, ScopeRef: DomainScopeRef(k), Kind: "executor-closed",
 			Verified: true, Ref: "step-stop-proof:" + step.ID, Revision: ts.Revision,
 		})
+	}
+}
+
+// scopeIntentSharedWithWriter 判断该步骤的写域 IntentID 是否被同包另一个非只读写者步骤共用
+// （即它从初始写者继承了仍有效的预留，而不是独占的新预留）。
+func (e *Engine) scopeIntentSharedWithWriter(st *RunState, step *Step) bool {
+	if st == nil || step == nil || step.WorkPackageID == "" {
+		return false
+	}
+	id := scopeIntentID(step)
+	for _, s := range st.Steps {
+		if s == nil || s.ID == step.ID || s.ReadOnly || s.WorkPackageID != step.WorkPackageID {
+			continue
+		}
+		if scopeIntentID(s) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// sharedScopeReleaseAllowed 只在包发布/auto pass 闭合（写域保护不再需要）或人工打回正在做写域交接时，
+// 才允许释放被多个写者共享的初始写者预留。手工/自动续改步骤自己的失败或取消不在此列。
+func (e *Engine) sharedScopeReleaseAllowed(st *RunState, step *Step) bool {
+	pkg := st.Packages[step.WorkPackageID]
+	if pkg == nil {
+		return true
+	}
+	switch pkg.Status {
+	case PkgPublished:
+		return true
+	case PkgPassed:
+		return !frozenWorkManual(st, e.sessions[st.SessionID])
+	}
+	return st.PendingManualRework != nil && st.PendingManualRework.PackageID == pkg.ID
+}
+
+// inheritWriterScopeIntent 让同一工作包、同一成员、同一 worktree 的后续写步骤（自动打回/人工续改）
+// 沿用该包初始写者尚未释放的写域预留，而不是新建与之重叠的新 IntentID。
+// 背景（真实 E2E3）：写者正常完成后其写域预留按设计保留到合并/发布，canAdmit 已允许同成员下一写者继承，
+// 但工具级 ScopeManager.Admit 只认 req.IntentID 自身预留；若 rework 新建 IntentID，每次写/outbox 工具调用
+// 都会被旧预留以“未释放写域重叠”拒绝，自动打回永远无法落盘。仅当旧预留活跃、无 Unknown 屏障且逐键覆盖
+// 新步骤全部 ActionPlan+outbox 写键时才继承；否则保持新 IntentID（fail-closed，交给原有门禁拒绝）。
+func (e *Engine) inheritWriterScopeIntent(st *RunState, step *Step) {
+	if e == nil || e.scopes == nil || st == nil || step == nil || step.ReadOnly || step.ScopeIntentID != "" ||
+		(step.Kind != StepKindRework && step.Kind != StepKindResume) || step.WorkPackageID == "" {
+		return
+	}
+	wt := stepWorktreeIdentity(step)
+	if wt == "" || !step.ActionPlan.WriteKeys.Complete || len(step.ActionPlan.WriteKeys.Keys) == 0 {
+		return
+	}
+	for _, id := range st.StepOrder {
+		old := st.Steps[id]
+		if old == nil || old.ID == step.ID || old.Kind != StepKindInitial || old.WorkPackageID != step.WorkPackageID ||
+			old.MemberID != step.MemberID || old.ReadOnly || old.CancelRequested || old.Status != StepDone ||
+			stepWorktreeIdentity(old) != wt {
+			continue
+		}
+		oldIntent := scopeIntentID(old)
+		ts, ok, err := e.scopes.Tombstone(oldIntent)
+		if err != nil || !ok {
+			return
+		}
+		if ts.Phase == ScopePhaseSettled || ts.Phase == ScopePhaseAbandoned || ts.Phase == ScopePhaseCancelling || allTombstoneKeysReleased(ts) {
+			return
+		}
+		if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 || ts.Member != string(step.MemberID) || ts.RunID != st.ID {
+			return
+		}
+		keys := append([]agent.DomainKey(nil), step.ActionPlan.WriteKeys.Keys...)
+		keys = append(keys, outboxDomainKeys(st, step)...)
+		for _, k := range keys {
+			if !reservationCoversKey(ts, k) {
+				return
+			}
+		}
+		step.ScopeIntentID = oldIntent
+		return
 	}
 }
 

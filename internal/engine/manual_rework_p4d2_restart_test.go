@@ -505,6 +505,14 @@ func TestManualReworkRestartRecoveryAndDisableAutoResumeQueued(t *testing.T) {
 			ts, ok, terr := e.ScopeManager().Tombstone(scopeIntentID(s))
 			return terr == nil && ok && ts.HasStopFacts && EvaluateStopProof(ts.StopFacts).Stopped && len(unreleasedWriteKeys(ts)) == 0
 		})
+		// 自动打回现在继承初始写者尚未释放的共享写域预留（真实 E2E3 修复）：模拟崩溃收口时必须用实际继承的
+		// scopeIntentID，而不是 "scope-"+rework step ID（该独立 intent 已不存在）。并断言它确实是初始写者 intent。
+		runForIntent := e.Projection().Runs[runID]
+		autoReworkScopeIntent := scopeIntentID(runForIntent.Steps[autoReworkID])
+		initialWriterID := manualReworkSteps(runForIntent, pkgID, StepKindInitial)[0].ID
+		if autoReworkScopeIntent != "scope-"+initialWriterID {
+			t.Fatalf("自动打回必须继承初始写者共享写域预留：got=%q initial=%q want=%q", autoReworkScopeIntent, initialWriterID, "scope-"+initialWriterID)
+		}
 		// 模拟崩溃点：停证已持久化、step 仍 cancelling（finishStep/advance 尚未运行）；随后落盘修改为 step=cancelled，并收口 Scope 为 Settled。
 		root := e.Store().Root()
 		closed := make(chan error, 1)
@@ -538,8 +546,7 @@ func TestManualReworkRestartRecoveryAndDisableAutoResumeQueued(t *testing.T) {
 		if smErr != nil {
 			t.Fatalf("open ScopeManager for settle: %v", smErr)
 		}
-		stepForIntent := autoReworkID
-		intentID := "scope-" + stepForIntent
+		intentID := autoReworkScopeIntent
 		tsBefore, hasBefore, tbErr := sm.Tombstone(intentID)
 		if tbErr != nil || !hasBefore {
 			_ = sm.Close()

@@ -651,6 +651,24 @@ func TestP7AutoReviewFailureRoundTripsReworkAndNewReview(t *testing.T) {
 	if rw.MemberID != "coder.c1" || rw.RoleID != "coder" || rw.ReadOnly || rw.TargetReview {
 		t.Fatalf("rework step member/role flags mismatch: %+v", rw.StepSpec)
 	}
+	wantReworkScope := "scope-" + initials[0].ID
+	if rw.ScopeIntentID != wantReworkScope {
+		t.Fatalf("rework must inherit the initial writer's active scope reservation: got %q want %q", rw.ScopeIntentID, wantReworkScope)
+	}
+	scopeTomb, scopeOK, scopeErr := fx.e.scopes.Tombstone(rw.ScopeIntentID)
+	if scopeErr != nil || !scopeOK {
+		t.Fatalf("inherited rework scope tombstone missing: ok=%v err=%v", scopeOK, scopeErr)
+	}
+	admitKeys := []agent.DomainKey{{Kind: "path", Identity: canonicalRepoIdentity(&rr), Resource: "src/a.txt"}}
+	admitKeys = append(admitKeys, outboxDomainKeys(&rr, &rw)...)
+	scopeDec := fx.e.scopes.Admit(ScopeRequest{
+		IntentID: rw.ScopeIntentID, ScopeRevision: scopeTomb.Revision, Member: string(rw.MemberID), RunID: rr.ID,
+		Kind: "tool", ToolName: "write", Plan: rw.ActionPlan, Frozen: ScopePermission{Sandbox: "workspace-write"},
+		Write: agent.DomainSet{Complete: true, Keys: admitKeys},
+	})
+	if !scopeDec.Allowed {
+		t.Fatalf("rework write/outbox under inherited scope reservation must be admitted: %+v", scopeDec)
+	}
 	if rw.Worktree != fx.env.wtPath || rw.Cwd != fx.env.wtPath || rw.BackendSessionID != initials[0].BackendSessionID || rw.BackendSessionID != "backend-coder.c1" {
 		t.Fatalf("rework must reuse same assignee/worktree/backend session as initial writer: rw=%+v initial=%+v", rw.StepSpec, initials[0].StepSpec)
 	}

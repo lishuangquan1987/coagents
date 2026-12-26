@@ -458,6 +458,22 @@ func (e *Engine) evaluateManualReworkStop(st *RunState, sess *SessionState, pkg 
 				// 无在飞但墓碑未 Settled：仅当停证与释放证据已齐时可调用唯一入口 EvaluateAndSettle 收口；否则 needs-human，不死等。
 				tsd := EvaluateStopProof(ts.StopFacts)
 				unreleased := unreleasedWriteKeys(ts)
+				// 共享预留的普通取消路径：取消时 PendingManualRework 尚未建立，I-1 守卫保留初始写者写键；
+				// 人工打回建立后若停证完整，可在此显式释放——但必须先过与 handover barrier 相同的
+				// “所有共享写者均可闭合”预检（M-1），不得无条件释放未经证实的续改写者写键。
+				if ts.HasStopFacts && tsd.Stopped && len(unreleased) > 0 &&
+					e.scopeIntentSharedWithWriter(st, s) && e.sharedScopeReleaseAllowed(st, s) {
+					closedSteps, _, _ := e.packageClosableWriterSteps(st, pkg)
+					if why := e.sharedWriterHandoverConflict(st, pkg, closedSteps, []string{scopeIntentID(s)}); why != "" {
+						return manualReworkStatusNeedsHuman, fmt.Sprintf("步骤 %s 共享写域无法交接：%s", s.ID, why)
+					}
+					e.tryReleaseScope(st, s)
+					ts, ok, terr = e.scopes.Tombstone(scopeIntentID(s))
+					if terr != nil || !ok {
+						return manualReworkStatusNeedsHuman, fmt.Sprintf("步骤 %s 释放共享写域后重读墓碑失败（ok=%v）：%v；绝不 resume", s.ID, ok, terr)
+					}
+					unreleased = unreleasedWriteKeys(ts)
+				}
 				if !ts.HasStopFacts || !tsd.Stopped || len(unreleased) > 0 {
 					return manualReworkStatusNeedsHuman, fmt.Sprintf("步骤 %s 已终结但写域墓碑未 Settled 且不满足收口条件（phase=%s hasStopFacts=%v unreleased=%d missing=%s）；不无限等待，标 needs-human 并保留墓碑", s.ID, ts.Phase, ts.HasStopFacts, len(unreleased), stopProofDetail(tsd))
 				}
@@ -498,6 +514,16 @@ func (e *Engine) evaluateManualReworkStop(st *RunState, sess *SessionState, pkg 
 //     否则写域不闭合/越界（如 audit 失败、WriteUnknown 写者），标 needs-human 交人，不绕过 P4c 写域安全判据。
 func (e *Engine) manualReworkHandoverBarrier(st *RunState, pkg *PackageState) string {
 	closedSteps, _, _ := e.packageClosableWriterSteps(st, pkg)
+	// 继承共享预留后，一个可闭合写者与一个未经可闭合判据的写者可能共用同一 IntentID；
+	// 若只按 closedSteps 释放共享 Intent，WriteUnknown/越界的续改写者会被一并“洗白”而绕过
+	// P4c 保守阻断。释放前要求：凡与可闭合写者共享 IntentID 的其它非只读、未取消写者，也必须可闭合。
+	closableIntents := make([]string, 0, len(closedSteps))
+	for _, s := range closedSteps {
+		closableIntents = append(closableIntents, scopeIntentID(s))
+	}
+	if why := e.sharedWriterHandoverConflict(st, pkg, closedSteps, closableIntents); why != "" {
+		return why
+	}
 	for _, s := range closedSteps {
 		e.tryReleaseScope(st, s)
 	}
@@ -530,6 +556,65 @@ func (e *Engine) manualReworkHandoverBarrier(st *RunState, pkg *PackageState) st
 		}
 	}
 	return ""
+}
+
+// sharedWriterHandoverConflict 检查与 targetIntents（可闭合/待收口的共享预留）共用 IntentID 的其它
+// 非只读、未取消写者是否都在 closedSteps 中。共享 Intent 一旦释放，其所有写键都会一并放开；因此
+// 不允许 WriteUnknown、非 Done 失败写者或写键越界写者借共享初始写者预留被释放而绕过保守判据。
+func (e *Engine) sharedWriterHandoverConflict(st *RunState, pkg *PackageState, closedSteps []*Step, targetIntents []string) string {
+	target := make(map[string]bool, len(targetIntents))
+	for _, id := range targetIntents {
+		if id != "" {
+			target[id] = true
+		}
+	}
+	if len(target) == 0 {
+		return ""
+	}
+	closed := make(map[string]bool, len(closedSteps))
+	for _, s := range closedSteps {
+		closed[s.ID] = true
+	}
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.WorkPackageID != pkg.ID || s.ReadOnly || s.CancelRequested || closed[s.ID] {
+			continue
+		}
+		if !target[scopeIntentID(s)] || e.sharedWriterStepStructurallyClosable(st, pkg, s) {
+			continue
+		}
+		return fmt.Sprintf("步骤 %s（status=%s, writeState=%s）与可闭合/待收口写者共享写域预留 %s，但未通过可闭合判据（写状态未证实或写键越界）；不能因共享预留被一并释放而交人工打回续写", s.ID, s.Status, writeStateFact(s), scopeIntentID(s))
+	}
+	return ""
+}
+
+// sharedWriterStepStructurallyClosable 判断共享 Intent 的某个非取消写者本身是否满足 P4c 可闭合判据
+// （Done、写状态 Written/None、非只读、非 Unknown、写键全在 owns/outbox）。不要求 ts 已非 Cancelling：
+// 普通取消共享续改后目标 tombstone 正处于 Cancelling；调用方（evaluate 分支）已先验证其完整停证，
+// 随后会释放并 EvaluateAndSettle。其它 Cancelling/Abandoned/未证实者由外围 barrier/停证检查拒绝。
+func (e *Engine) sharedWriterStepStructurallyClosable(st *RunState, pkg *PackageState, s *Step) bool {
+	if s == nil || s.WorkPackageID != pkg.ID || s.ReadOnly || s.CancelRequested || s.Status != StepDone {
+		return false
+	}
+	if s.WriteState != WriteWritten && s.WriteState != WriteNone {
+		return false
+	}
+	ts, ok, err := e.scopes.Tombstone(scopeIntentID(s))
+	if err != nil || !ok || ts.Phase == ScopePhaseAbandoned || ts.UnknownWrite ||
+		len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+		return false
+	}
+	outboxRefs := make(map[string]bool)
+	for _, k := range outboxDomainKeys(st, s) {
+		outboxRefs[DomainScopeRef(k)] = true
+	}
+	for _, k := range ts.WriteKeys {
+		if stepKeyInsideOwns(pkg.Owns, k) || outboxRefs[DomainScopeRef(k)] {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // settlePendingReworkBeforeManualResume 清理可能残留的自动打回意图（例如被人工打回取消的排队自动打回）：
