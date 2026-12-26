@@ -16,7 +16,7 @@ import (
 	"coagents/internal/verdict"
 )
 
-// P7c 测试夹具：沿用 P7b 的真实 Engine/git/共享 worktree fixture 与 auto_merge 旧 helper；
+// P7c 测试夹具：沿用 P7b 的真实 Engine/git、P7d 每成员 worktree fixture 与 auto_merge 旧 helper；
 // 新增 reviewer 步骤的真实 outbox/review.json（含 reviewMeta）输出，覆盖自动派审 + gated 提交全链路。
 
 type p7cReviewOutput struct {
@@ -1093,13 +1093,15 @@ func p7cStartSingleCustom(t *testing.T, runID, spec string, acs []string, analys
 }
 
 // p7cSubmitAnalystContinueCmd 通过 Engine 公共 CmdSubmitStep 提交 analyst 只读续步（不等待其启动/完成）。
-func p7cSubmitAnalystContinueCmd(t *testing.T, e *Engine, runID, stepID, prompt string) CommandResult {
+// worktree 显式指定该续步的工作目录：P7d 每成员 worktree 下 analyst 续步若需与候选 review 同 worktree 互斥
+// （或复现/验证该 worktree 内的 outbox 变化）必须显式指定候选成员 worktree，而不是成员冻结的 init worktree。
+func p7cSubmitAnalystContinueCmd(t *testing.T, e *Engine, runID, stepID, prompt, worktree string) CommandResult {
 	t.Helper()
 	res, err := e.Submit(Command{
 		ID: "p7c-cmd-" + stepID, RunID: runID, Kind: CmdSubmitStep,
 		Payload: mustJSON(SubmitStepPayload{
 			RunID: runID, StepID: stepID, MemberID: "analyst.analyst",
-			Kind: StepKindContinue, Prompt: prompt, ReadOnly: true,
+			Cwd: worktree, Worktree: worktree, Kind: StepKindContinue, Prompt: prompt, ReadOnly: true,
 			ActionPlan: agent.ActionPlan{ID: "ap-" + stepID, MemberID: "analyst.analyst", WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "read-only-role"}},
 		}),
 	})
@@ -1110,9 +1112,9 @@ func p7cSubmitAnalystContinueCmd(t *testing.T, e *Engine, runID, stepID, prompt 
 }
 
 // p7cSubmitAnalystContinue 提交并等待 analyst 只读续步完成。
-func p7cSubmitAnalystContinue(t *testing.T, e *Engine, runID, stepID, prompt string) Step {
+func p7cSubmitAnalystContinue(t *testing.T, e *Engine, runID, stepID, prompt, worktree string) Step {
 	t.Helper()
-	p7cSubmitAnalystContinueCmd(t, e, runID, stepID, prompt)
+	p7cSubmitAnalystContinueCmd(t, e, runID, stepID, prompt, worktree)
 	st := p7WaitStepTerminal(t, e, runID, stepID)
 	if st.Status != StepDone {
 		t.Fatalf("analyst continue %s should complete done: %+v", stepID, st.StepSpec)
@@ -1263,7 +1265,7 @@ func TestP7AutoReviewMutuallyExcludesConcurrentAnalystContinue(t *testing.T) {
 		return rs != nil && rs.Status == StepRunning
 	})
 	const contStepID = "p7c-i1-analyst-continue"
-	p7cSubmitAnalystContinueCmd(t, fx.e, runID, contStepID, "只读续步：更新自己的 spec 说明")
+	p7cSubmitAnalystContinueCmd(t, fx.e, runID, contStepID, "只读续步：更新自己的 spec 说明", fx.env.wtPath)
 	rrQueued := p7Run(fx.e, runID)
 	cont := rrQueued.Steps[contStepID]
 	if cont == nil || cont.Status != StepQueued {
@@ -1440,7 +1442,7 @@ func TestP7AutoReviewMultiShardReviewsRunSerially(t *testing.T) {
 		}
 	}
 	if running != 1 || queued != 1 {
-		t.Fatalf("exactly one review shard may be in flight in shared worktree: running=%d queued=%d", running, queued)
+		t.Fatalf("exactly one review shard may be in flight in the candidate worktree: running=%d queued=%d", running, queued)
 	}
 	if queuedStep == nil || !strings.Contains(queuedStep.Reason, "互斥") {
 		t.Fatalf("queued second shard must carry the real worktree mutex reason: %+v", queuedStep)
@@ -1559,7 +1561,7 @@ func TestP7AutoReviewCoverageUsesDispatchAuthorityRootSpec(t *testing.T) {
 				t.Fatalf("first round must pass at CodeVersion 1: pkg=%+v runNeedsHuman=%v", firstPkg, firstRun.NeedsHuman)
 			}
 			cand1 := autoGitOK(t, fx.env.wtPath, "rev-parse", "HEAD")
-			p7cSubmitAnalystContinue(t, fx.e, tc.runID, "p7c-i2-cont-"+tc.runID, "只读续步补充 spec 说明")
+			p7cSubmitAnalystContinue(t, fx.e, tc.runID, "p7c-i2-cont-"+tc.runID, "只读续步补充 spec 说明", fx.env.wtPath)
 			// analyst 续步确实更新了自己的 outbox artifact（若误用 latest artifact，第二轮 Coverage 会随之漂移）。
 			if got, err := os.ReadFile(filepath.Join(fx.env.wtPath, ".coagents", "outbox", "analyst.analyst", "spec.md")); err != nil || string(got) != tc.nextSpec {
 				t.Fatalf("analyst continue should write later spec artifact to own outbox: err=%v got=%q", err, string(got))
@@ -1641,7 +1643,7 @@ func TestP7AutoReviewAuthorityRootSpecMissingOrCorruptFailsClosed(t *testing.T) 
 				t.Fatalf("first round must pass before root corruption: %q", firstRun.Reason)
 			}
 			cand1 := autoGitOK(t, fx.env.wtPath, "rev-parse", "HEAD")
-			p7cSubmitAnalystContinue(t, fx.e, tc.runID, "p7c-i2-root-cont-"+tc.runID, "只读续步更新 spec artifact")
+			p7cSubmitAnalystContinue(t, fx.e, tc.runID, "p7c-i2-root-cont-"+tc.runID, "只读续步更新 spec artifact", fx.env.wtPath)
 			authDir := p7Run(fx.e, tc.runID).HandoffDir
 			if authDir == "" {
 				authDir = filepath.Join(fx.e.st.RunDir(tc.runID), "handoff")

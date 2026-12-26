@@ -457,6 +457,7 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 		return rejectManualAction(base, nil, "package.merge 当前不可执行：%s", why)
 	}
 	closedSteps, closedIntents, closedKeys := e.packageClosableWriterSteps(st, pkg)
+	peerClosedIntents, peerClosedKeys := e.coMergeClosedAutoScopeIntents(st, pkg, closedIntents)
 	// 5. 候选已是 mission 祖先：只接受能证明本动作/已登记 pending 的对账证据，否则 needs-human，绝不重复合并。
 	if worktree.IsMergedInto(ctx, repo, pc.CandidateSHA, missionRef) {
 		if mergeSHA, proofOK := e.reconcileManualMerge(ctx, st, pkg, req, pc, ""); proofOK {
@@ -470,7 +471,8 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 			fmt.Sprintf("待验收记录声称候选 %s 已发布（mergeCommit=%q），但 Git 核验其不是 mission 分支祖先；拒绝再次合并，保留 pending 与现场待人工对账", shortSHA(req.CandidateSHA), pc.MergeCommit))
 	}
 	// 6. 闭合写域 + 未决写域/StopFacts：未决则 needs-human，不合并并保留 pending 供阻塞解除后重试。
-	unresolved, facts := e.collectUnresolvedAutoScopes(st, sess, closedIntents)
+	closedForUnresolved := append(append([]string(nil), closedIntents...), peerClosedIntents...)
+	unresolved, facts := e.collectUnresolvedAutoScopes(st, sess, closedForUnresolved)
 	if len(unresolved) > 0 {
 		return needs(req.CandidateSHA, "",
 			fmt.Sprintf("人工合并前存在未决写域/未证实停止屏障（%s）；不合并，保留 pending 与写域现场，待阻塞解除后重试", strings.Join(unresolved, ", ")))
@@ -501,6 +503,7 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 	}
 	req.Branch, req.MemberWorktree = branch, wt
 	req.ClosedWriteIntents, req.ClosedWriteKeys = closedIntents, closedKeys
+	req.PeerAutoClosedWriteIntents, req.PeerAutoClosedWriteKeys = peerClosedIntents, peerClosedKeys
 	req.UnresolvedScopes, req.StopFacts = unresolved, facts
 	// claim 只能检查本地字段；实际 merge 前再真实核对 MissionDir 是可解析 HEAD 的工作树、missionRef 可解析，
 	// 避免「摘要已登记、merge enabled，调用时才因 MissionDir 缺失必败」。
@@ -514,6 +517,7 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 		Branch: branch, MemberWorktree: wt,
 		UnresolvedScopes: unresolved, StopFacts: facts,
 		ClosedWriteIntents: closedIntents, ClosedWriteKeys: closedKeys,
+		PeerAutoClosedWriteIntents: peerClosedIntents, PeerAutoClosedWriteKeys: peerClosedKeys,
 		Confirmed: true,
 	})
 	if mergeErr == nil && dec.Merged && dec.MergeSHA != "" {
@@ -675,7 +679,9 @@ func (e *Engine) cmdManualApprove(cmd Command) (CommandResult, error) {
 		return e.manualApproveNeedsHumanResult(st, pkg, p.CandidateSHA, cmd.ID, "候选改动范围/所有权审计未通过，人工放行不能绕过："+aerr.Error())
 	}
 	_, closedIntents, closedKeys := e.packageClosableWriterSteps(st, pkg)
-	unresolved, facts := e.collectUnresolvedAutoScopes(st, sess, closedIntents)
+	peerClosedIntents, peerClosedKeys := e.coMergeClosedAutoScopeIntents(st, pkg, closedIntents)
+	closedForUnresolved := append(append([]string(nil), closedIntents...), peerClosedIntents...)
+	unresolved, facts := e.collectUnresolvedAutoScopes(st, sess, closedForUnresolved)
 	if len(unresolved) > 0 {
 		return e.manualApproveNeedsHumanResult(st, pkg, p.CandidateSHA, cmd.ID,
 			fmt.Sprintf("人工放行前存在未决写域/未证实停止屏障（%s）；不登记待验收候选、不合并，保留现场待阻塞解除后重试", strings.Join(unresolved, ", ")))
@@ -700,6 +706,7 @@ func (e *Engine) cmdManualApprove(cmd Command) (CommandResult, error) {
 		MissionDir: st.MissionDir, MissionRef: missionRef,
 		Gate: gateSum, ManualEvidence: &ev,
 		ClosedWriteIntents: closedIntents, ClosedWriteKeys: closedKeys,
+		PeerAutoClosedWriteIntents: peerClosedIntents, PeerAutoClosedWriteKeys: peerClosedKeys,
 		UnresolvedScopes: unresolved, StopFacts: facts,
 	}
 	pm, perr := e.publicationManagerForRun(st, sess, fm, repo, missionRef)

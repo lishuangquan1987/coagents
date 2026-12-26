@@ -181,9 +181,16 @@ type PublicationRequest struct {
 	// 不构成独立安全边界；只有 Engine 的 packageClosableWriterSteps 会按 StepDone/写入证实/outbox 白名单核验。
 	ClosedWriteIntents []string
 	// ClosedWriteKeys 是 ClosedWriteIntents 对应的已核验允许写键（DomainScopeRef），覆盖 owns 与成员 outbox 白名单。
-	ClosedWriteKeys     []string
-	ManualEvidence      *ManualReviewEvidence
-	ExpectedMissionHead string // 可选：期望的合并前 mission HEAD（用于钉住基点）
+	ClosedWriteKeys []string
+	// PeerAutoClosedWriteIntents/PeerAutoClosedWriteKeys 列出同 run 其它 AutoReview 包中，Engine 已用
+	// packageClosableWriterSteps 严格判据核验干净、且全部 allowed 写键与本包 owns/ClosedWriteKeys 不相交的
+	// 已完成写者预留。它们只用于 admitPublishScope 的“其它未闭合写域”forbidden 扫描忽略：绝不并入当前包的
+	// ClosedWriteIntents/ClosedWriteKeys，不授权本包 owns 覆盖，也不在本包合并后释放或转移；仍归各自包，
+	// 直到各自包合并落盘才释放。
+	PeerAutoClosedWriteIntents []string
+	PeerAutoClosedWriteKeys    []string
+	ManualEvidence             *ManualReviewEvidence
+	ExpectedMissionHead        string // 可选：期望的合并前 mission HEAD（用于钉住基点）
 	// Actor/Reason 可选：人工合并命令的本地审计算子标签与用户理由（由 Engine 从 Command/Payload 填入并写入
 	// merge 审计事件；自动路径为空，不写入事件以免改变既有自动事件字段）。
 	Actor  string
@@ -362,11 +369,14 @@ func ownDomainKeys(repo string, owns []string) []DomainKey {
 }
 
 // admitPublishScope 执行发布写域屏障检查。
-// 未声明 ClosedWriteIntents 时完全走 ScopeManager.Admit；声明时仅等价放宽“本 run 已完成写者预留”的未释放写键：
-// 仍要求这些预留存在、属于本 run、非 Cancelling/Abandoned、无 Unknown 屏障、全部未释放写键落在本包 owns 内，
-// 且其它任何未闭合写域/Unknown/Cancelling/Abandoned 预留照常阻断发布。
+// 未声明 ClosedWriteIntents/PeerAutoClosedWriteIntents 时完全走 ScopeManager.Admit；声明本包 ClosedWriteIntents
+// 时仅等价放宽“本 run 已完成写者预留”的未释放写键：仍要求这些预留存在、属于本 run、非 Cancelling/Abandoned、
+// 无 Unknown 屏障、全部未释放写键落在本包 owns 内，且其它任何未闭合写域/Unknown/Cancelling/Abandoned 预留照常阻断。
+// PeerAutoClosedWriteIntents 只在 Engine 已证明其为同 run 其它 AutoReview 包的干净已完成写者、且其 allowed
+// 写键与本包 owns/ClosedWriteKeys 不相交时，用于忽略 forbidden/other-reserved 扫描中的这些 peer 预留；
+// 不把它们当成当前包 own 可覆盖的闭合写者，也不在本包合并后释放。
 func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDecision {
-	if len(req.ClosedWriteIntents) == 0 {
+	if len(req.ClosedWriteIntents) == 0 && len(req.PeerAutoClosedWriteIntents) == 0 {
 		return m.scope.Admit(ScopeRequest{
 			Kind: "publish", RunID: m.runID, Member: "publication",
 			Write:  DomainSet{Complete: true, Keys: ownDomainKeys(m.repo, req.Owns)},
@@ -406,6 +416,50 @@ func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDeci
 		}
 		closed[id] = true
 	}
+	peerClosed := make(map[string]bool, len(req.PeerAutoClosedWriteIntents))
+	if len(req.PeerAutoClosedWriteIntents) > 0 {
+		currentKeys := append([]DomainKey(nil), ownKeys...)
+		for _, ref := range req.ClosedWriteKeys {
+			k, ok := parseDomainScopeRef(ref)
+			if !ok {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"本包 ClosedWriteKeys 无法解析，不能证明同 run 其它 AutoReview 包写键不相交: " + ref}}
+			}
+			currentKeys = append(currentKeys, k)
+		}
+		peerKeys := make(map[string]bool, len(req.PeerAutoClosedWriteKeys))
+		for _, ref := range req.PeerAutoClosedWriteKeys {
+			k, ok := parseDomainScopeRef(ref)
+			if !ok || k.Kind != "path" || NormalizeScopePath(k.Resource) == "" ||
+				peerPathKeyConflictsCurrent(currentKeys, k) {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它 AutoReview 包闭合写键与当前包重叠或不可判定: " + ref}}
+			}
+			peerKeys[ref] = true
+		}
+		for _, id := range req.PeerAutoClosedWriteIntents {
+			ts, ok, err := m.scope.Tombstone(id)
+			if err != nil {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取同 run 其它 AutoReview 包闭合预留失败: " + err.Error()}}
+			}
+			if !ok {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"声明的同 run 其它 AutoReview 包闭合预留不存在: " + id}}
+			}
+			if ts.RunID != "" && ts.RunID != req.RunID {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它 AutoReview 包闭合预留不属于当前 run: " + id}}
+			}
+			if ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它 AutoReview 包写者预留处于取消/放弃未闭合状态: " + id}}
+			}
+			if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它 AutoReview 包写者预留仍带 Unknown 屏障: " + id}}
+			}
+			for _, k := range unreleasedWriteKeys(ts) {
+				if !peerKeys[DomainScopeRef(k)] {
+					return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它 AutoReview 包写者写键未列入已验证允许集合: " + DomainScopeRef(k)}}
+				}
+			}
+			peerClosed[id] = true
+		}
+	}
 	tombstones, err := m.scope.Store().LoadTombstones()
 	if err != nil {
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取持久化 tombstone 失败: " + err.Error()}}
@@ -423,7 +477,7 @@ func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDeci
 		if len(unreleasedWriteKeys(ts)) == 0 {
 			continue
 		}
-		if closed[ts.IntentID] {
+		if closed[ts.IntentID] || peerClosed[ts.IntentID] {
 			continue
 		}
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"存在其它未闭合写域预留: " + ts.IntentID}}
@@ -432,6 +486,29 @@ func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDeci
 		Allowed: true, Status: ScopeAdmitted,
 		Evidence: fmt.Sprintf("本包已完成写者预留 %d 个均在 owns 内闭合，且无其它未闭合写域/Unknown 屏障", len(closed)),
 	}
+}
+
+// peerPathKeyConflictsCurrent 保守判断 peer 的 allowed path 写键是否与当前包 owns/ClosedWriteKeys 有重叠或不可判定。
+// 任一当前键非 path、空路径或 peer 路径与当前路径相等/父子覆盖，都返回 true（拒绝当作已闭合，保持未决）；
+// 忽略 identity 差异并按路径覆盖保守比较，避免跨 repo identity 形式差异把实际重叠放过。
+func peerPathKeyConflictsCurrent(current []DomainKey, peer DomainKey) bool {
+	if peer.Kind != "path" {
+		return true
+	}
+	rp := NormalizeScopePath(peer.Resource)
+	if rp == "" {
+		return true
+	}
+	for _, ck := range current {
+		if ck.Kind != "path" {
+			return true
+		}
+		rc := NormalizeScopePath(ck.Resource)
+		if rc == "" || rc == rp || pathScopeCovers(rc, rp) || pathScopeCovers(rp, rc) {
+			return true
+		}
+	}
+	return false
 }
 
 // ownCoversClosedKey 判断本包 owns 路径是否覆盖已闭合写者的未释放写键；仅用于同 run 已完成写者预留，
@@ -755,7 +832,11 @@ type ManualWorkRequest struct {
 	// 落在候选 owns/成员 outbox 白名单内通过发布写域屏障，其它未闭合/Unknown/Cancelling 仍阻断。
 	ClosedWriteIntents []string
 	ClosedWriteKeys    []string
-	Confirmed          bool
+	// PeerAutoClosedWriteIntents/PeerAutoClosedWriteKeys 与 PublicationRequest 同义：仅用于 admitPublishScope
+	// 忽略同 run 其它 AutoReview 包的干净闭环预留，不并入当前包 ClosedWriteIntents/Keys，不释放它们。
+	PeerAutoClosedWriteIntents []string
+	PeerAutoClosedWriteKeys    []string
+	Confirmed                  bool
 }
 
 // ManualApproveWork 按用户绑定的精确 candidateSHA/expectedDigest/actionID 合并一次。
@@ -795,8 +876,10 @@ func (m *PublicationManager) ManualApproveWork(ctx context.Context, req ManualWo
 		BaseOID: pc.ReviewedBase, Owns: pc.Owns, RuleDigest: pc.RuleDigest,
 		MissionDir: req.MissionDir, MissionRef: req.MissionRef,
 		Branch: req.Branch, MemberWorktree: req.MemberWorktree,
-		ClosedWriteIntents: append([]string(nil), req.ClosedWriteIntents...),
-		ClosedWriteKeys:    append([]string(nil), req.ClosedWriteKeys...),
+		ClosedWriteIntents:         append([]string(nil), req.ClosedWriteIntents...),
+		ClosedWriteKeys:            append([]string(nil), req.ClosedWriteKeys...),
+		PeerAutoClosedWriteIntents: append([]string(nil), req.PeerAutoClosedWriteIntents...),
+		PeerAutoClosedWriteKeys:    append([]string(nil), req.PeerAutoClosedWriteKeys...),
 	}
 	if m.scope != nil {
 		// 与自动路径一致使用 admitPublishScope：声明了 ClosedWriteIntents 时仅放宽本包已完成写者预留的
@@ -1640,6 +1723,7 @@ func (e *Engine) prepareAutoMergeRequest(ctx context.Context, st *RunState, pkg 
 		branch = b
 	}
 	_, closedIntents, closedKeys := e.packageClosableWriterSteps(st, pkg)
+	peerClosedIntents, peerClosedKeys := e.coMergeClosedAutoScopeIntents(st, pkg, closedIntents)
 	req := PublicationRequest{
 		RunID: st.ID, PackageID: pkg.ID,
 		CandidateSHA: head, ApprovedSHA: approved,
@@ -1648,13 +1732,16 @@ func (e *Engine) prepareAutoMergeRequest(ctx context.Context, st *RunState, pkg 
 		ActionID:   fmt.Sprintf("auto-%s-%s", pkg.ID, shortSHA(head)),
 		Branch:     branch, MemberWorktree: wt,
 		MissionDir: st.MissionDir, MissionRef: missionRef,
-		Gate:               *gate,
-		ReviewArtifact:     head,
-		IntentConfirmed:    true,
-		ClosedWriteIntents: closedIntents,
-		ClosedWriteKeys:    closedKeys,
+		Gate:                       *gate,
+		ReviewArtifact:             head,
+		IntentConfirmed:            true,
+		ClosedWriteIntents:         closedIntents,
+		ClosedWriteKeys:            closedKeys,
+		PeerAutoClosedWriteIntents: peerClosedIntents,
+		PeerAutoClosedWriteKeys:    peerClosedKeys,
 	}
-	req.UnresolvedScopes, req.StopFacts = e.collectUnresolvedAutoScopes(st, sess, closedIntents)
+	closedForUnresolved := append(append([]string(nil), closedIntents...), peerClosedIntents...)
+	req.UnresolvedScopes, req.StopFacts = e.collectUnresolvedAutoScopes(st, sess, closedForUnresolved)
 	return req, ""
 }
 
@@ -1751,8 +1838,98 @@ func stepKeyInsideOwns(owns []string, k agent.DomainKey) bool {
 	return false
 }
 
+// coMergeClosedAutoScopeIntents 为当前 AutoReview 包的 forbidden/未决扫描计算“同 run 其它 AutoReview 包”
+// 可作为 clean 完成写者忽略的 peer 预留。仅当当前 pkg.AutoReview=true，且 other 是 st.PackageOrder 中同 run
+// 另一个 AutoReview 包，经同一个 packageClosableWriterSteps 严格判据得到 clean intents/allowed keys，并且
+// other 的全部 allowed 写键均能证明为 canonical path 键且与当前包 owns + 当前闭包 allowed 写键无路径重叠时才纳入；
+// 任一重叠/不可解析/非 path/identity 不符 → 整个 other 包不纳入（其未释放预留继续按未决阻断）。
+// 返回的 peer intents/keys 只供 collectUnresolvedAutoScopes 与 PublicationRequest.PeerAutoClosed* 的 forbidden
+// 扫描忽略；不并入当前包 ClosedWriteIntents/ClosedWriteKeys，不改变 packageClosableWriterSteps/PackageState
+// 释放语义，不释放或转移任何 tombstone。
+func (e *Engine) coMergeClosedAutoScopeIntents(st *RunState, pkg *PackageState, closedIntents []string) (peerIntents, peerKeys []string) {
+	if st == nil || pkg == nil || !pkg.AutoReview || e.scopes == nil {
+		return nil, nil
+	}
+	_, _, currentAllowed := e.packageClosableWriterSteps(st, pkg)
+	currentClosed := make(map[string]bool, len(closedIntents))
+	for _, id := range closedIntents {
+		currentClosed[id] = true
+	}
+	seenIntent := make(map[string]bool)
+	seenKey := make(map[string]bool)
+	for _, otherID := range st.PackageOrder {
+		other := st.Packages[otherID]
+		if other == nil || other.ID == pkg.ID || !other.AutoReview {
+			continue
+		}
+		_, otherIntents, otherAllowed := e.packageClosableWriterSteps(st, other)
+		if len(otherIntents) == 0 {
+			continue
+		}
+		if !coMergePeerAllowedScopesDisjoint(st, pkg, currentAllowed, otherAllowed) {
+			continue
+		}
+		for _, id := range otherIntents {
+			if id == "" || currentClosed[id] || seenIntent[id] {
+				continue
+			}
+			seenIntent[id] = true
+			peerIntents = append(peerIntents, id)
+		}
+		for _, ref := range otherAllowed {
+			if seenKey[ref] {
+				continue
+			}
+			seenKey[ref] = true
+			peerKeys = append(peerKeys, ref)
+		}
+	}
+	sort.Strings(peerIntents)
+	sort.Strings(peerKeys)
+	return peerIntents, peerKeys
+}
+
+// coMergePeerAllowedScopesDisjoint 严格证明 other AutoReview 包的 allowed 写键与当前包 owns/当前闭包 allowed
+// 写键无重叠：所有 peer 键必须是 canonical identity 的 path 键；当前键必须可解析为 path 键；任一不可判定返回 false。
+func coMergePeerAllowedScopesDisjoint(st *RunState, pkg *PackageState, currentAllowed, peerAllowed []string) bool {
+	if st == nil || pkg == nil {
+		return false
+	}
+	identity := canonicalRepoIdentity(st)
+	current := make([]agent.DomainKey, 0, len(pkg.Owns)+len(currentAllowed))
+	for _, own := range pkg.Owns {
+		norm := NormalizeScopePath(own)
+		if norm == "" {
+			return false
+		}
+		current = append(current, agent.DomainKey{Kind: "path", Identity: identity, Resource: norm})
+	}
+	for _, ref := range currentAllowed {
+		k, ok := parseDomainScopeRef(ref)
+		if !ok || k.Kind != "path" {
+			return false
+		}
+		current = append(current, k)
+	}
+	if len(current) == 0 {
+		return false
+	}
+	for _, ref := range peerAllowed {
+		k, ok := parseDomainScopeRef(ref)
+		if !ok || k.Kind != "path" || k.Identity == "" || k.Identity != identity || NormalizeScopePath(k.Resource) == "" {
+			return false
+		}
+		if peerPathKeyConflictsCurrent(current, k) {
+			return false
+		}
+	}
+	return true
+}
+
 // collectUnresolvedAutoScopes 汇总当前仍未满足实证停止证明的写域/停止事实，供 PublicationManager 门禁复核。
 // closedIntents 是本包已完成写者预留（仍待合并成功后释放），仅非 Unknown/Cancelling/Abandoned 时不计入未决；
+// 调用点可在 closedIntents 中额外传入 coMergeClosedAutoScopeIntents 已严格证明的同 run 其它 AutoReview 包
+// clean 完成写者预留（仅用于本扫描忽略；不会进入 PublicationRequest.ClosedWriteIntents/Keys，也不释放它们）；
 // 同时核对 ScopeManager 墓碑与正式 store OpenTombstones(runID) 双源，与 canAdmit 语义保持一致。
 func (e *Engine) collectUnresolvedAutoScopes(st *RunState, sess *SessionState, closedIntents []string) ([]string, []agent.StopFacts) {
 	seen := map[string]bool{}

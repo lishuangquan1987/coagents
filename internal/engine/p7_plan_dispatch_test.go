@@ -15,7 +15,8 @@ import (
 	"coagents/internal/store"
 )
 
-// P7b 测试夹具：真实 Engine + 真实 git 仓库/共享 worktree + 脚本化 fake runner（真实写文件/提交），
+// P7b 测试夹具：真实 Engine + 真实 git 仓库/每成员 worktree（P7d 自动派发创建；fixture 初始是独立 init/analyst worktree）
+// + 脚本化 fake runner（真实写文件/提交），
 // 复用 auto_merge_test.go 的 autoGit/newAutoMergeEnv 与 engine_test.go 的 scriptedRunner/waitCond。
 
 const (
@@ -112,7 +113,7 @@ type p7TestReviewCfg struct {
 }
 
 // p7DispatchRunner 生成脚本化 runner：analyst 只读无包步骤按调用序号写 outbox/spec.md|plan.json|questions.json；
-// 包写者步骤在共享 worktree 的 owns[0] 写入并真实 git commit + 写成员 outbox/report.md；P7c 起写者完成会触发自动
+// 包写者步骤在各自成员 worktree 的 owns[0] 写入并真实 git commit + 写成员 outbox/report.md；P7c 起写者完成会触发自动
 // 审阅，review step 按可选 reviewPlans 写出合法 outbox/review.json（含 reviewMeta）；未配置 review 计划的 review step
 // 仍以错误返回（用于防空派审/假通过）。
 func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite, reviewPlans ...map[string]p7TestReviewCfg) *scriptedRunner {
@@ -216,7 +217,7 @@ func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite, revi
 
 type p7Fixture struct {
 	t             *testing.T
-	env           *autoMergeEnv
+	env           *p7TestEnv
 	e             *Engine
 	st            *store.Store
 	sid           string
@@ -225,11 +226,20 @@ type p7Fixture struct {
 	analystStepID string
 }
 
-// startP7PlanDispatchFixture 用真实 session.start（首条输入）建立 analyst 只读 initial 步骤；所有成员冻结绑定到
-// 同一个预建 worktree（共享 worktree，P7b 不建任何新 worktree）。MissionRef 留空由 Engine 派生本 run 规范 mission。
+// startP7PlanDispatchFixture 用真实 session.start（首条输入）建立 analyst 只读 initial 步骤；冻结绑定先指向一个
+// 独立的 init/analyst worktree（不预建任何成员 worktree）：P7d 自动派发时再为最终被分配的非只读 coder 成员创建
+// coagents/<run>/<member> 的每成员 worktree；env.wtPath 仍是 coder.c1 的成员 worktree 期望路径。MissionRef 留空
+// 由 Engine 派生本 run 规范 mission。
 func startP7PlanDispatchFixture(t *testing.T, runID string, roles []agent.FrozenRole, runner *scriptedRunner) *p7Fixture {
 	t.Helper()
-	env := newAutoMergeEnv(t, runID, nil)
+	env := newP7PlanTestEnv(t, runID)
+	return startP7PlanDispatchFixtureOnEnv(t, runID, env, roles, runner)
+}
+
+// startP7PlanDispatchFixtureOnEnv 与 startP7PlanDispatchFixture 相同，但由测试先准备 env（例如预置冲突分支/
+// 既有 worktree 以注入失败）；session/analyst 绑定仍指向 env.initDir，不改 frozen rules/digest。
+func startP7PlanDispatchFixtureOnEnv(t *testing.T, runID string, env *p7TestEnv, roles []agent.FrozenRole, runner *scriptedRunner) *p7Fixture {
+	t.Helper()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -248,14 +258,14 @@ func startP7PlanDispatchFixture(t *testing.T, runID string, roles []agent.Frozen
 		bindings = append(bindings, agent.SessionBinding{
 			Member: r.Member, AgentID: r.AgentID, Driver: "fixture",
 			SessionID: agent.SessionID("backend-" + string(r.Member)),
-			Cwd:       env.wtPath, ModelObserved: agent.ModelObserved{EntryVersion: "v1.0.0"},
+			Cwd:       env.initDir, ModelObserved: agent.ModelObserved{EntryVersion: "v1.0.0"},
 		})
 	}
 	sid := "sess-" + runID
 	res, err := e.Submit(Command{
 		ID: "start-" + runID, SessionID: sid, Kind: CmdSessionStart,
 		Payload: mustJSON(StartSessionPayload{
-			RunID: runID, Dir: env.repo, Cwd: env.wtPath, Repo: env.repo,
+			RunID: runID, Dir: env.repo, Cwd: env.initDir, Repo: env.repo,
 			DefaultRole: "analyst", GroupName: "p7-" + runID,
 			WorkMerge: "manual", MergeConfig: "manual", MaxRounds: 3,
 			FrozenRules: agent.FrozenRules{ID: "fr-" + runID, Merge: "work=manual,main=manual", Roles: roles},
@@ -390,7 +400,7 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 	if rr.NeedsHuman || rr.Reason != "" {
 		t.Fatalf("valid plan must not leave needs-human: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
 	}
-	// 共享 worktree 下唯一可启动的是 WP-1；等它真实提交完成，断言 WP-2 仍因依赖未发布而排队。
+	// WP-2 依赖 WP-1，唯一可先启动的是 WP-1；等它真实提交完成，断言 WP-2 仍因依赖未发布而排队。
 	wp1StepID := p7WaitPackageStepStatus(t, fx.e, runID, "WP-1", StepKindInitial, StepDone)
 	waitCond(t, 45*time.Second, "WP-2 queued with dependency reason", func() bool {
 		rr := p7Run(fx.e, runID)
@@ -472,6 +482,7 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 	if p1.Status != PkgPassed || p1.PendingDigest == "" || !p1.ReviewPassed || p2.Status == PkgPublished {
 		t.Fatalf("WP-1 should pass auto review into manual pending; WP-2 must not be published: WP-1=%s pending=%q WP-2=%s", p1.Status, p1.PendingDigest, p2.Status)
 	}
+	wantWorktrees := map[string]string{"WP-1": fx.env.wtPath, "WP-2": p7MemberWorktreePath(fx.env, "coder.c2")}
 	for _, pkg := range []*PackageState{p1, p2} {
 		if !pkg.AutoReview {
 			t.Fatalf("auto-dispatched package %s must set AutoReview=true", pkg.ID)
@@ -479,8 +490,8 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 		if len(pkg.ReviewShards) != 1 {
 			t.Fatalf("auto-dispatched package %s must have exactly one review shard: %+v", pkg.ID, pkg.ReviewShards)
 		}
-		if pkg.Worktree != fx.env.wtPath {
-			t.Fatalf("package %s worktree must be the shared worktree %s, got %s", pkg.ID, fx.env.wtPath, pkg.Worktree)
+		if pkg.Worktree != wantWorktrees[pkg.ID] {
+			t.Fatalf("package %s worktree must be its member worktree %s, got %s", pkg.ID, wantWorktrees[pkg.ID], pkg.Worktree)
 		}
 	}
 	sh1, sh2 := p1.ReviewShards[0], p2.ReviewShards[0]
@@ -511,7 +522,7 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 		t.Fatalf("WP-1 step member/role/readOnly mismatch: %+v", step1.StepSpec)
 	}
 	if step1.Cwd != fx.env.wtPath || step1.Worktree != fx.env.wtPath {
-		t.Fatalf("WP-1 step must run in shared worktree: cwd=%s wt=%s", step1.Cwd, step1.Worktree)
+		t.Fatalf("WP-1 step must run in coder.c1 member worktree: cwd=%s wt=%s", step1.Cwd, step1.Worktree)
 	}
 	if step1.Kind != StepKindInitial || step1.WorkPackageID != "WP-1" || len(step1.Owns) != 1 || step1.Owns[0] != "src/a.txt" {
 		t.Fatalf("WP-1 step kind/package/owns mismatch: %+v", step1.StepSpec)
@@ -527,6 +538,9 @@ func TestP7PlanDispatchCreatesPackagesFromAnalystArtifacts(t *testing.T) {
 	}
 	if step2.MemberID != "coder.c2" || step2.RoleID != "coder" || step2.ReadOnly || step2.Kind != StepKindInitial {
 		t.Fatalf("WP-2 step member/role/readOnly/kind mismatch: %+v", step2.StepSpec)
+	}
+	if step2.Cwd != wantWorktrees["WP-2"] || step2.Worktree != wantWorktrees["WP-2"] {
+		t.Fatalf("WP-2 step must run in coder.c2 member worktree %s: cwd=%s wt=%s", wantWorktrees["WP-2"], step2.Cwd, step2.Worktree)
 	}
 	if !step2.ActionPlan.WriteKeys.Complete || len(step2.ActionPlan.WriteKeys.Keys) != 1 || step2.ActionPlan.WriteKeys.Keys[0].Resource != "src/b.txt" {
 		t.Fatalf("WP-2 step ActionPlan mismatch: %+v", step2.ActionPlan)
@@ -701,21 +715,23 @@ func TestP7PlanDispatchRejectsInvalidPlansWithoutSideEffects(t *testing.T) {
 			wantReason: []string{"owns", "前缀包含"},
 		},
 		{
-			name: "independent packages violate full-order chain", roles: p7BaseRoles([]string{"c1", "c2"}, []string{"r1", "r2"}),
+			// P7d：不同成员独立包已合法；保留拒绝断言改为显式同成员独立包（同成员 worktree 候选叠加会越界）。
+			name: "same-member independent packages violate per-member depends chain", roles: p7BaseRoles([]string{"c1", "c2"}, []string{"r1", "r2"}),
 			write: p7AnalystWrite{Spec: p7SpecTwoAC, Plan: p7PlanJSON(
-				p7PkgSpec{ID: "WP-1", Goal: "独立 1", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
-				p7PkgSpec{ID: "WP-2", Goal: "独立 2", Owns: []string{"src/b.txt"}, ACs: []string{"AC-2"}},
+				p7PkgSpec{ID: "WP-1", Goal: "同成员独立 1", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}, Assignee: "coder.c1"},
+				p7PkgSpec{ID: "WP-2", Goal: "同成员独立 2", Owns: []string{"src/b.txt"}, ACs: []string{"AC-2"}, Assignee: "coder.c1"},
 			)},
-			wantReason: []string{"全序", "depends"},
+			wantReason: []string{"同成员", "coder.c1", "WP-2", "WP-1", "depends"},
 		},
 		{
-			name: "chain skips a prior package", roles: p7BaseRoles([]string{"c1", "c2"}, []string{"r1", "r2"}),
+			// P7d：空 assignee 轮转到同一成员后，后包必须（传递）依赖同成员前序所有包；WP-3 依赖 WP-1 但未依赖 WP-2。
+			name: "chain skips a prior same-member package", roles: p7BaseRoles([]string{"c1"}, []string{"r1", "r2"}),
 			write: p7AnalystWrite{Spec: p7SpecTwoAC, Plan: p7PlanJSON(
 				p7PkgSpec{ID: "WP-1", Goal: "链 1", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
 				p7PkgSpec{ID: "WP-2", Goal: "链 2", Owns: []string{"src/b.txt"}, Depends: []string{"WP-1"}, ACs: []string{"AC-2"}},
 				p7PkgSpec{ID: "WP-3", Goal: "链 3", Owns: []string{"src/c.txt"}, Depends: []string{"WP-1"}, ACs: []string{"AC-1"}},
 			)},
-			wantReason: []string{"全序", "WP-3", "WP-2"},
+			wantReason: []string{"同成员", "coder.c1", "WP-3", "WP-2", "depends"},
 		},
 		{
 			name: "depends on missing package", roles: p7BaseRoles([]string{"c1", "c2"}, []string{"r1", "r2"}),
@@ -1674,7 +1690,8 @@ func TestP7PlanDispatchIgnoresAnalystStepWithoutPlanArtifact(t *testing.T) {
 	}
 }
 
-// p7BindingsForRoles 为全部冻结角色生成同一共享 worktree 的绑定（与 startP7PlanDispatchFixture 同构）。
+// p7BindingsForRoles 为全部冻结角色生成同一 worktree 的绑定（供旧 session.start.Packages 用例；P7d 自动派发
+// fixture 直接用 startP7PlanDispatchFixtureOnEnv 绑定独立 init/analyst worktree）。
 func p7BindingsForRoles(roles []agent.FrozenRole, wtPath string) []agent.SessionBinding {
 	bindings := make([]agent.SessionBinding, 0, len(roles))
 	for _, r := range roles {
@@ -1947,6 +1964,7 @@ func TestP7PlanDispatchHandoffWriteFailureRejectsWithoutPackages(t *testing.T) {
 func TestP7PlanDispatchRegisterFailureRollsBackMemory(t *testing.T) {
 	const runID = "run-p7-regrollback"
 	const sid = "sess-p7-regrollback"
+	env := newP7PlanTestEnv(t, runID)
 	e := p7NewRejectAuditEngine(t, runID)
 	runDir := e.st.RunDir(runID)
 	memberDir := filepath.Join(runDir, "handoff", "members", "analyst.analyst")
@@ -1994,8 +2012,9 @@ func TestP7PlanDispatchRegisterFailureRollsBackMemory(t *testing.T) {
 		},
 	}
 	run := &RunState{
-		ID: runID, SessionID: sid, State: "running", HandoffDir: filepath.Join(runDir, "handoff"),
-		Packages: map[string]*PackageState{}, Steps: map[string]*Step{analystStepID: analystStep}, StepOrder: []string{analystStepID},
+		ID: runID, SessionID: sid, State: "running", Repo: env.repo, BaseOID: env.base, Cwd: env.repo,
+		HandoffDir: filepath.Join(runDir, "handoff"),
+		Packages:   map[string]*PackageState{}, Steps: map[string]*Step{analystStepID: analystStep}, StepOrder: []string{analystStepID},
 	}
 	e.maybeDispatchPlanFromAnalystStep(run, analystStep)
 	if !run.NeedsHuman {
@@ -2033,6 +2052,19 @@ func TestP7PlanDispatchRegisterFailureRollsBackMemory(t *testing.T) {
 	}
 	if msgs := p7FeedWithPrefix(t, e, runID, "feed-system-plan-rejected-"); len(msgs) != 1 {
 		t.Fatalf("register failure should emit one rejected feed: %+v", msgs)
+	}
+	// P7d：本次已创建的 member worktree/branch 在 register 失败后被清理；mission 分支保留（不由失败清理删除）。
+	for _, member := range []string{"coder.c1", "coder.c2"} {
+		if _, err := os.Stat(p7MemberWorktreePath(env, member)); !os.IsNotExist(err) {
+			t.Fatalf("register failure must clean member %s worktree: stat err=%v", member, err)
+		}
+		branch := "coagents/" + runID + "/" + member
+		if _, err := autoGit(env.repo, "show-ref", "--verify", "--hash", "refs/heads/"+branch); err == nil {
+			t.Fatalf("register failure must clean newly created member branch %s", branch)
+		}
+	}
+	if got := autoGitOK(t, env.repo, "rev-parse", "--verify", "refs/heads/coagents/"+runID+"/mission"); got != env.base {
+		t.Fatalf("mission branch must remain at initial base %s after cleanup, got %s", env.base, got)
 	}
 }
 

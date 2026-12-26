@@ -10,11 +10,24 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 )
 
 // reservedMissionLeaf 是 mission 分支在 coagents/<run-id>/ 下的固定保留叶子名。
 const reservedMissionLeaf = "mission"
+
+const memberWorktreeRollbackTimeout = 15 * time.Second
+
+// memberWorktreeAdd 默认执行真实 git worktree add -b；仅测试可替换以注入“git 已部分/完整创建但报告失败”。
+var memberWorktreeAdd = func(ctx context.Context, repo, wtPath, branch, baseOID string) error {
+	_, err := runGit(ctx, repo, "worktree", "add", "-b", branch, wtPath, baseOID)
+	return err
+}
+
+// memberWorktreeRollbackGit 默认即 runGit；仅测试可替换以验证回滚失败时原错与遗留必须一并返回。
+var memberWorktreeRollbackGit = runGit
 
 // Manager 为一个 run 创建和管理隔离 worktree。
 //
@@ -68,6 +81,58 @@ func MemberBranch(runID, memberID string) (string, error) {
 		return "", fmt.Errorf("memberId %q 与 mission 分支保留名冲突", memberID)
 	}
 	return "coagents/" + runID + "/" + memberID, nil
+}
+
+// validateMemberBranchName 只接受 coagents/<run-id>/<member-id> 精确三段成员分支名，且拒绝保留 mission 分支；
+// 用于存在性查询与清理，保证任何调用都不可能误操作 mission/用户分支或其它非本次成员分支。
+func validateMemberBranchName(branch string) error {
+	parts := strings.Split(branch, "/")
+	if len(parts) != 3 || parts[0] != "coagents" {
+		return fmt.Errorf("只允许 coagents/<run-id>/<member-id> 成员分支: %q", branch)
+	}
+	if _, err := MissionBranch(parts[1]); err != nil {
+		return fmt.Errorf("非法成员分支 %q: %w", branch, err)
+	}
+	if err := validateMemberID(parts[2]); err != nil {
+		return fmt.Errorf("非法成员分支 %q: %w", branch, err)
+	}
+	if strings.EqualFold(parts[2], reservedMissionLeaf) {
+		return fmt.Errorf("拒绝操作保留 mission 分支: %q", branch)
+	}
+	return nil
+}
+
+// MemberBranchExists 精确查询成员分支 refs/heads/<branch> 是否存在；仅接受 coagents/<run>/<member> 形态。
+func MemberBranchExists(ctx context.Context, repo, branch string) (bool, error) {
+	if err := validateMemberBranchName(branch); err != nil {
+		return false, err
+	}
+	_, _, err := runGitRaw(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if err == nil {
+		return true, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("检查成员分支 %s 是否存在失败: %w", branch, err)
+}
+
+// DeleteMemberBranch 删除指定的本次新建成员分支（幂等：不存在返回 nil）。仅允许 coagents/<run>/<member>
+// 且拒绝 mission；绝不触碰其它分支。调用方必须自行确认该分支是本次新建的（例如仅在 CreateMemberWorktreeAt
+// 成功返回后记录）；本 helper 只提供命名范围安全，不判断归属。
+func DeleteMemberBranch(ctx context.Context, repo, branch string) error {
+	exists, err := MemberBranchExists(ctx, repo, branch)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	if _, err := runGit(ctx, repo, "branch", "-D", branch); err != nil {
+		return fmt.Errorf("删除本次新建成员分支 %s 失败: %w", branch, err)
+	}
+	return nil
 }
 
 func validateMemberID(memberID string) error {
@@ -311,6 +376,9 @@ func (m *Manager) CreateMemberWorktree(ctx context.Context, memberID string) (Me
 }
 
 // CreateMemberWorktreeAt 从指定 base（空则取当前 mission HEAD）创建成员 worktree。
+// 创建前已确认 target path 与成员分支都不存在；若 git worktree add 失败（含 branch 已建后 admin/path/checkout
+// 失败），用 fresh 超时 ctx 回滚本次调用可能留下的 branch、worktree path 与 admin 目录残留，绝不触碰调用前既有
+// 分支/路径/其它 worktree；回滚失败会把原错与如实遗留一并返回。
 func (m *Manager) CreateMemberWorktreeAt(ctx context.Context, memberID, baseOID string) (MemberWorktree, error) {
 	branch, err := MemberBranch(m.RunID, memberID)
 	if err != nil {
@@ -335,10 +403,100 @@ func (m *Manager) CreateMemberWorktreeAt(ctx context.Context, memberID, baseOID 
 	if err := os.MkdirAll(m.WorktreesDir, 0o755); err != nil {
 		return MemberWorktree{}, err
 	}
-	if _, err := runGit(ctx, m.Repo, "worktree", "add", "-b", branch, wtPath, baseOID); err != nil {
+	// 在创建前记录 worktree admin 目录已有条目；失败回滚时只清理“新增且 gitdir 指向本次 wtPath”的条目。
+	var adminDir string
+	var adminBefore map[string]bool
+	if common, cdErr := gitCommonDir(ctx, m.Repo); cdErr == nil {
+		adminDir = filepath.Join(common, "worktrees")
+		if entries, rerr := os.ReadDir(adminDir); rerr == nil {
+			adminBefore = make(map[string]bool, len(entries))
+			for _, e := range entries {
+				adminBefore[e.Name()] = true
+			}
+		} else if os.IsNotExist(rerr) {
+			adminBefore = map[string]bool{}
+		}
+	}
+	if err := memberWorktreeAdd(ctx, m.Repo, wtPath, branch, baseOID); err != nil {
+		rbErr := rollbackMemberWorktreeCreate(m.Repo, wtPath, branch, adminDir, adminBefore)
+		if rbErr != nil {
+			return MemberWorktree{}, fmt.Errorf("%w；回滚本次新建成员 worktree/branch 失败，遗留: %v", err, rbErr)
+		}
 		return MemberWorktree{}, err
 	}
 	return MemberWorktree{MemberID: memberID, Branch: branch, Path: wtPath, BaseOID: baseOID}, nil
+}
+
+// rollbackMemberWorktreeCreate 只针对本次调用在创建前确认不存在的精确成员 branch/wtPath 做回滚：
+// fresh 15s ctx 下先尝试 git worktree remove --force --force，再清理由本次失败可能残留的 wtPath 目录、本次
+// 新增且 gitdir 精确指向 wtPath 的 admin 条目，最后删除本次新建成员分支。既有 admin 条目（adminBefore 中已存在）
+// 或无法证明归属的条目绝不触碰；返回的实际清理失败与原始 add 错误由调用方一并保留。
+func rollbackMemberWorktreeCreate(repo, wtPath, branch, adminDir string, adminBefore map[string]bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), memberWorktreeRollbackTimeout)
+	defer cancel()
+	var errs []error
+	// 路径/登记可能已由 git 创建；未登记时本命令报错可忽略，最终以实际残留为准。
+	_, _ = memberWorktreeRollbackGit(ctx, repo, "worktree", "remove", "--force", "--force", wtPath)
+	if _, statErr := os.Stat(wtPath); statErr == nil {
+		if err := os.RemoveAll(wtPath); err != nil {
+			errs = append(errs, fmt.Errorf("清理残留 worktree 路径 %s: %w", wtPath, err))
+		}
+	} else if !os.IsNotExist(statErr) {
+		errs = append(errs, fmt.Errorf("检查残留 worktree 路径 %s: %w", wtPath, statErr))
+	}
+	if adminDir != "" && adminBefore != nil {
+		if entries, rerr := os.ReadDir(adminDir); rerr == nil {
+			for _, e := range entries {
+				if adminBefore[e.Name()] || !e.IsDir() {
+					continue
+				}
+				entryPath := filepath.Join(adminDir, e.Name())
+				if !memberWorktreeAdminPointsTo(entryPath, wtPath) {
+					continue
+				}
+				if err := os.RemoveAll(entryPath); err != nil {
+					errs = append(errs, fmt.Errorf("清理残留 worktree admin %s: %w", entryPath, err))
+				}
+			}
+		}
+	}
+	if err := rollbackCreatedMemberBranch(ctx, repo, branch); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// rollbackCreatedMemberBranch 删除本次新建的精确成员分支；查询失败时仍尝试强制删除并保留查询/删除错误。
+func rollbackCreatedMemberBranch(ctx context.Context, repo, branch string) error {
+	_, showErr := memberWorktreeRollbackGit(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if showErr == nil {
+		if _, delErr := memberWorktreeRollbackGit(ctx, repo, "branch", "-D", branch); delErr != nil {
+			return fmt.Errorf("删除本次新建成员分支 %s 失败: %v", branch, delErr)
+		}
+		return nil
+	}
+	var ee *exec.ExitError
+	if errors.As(showErr, &ee) && ee.ExitCode() == 1 {
+		return nil // 分支不存在（尚未创建或已清理）
+	}
+	if _, delErr := memberWorktreeRollbackGit(ctx, repo, "branch", "-D", branch); delErr != nil {
+		return fmt.Errorf("回滚本次新建成员分支 %s 失败（查询: %v；删除: %v）", branch, showErr, delErr)
+	}
+	return nil
+}
+
+// memberWorktreeAdminPointsTo 判断一个新增 admin 条目的 gitdir 是否精确指向本次 wtPath/.git。
+func memberWorktreeAdminPointsTo(entryPath, wtPath string) bool {
+	b, err := os.ReadFile(filepath.Join(entryPath, "gitdir"))
+	if err != nil {
+		return false
+	}
+	got := filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(b))))
+	want := filepath.Clean(filepath.Join(wtPath, ".git"))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(got, want)
+	}
+	return got == want
 }
 
 // CreateReviewerWorktree 为 reviewer 创建独立 detached worktree 并核验 HEAD 精确等于 OID 且不在分支上。

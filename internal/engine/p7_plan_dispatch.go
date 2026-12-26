@@ -1,15 +1,18 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"coagents/internal/agent"
 	"coagents/internal/store"
 	"coagents/internal/verdict"
+	"coagents/internal/worktree"
 )
 
 // P7b：analyst 只读无包步骤产出 spec.md/plan.json 后，在 Engine 单线程 loop 内校验权威 artifact 并自动派发工作包。
@@ -21,6 +24,25 @@ const planRejectedReasonPrefix = "自动派发工作包被拒绝："
 
 // autoPlanPackageIDPattern 收紧 LLM 产出的包 ID：它会被拼入 pending 文件名、卡片与步骤 ID，禁止路径/空白/控制字符。
 var autoPlanPackageIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+const (
+	autoPlanWorktreeTimeout        = 30 * time.Second
+	autoPlanWorktreeCleanupTimeout = 30 * time.Second
+)
+
+// 可替换的清理函数仅用于测试注入清理失败（生产默认即 worktree.CleanupWorktree / worktree.DeleteMemberBranch）。
+var (
+	autoPlanCleanupWorktree    = worktree.CleanupWorktree
+	autoPlanDeleteMemberBranch = worktree.DeleteMemberBranch
+)
+
+// autoPlanCreatedWorktree 记录本次派发成功创建的成员 worktree（P7d 失败清理只允许触碰这些确定由本次新建的
+// path/branch；创建前已存在的分支/路径不在列表内，绝不删除）。
+type autoPlanCreatedWorktree struct {
+	MemberID agent.MemberID
+	Branch   string
+	Path     string
+}
 
 // autoPlanDispatch 是一次已通过全部校验、等待写入状态的派发计划。
 // 它只存在于 loop 内的单次调用中；不改写 plan.json 原件（assignee 分配只进入内存状态与 prompt）。
@@ -94,6 +116,15 @@ func (e *Engine) maybeDispatchPlanFromAnalystStep(st *RunState, step *Step) {
 		e.rejectAutoPlan(st, step, d.PlanDigest, d.SpecDigest, "写入权威 handoff（spec.md/plan.json）失败，未派发任何工作包: "+err.Error())
 		return
 	}
+	// P7d 方案 A：在全部校验/分配完成、权威 handoff 写入后、registerPackages 前，为每个最终被分配的非只读
+	// coder 写成员（去重，包序稳定）创建基于初始 st.BaseOID 的每成员 worktree/branch；失败时 helper 已清理本次
+	// 成功创建的部分，返回真实原因（含遗留），此处零包零步骤直接拒绝，后续有效重试可再次创建。
+	worktrees, createdWorktrees, werr := e.createAutoPlanMemberWorktrees(st, d.Packages)
+	if werr != nil {
+		e.rejectAutoPlan(st, step, d.PlanDigest, d.SpecDigest,
+			"创建每成员 worktree 失败（未创建任何工作包/步骤；权威 handoff 已写入为残留）: "+werr.Error())
+		return
+	}
 	// registerPackages 极端失败时回滚内存新增（包、步骤、调度队列、seq）；权威 handoff 残留可接受且重试写同字节。
 	pkgSnap := make(map[string]*PackageState, len(st.Packages))
 	for id, ps := range st.Packages {
@@ -107,15 +138,20 @@ func (e *Engine) maybeDispatchPlanFromAnalystStep(st *RunState, step *Step) {
 	stepOrderSnap := append([]string(nil), st.StepOrder...)
 	queueSnap := append([]*queuedJob(nil), e.queue...)
 	seqSnap := e.seq
-	if err := e.registerPackages(st, d.Packages, d.Shards, nil, nil, d.Prompts, false); err != nil {
+	if err := e.registerPackages(st, d.Packages, d.Shards, nil, worktrees, d.Prompts, false); err != nil {
 		st.Packages = pkgSnap
 		st.PackageOrder = pkgOrderSnap
 		st.Steps = stepSnap
 		st.StepOrder = stepOrderSnap
 		e.queue = queueSnap
 		e.seq = seqSnap
-		e.rejectAutoPlan(st, step, d.PlanDigest, d.SpecDigest,
-			"创建工作包失败（已回滚内存新增，无任何工作包/步骤；权威 handoff 若已写入仅为残留）: "+err.Error())
+		// registerPackages 失败时本次新建的成员 worktree/branch 尚未执行任何工作包：best-effort 清理；
+		// 清理失败不掩盖原 register 错误，只在 cause 后如实追加遗留。
+		cause := "创建工作包失败（已回滚内存新增，无任何工作包/步骤；权威 handoff 若已写入仅为残留）: " + err.Error()
+		if leftovers := cleanupAutoPlanMemberWorktrees(firstNonEmpty(st.Repo, e.repo), st.BaseOID, createdWorktrees); len(leftovers) > 0 {
+			cause += "；清理本次新建成员 worktree/branch 遗留: " + strings.Join(leftovers, "；")
+		}
+		e.rejectAutoPlan(st, step, d.PlanDigest, d.SpecDigest, cause)
 		return
 	}
 	for _, wp := range d.Packages {
@@ -196,7 +232,8 @@ func (e *Engine) latestAnalystArtifact(st *RunState, sess *SessionState, name st
 
 // buildAutoPlanDispatch 只读校验并构造派发计划：KnownACs 来自 spec.md（非空才可用）、CoderMemberIDs 来自冻结
 // 非只读 coder、reviewerIDs 来自冻结只读 reviewer；ValidatePlan 后用额外硬校验收紧包 ID/空 AC/owns 重叠/
-// 全节点环与共享 worktree 全序依赖链。任何错误都发生在改内存状态前。
+// 全节点环，并在最终 assignee 分配后检查同成员多包必须 depends 形成先后链（不同成员独立包允许）。任何错误
+// 都发生在改内存状态前。
 func (e *Engine) buildAutoPlanDispatch(sess *SessionState, specBytes, planBytes []byte) (*autoPlanDispatch, error) {
 	spans, err := verdict.IndexSpecACs(specBytes)
 	if err != nil {
@@ -225,10 +262,11 @@ func (e *Engine) buildAutoPlanDispatch(sess *SessionState, specBytes, planBytes 
 	if err != nil {
 		return nil, fmt.Errorf("plan.json 校验失败: %w", err)
 	}
-	if err := validateAutoPlan(plan, coderIDs); err != nil {
+	// 先按包索引/显式 assignee 完成最终分配，再做同成员依赖链校验，避免空 assignee 轮转后的同成员漏检。
+	pkgs := assignAutoPackages(plan, coderIDs)
+	if err := validateAutoPlan(plan, pkgs, coderIDs); err != nil {
 		return nil, err
 	}
-	pkgs := assignAutoPackages(plan, coderIDs)
 	shards := buildAutoReviewShards(sess, pkgs, reviewerIDs)
 	prompts := make(map[string]string, len(pkgs))
 	for _, wp := range pkgs {
@@ -295,8 +333,10 @@ func autoPlanReviewerIDs(sess *SessionState) ([]agent.MemberID, error) {
 }
 
 // validateAutoPlan 是 verdict.ValidatePlan 之外 P7 自动路径必须补的硬校验：包 ID 白名单、每包 AC 非空、
-// 跨包 owns 规范化后相等或父子前缀包含、全节点依赖环、共享 worktree 下包序全序链（packages[i] 传递依赖所有前序包）。
-func validateAutoPlan(plan *agent.Plan, coderIDs []agent.MemberID) error {
+// 跨包 owns 规范化后相等或父子前缀包含、全节点依赖环；P7d 每成员 worktree 后的依赖约束为：对最终 Assignee
+// 相同的多个包，按包序后者必须（传递）依赖所有同成员前序包（否则同成员 worktree 候选叠加会越界）；不同成员
+// 独立包无需 depends（各自 worktree 从初始 base 分叉、owns 已强制不相交）。
+func validateAutoPlan(plan *agent.Plan, pkgs []agent.WorkPackage, coderIDs []agent.MemberID) error {
 	if plan == nil || len(plan.Packages) == 0 {
 		return errors.New("plan 至少包含一个工作包")
 	}
@@ -345,15 +385,24 @@ func validateAutoPlan(plan *agent.Plan, coderIDs []agent.MemberID) error {
 	for _, wp := range plan.Packages {
 		deps[wp.ID] = wp.Depends
 	}
-	for i := 1; i < len(plan.Packages); i++ {
-		cur := plan.Packages[i].ID
-		reach := autoPlanTransitiveDeps(deps, cur)
-		for j := 0; j < i; j++ {
-			prev := plan.Packages[j].ID
-			if !reach[prev] {
-				return fmt.Errorf("共享 worktree 下自动派发的多包必须按 depends 形成全序发布链：工作包 %s 未（传递）依赖前序工作包 %s；请补充 depends、拆分为多次 plan 或减少包数（或启用每成员 worktree，P7d）", cur, prev)
+	if len(pkgs) != len(plan.Packages) {
+		return fmt.Errorf("工作包分配结果数量 %d 与 plan 包数量 %d 不一致", len(pkgs), len(plan.Packages))
+	}
+	seenByMember := make(map[string][]string, len(coderIDs))
+	for _, wp := range pkgs {
+		if wp.Assignee == "" || !coderSet[wp.Assignee] {
+			return fmt.Errorf("工作包 %s 的最终 assignee %q 不是冻结会话中可用的非只读 coder 成员", wp.ID, wp.Assignee)
+		}
+		prevs := seenByMember[wp.Assignee]
+		if len(prevs) > 0 {
+			reach := autoPlanTransitiveDeps(deps, wp.ID)
+			for _, prev := range prevs {
+				if !reach[prev] {
+					return fmt.Errorf("每成员 worktree 下同一成员 %s 的多个工作包必须按 depends 形成先后链：工作包 %s 未（传递）依赖同成员前序工作包 %s；请为同成员包补充 depends 链，或将独立包分配给不同成员/拆分多次 plan", wp.Assignee, wp.ID, prev)
+				}
 			}
 		}
+		seenByMember[wp.Assignee] = append(seenByMember[wp.Assignee], wp.ID)
 	}
 	return nil
 }
@@ -457,6 +506,128 @@ func assignAutoPackages(plan *agent.Plan, coderIDs []agent.MemberID) []agent.Wor
 		out[i] = wp
 	}
 	return out
+}
+
+// autoPlanWriterMembers 按最终包序返回去重后的写成员（只含最终 Assignee 非空的包）；同成员多包共享其
+// member worktree，因此每个成员只创建/清理一次。
+func autoPlanWriterMembers(pkgs []agent.WorkPackage) []agent.MemberID {
+	seen := make(map[agent.MemberID]bool, len(pkgs))
+	out := make([]agent.MemberID, 0, len(pkgs))
+	for _, wp := range pkgs {
+		m := agent.MemberID(wp.Assignee)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+// createAutoPlanMemberWorktrees 在 plan 校验/分配完成、权威 handoff 写入后、registerPackages 前，为每个最终
+// 被分配的非只读 coder 写成员（去重）创建基于初始 st.BaseOID 的 member worktree（coagents/<run>/<member> 分支、
+// <repo>/.coagents/worktrees/<run>/<member> 路径），返回 pkgID→worktree path 与本次成功创建记录。
+// 每个成员使用独立 30s 调用 ctx（NewManager 亦独立 30s），前/慢成员不耗尽后续成员预算；CreateMemberWorktreeAt
+// 自身负责单次部分失败回滚。任一步失败：已成功创建的 member worktree+branch 用 fresh ctx 做 best-effort 清理
+// （CleanupWorktree allowDiscard=true + 精确 DeleteMemberBranch；创建前已存在的分支/路径绝不触碰），
+// 清理失败仅追加说明、绝不掩盖原始错误；成功清理后同 run 有效重试可再次创建。
+func (e *Engine) createAutoPlanMemberWorktrees(st *RunState, pkgs []agent.WorkPackage) (map[string]string, []autoPlanCreatedWorktree, error) {
+	repo := firstNonEmpty(st.Repo, e.repo)
+	if strings.TrimSpace(repo) == "" {
+		return nil, nil, errors.New("缺少仓库路径，无法创建每成员 worktree")
+	}
+	members := autoPlanWriterMembers(pkgs)
+	if len(members) == 0 {
+		return nil, nil, errors.New("自动派发包没有可创建 worktree 的写成员（最终 assignee 为空）")
+	}
+	setupCtx, cancelSetup := context.WithTimeout(context.Background(), autoPlanWorktreeTimeout)
+	wm, err := worktree.NewManager(setupCtx, repo, st.ID, st.BaseOID)
+	cancelSetup()
+	if err != nil {
+		return nil, nil, fmt.Errorf("初始化每成员 worktree 管理器失败（mission/base 上下文）: %w", err)
+	}
+	created := make([]autoPlanCreatedWorktree, 0, len(members))
+	var createErr error
+	for _, member := range members {
+		// 每成员 fresh 30s ctx：慢/先前成员的 git 耗时不会让后成员只剩残余预算。
+		wt, cerr := func() (worktree.MemberWorktree, error) {
+			memberCtx, cancelMember := context.WithTimeout(context.Background(), autoPlanWorktreeTimeout)
+			defer cancelMember()
+			branch, berr := worktree.MemberBranch(st.ID, string(member))
+			if berr != nil {
+				return worktree.MemberWorktree{}, fmt.Errorf("成员 %s 的 worktree 分支名不合法: %w", member, berr)
+			}
+			// 创建前先精确检查分支是否已存在：已存在则直接拒绝，不调用 Create、不进入待清理列表 → 绝不删除既有分支。
+			existed, xerr := worktree.MemberBranchExists(memberCtx, repo, branch)
+			if xerr != nil {
+				return worktree.MemberWorktree{}, fmt.Errorf("检查成员 %s 分支是否已存在失败: %w", member, xerr)
+			}
+			if existed {
+				return worktree.MemberWorktree{}, fmt.Errorf("创建成员 %s 的 worktree/分支失败: 成员分支已存在（拒绝重名）: %s", member, branch)
+			}
+			createdWt, createErr := wm.CreateMemberWorktreeAt(memberCtx, string(member), st.BaseOID)
+			if createErr != nil {
+				return worktree.MemberWorktree{}, fmt.Errorf("创建成员 %s 的 worktree/分支失败: %w", member, createErr)
+			}
+			return createdWt, nil
+		}()
+		if cerr != nil {
+			createErr = cerr
+			break
+		}
+		// 只有 CreateMemberWorktreeAt 成功返回的 path/branch 才进入本次新建记录；清理只遍历该列表。
+		created = append(created, autoPlanCreatedWorktree{MemberID: member, Branch: wt.Branch, Path: wt.Path})
+	}
+	if createErr != nil {
+		leftovers := cleanupAutoPlanMemberWorktrees(repo, st.BaseOID, created)
+		if len(leftovers) > 0 {
+			return nil, nil, fmt.Errorf("%w；清理本次新建成员 worktree/branch 遗留: %s", createErr, strings.Join(leftovers, "；"))
+		}
+		return nil, nil, createErr
+	}
+	byMember := make(map[agent.MemberID]string, len(created))
+	for _, c := range created {
+		byMember[c.MemberID] = c.Path
+	}
+	paths := make(map[string]string, len(pkgs))
+	for _, wp := range pkgs {
+		p := byMember[agent.MemberID(wp.Assignee)]
+		if p == "" {
+			err := fmt.Errorf("内部错误：工作包 %s 的写成员 %s 没有本次创建的 member worktree", wp.ID, wp.Assignee)
+			if leftovers := cleanupAutoPlanMemberWorktrees(repo, st.BaseOID, created); len(leftovers) > 0 {
+				err = fmt.Errorf("%w；清理本次新建成员 worktree/branch 遗留: %s", err, strings.Join(leftovers, "；"))
+			}
+			return nil, nil, err
+		}
+		paths[wp.ID] = p
+	}
+	return paths, created, nil
+}
+
+// cleanupAutoPlanMemberWorktrees 逆序 best-effort 清理本次成功创建的 member worktree 与其精确分支：
+// 先 CleanupWorktree(keepRef=初始 base, allowDiscard=true)，再 DeleteMemberBranch（只接受本次 created 列表中的
+// coagents/<run>/<member>）。返回真实遗留描述；清理失败不影响/不覆盖调用方原错误。
+func cleanupAutoPlanMemberWorktrees(repo, baseOID string, created []autoPlanCreatedWorktree) []string {
+	if len(created) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), autoPlanWorktreeCleanupTimeout)
+	defer cancel()
+	var leftovers []string
+	for i := len(created) - 1; i >= 0; i-- {
+		c := created[i]
+		if c.Path != "" {
+			if err := autoPlanCleanupWorktree(ctx, repo, c.Path, baseOID, true); err != nil {
+				leftovers = append(leftovers, fmt.Sprintf("成员 %s worktree %s: %v", c.MemberID, c.Path, err))
+			}
+		}
+		if c.Branch != "" {
+			if err := autoPlanDeleteMemberBranch(ctx, repo, c.Branch); err != nil {
+				leftovers = append(leftovers, fmt.Sprintf("成员 %s branch %s: %v", c.MemberID, c.Branch, err))
+			}
+		}
+	}
+	return leftovers
 }
 
 // buildAutoReviewShards 为每个自动派发包构造恰好 1 个只读审阅分片：ShardID=<pkgID>-sh1、Member 按包索引
@@ -618,7 +789,7 @@ func (e *Engine) recordPlanDispatched(st *RunState, step *Step, d *autoPlanDispa
 	for _, id := range d.ReviewerIDs {
 		reviewerStrs = append(reviewerStrs, string(id))
 	}
-	body := fmt.Sprintf("已从 analyst 步骤 %s 的权威 handoff（spec.md + plan.json）自动派发 %d 个工作包（每个包 1 个只读审阅分片，AutoReview=true；审阅尚未执行）：%s。工作包按 depends 全序链串行准入。",
+	body := fmt.Sprintf("已从 analyst 步骤 %s 的权威 handoff（spec.md + plan.json）自动派发 %d 个工作包（每成员独立 worktree，同成员多包共享其 worktree；每个包 1 个只读审阅分片，AutoReview=true；审阅尚未执行）：%s。不同成员独立包可无 depends，但调度仍受既有成员/写域/读域/依赖规则约束，不保证并行（不夸大并行能力）。",
 		step.ID, len(d.Packages), strings.Join(details, "、"))
 	rec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 		Kind: "plan.dispatched", StepID: step.ID, MemberID: string(step.MemberID), Body: body,
