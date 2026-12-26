@@ -369,3 +369,78 @@ func TestManualReworkEvaluateReleasesHeldSharedKeysOnlyAfterSharedWriterPrecheck
 		}
 	})
 }
+
+// TestSecondPackageFreshIntentAfterPriorPublishAdmits 固化“同成员第二包（新 initial 步骤）”的写域边界：
+// 第二包不在 inheritWriterScopeIntent 的范围内（只覆盖同包 rework/resume），不会复用第一包的 IntentID；
+// 但它与第一包共用同成员 outbox 键。第一包未发布前，旧的活跃预留会拒绝第二包新 Intent 的 Admit；
+// 第一包发布（tryReleaseScope 真实释放全部写键）后，第二包自己的新 Intent 可预留并放行写入+outbox。
+// 该测试回答 Round 18 登记中“第二包写域/outbox 预留是否仍被旧预留阻断”的疑问；真实第二包端到端未在此覆盖。
+func TestSecondPackageFreshIntentAfterPriorPublishAdmits(t *testing.T) {
+	e, st, initial, writeKey := newWriterScopeFixture(t)
+	firstIntent := scopeIntentID(initial)
+	secondKey := agent.DomainKey{Kind: "path", Identity: writeKey.Identity, Resource: "src/b.txt"}
+	firstStep := st.Steps[st.StepOrder[0]]
+	// 同成员 WP-2（depends WP-1）共享同一成员 worktree/outbox，但 owns 与第一包不交。
+	st.Packages["WP-2"] = &PackageState{ID: "WP-2", Owns: []string{"src/b.txt"}, Depends: []string{"WP-1"}, Assignee: "coder.c1", Status: PkgRunning}
+	second := &Step{
+		StepSpec: StepSpec{
+			ID: "step-pkg-WP-2-1", RunID: st.ID, WorkPackageID: "WP-2", MemberID: "coder.c1", Kind: StepKindInitial,
+			Worktree: firstStep.Worktree, Cwd: firstStep.Cwd, OutboxOwns: []string{"outbox/report.md"},
+			ActionPlan: agent.ActionPlan{ID: "ap-WP-2-1", MemberID: "coder.c1", WriteKeys: agent.DomainSet{Complete: true, Keys: []agent.DomainKey{secondKey}}},
+		},
+		Status: StepQueued,
+	}
+	st.Steps[second.ID] = second
+	st.StepOrder = append(st.StepOrder, second.ID)
+	// 第二包是新 initial，不是续改：不得继承第一包 IntentID。
+	e.inheritWriterScopeIntent(st, second)
+	if second.ScopeIntentID != "" {
+		t.Fatalf("fresh initial step of a later package must not inherit the prior package intent: got %q", second.ScopeIntentID)
+	}
+	if err := e.reserveScopeTombstone(st, second); err != nil {
+		t.Fatalf("reserve second package fresh intent: %v", err)
+	}
+	secondIntent := scopeIntentID(second)
+	if secondIntent == firstIntent {
+		t.Fatalf("second package must use its own fresh IntentID, got shared %q", secondIntent)
+	}
+	ts2, ok, err := e.scopes.Tombstone(secondIntent)
+	if err != nil || !ok {
+		t.Fatalf("second package tombstone missing: ok=%v err=%v", ok, err)
+	}
+	secondKeys := append([]agent.DomainKey{secondKey}, outboxDomainKeys(st, second)...)
+	admit := func() ScopeDecision {
+		return e.scopes.Admit(ScopeRequest{
+			IntentID: secondIntent, ScopeRevision: ts2.Revision, Member: "coder.c1", RunID: st.ID,
+			Kind: "tool", ToolName: "write", Plan: second.ActionPlan,
+			Write: agent.DomainSet{Complete: true, Keys: secondKeys}, Frozen: ScopePermission{Sandbox: "workspace-write"},
+		})
+	}
+	// 第一包尚未发布：旧的活跃预留仍占着同成员 outbox 键，第二包新 Intent 的写入/outbox 被拒。
+	// 说明：该状态是手工提前 reserve 构造的 ScopeManager 重叠边界；正常 depends 调度会等 WP-1
+	// published 后才准入 WP-2（canAdmit 依赖硬闸门），不会在发布前运行第二包。
+	if dec := admit(); dec.Allowed {
+		t.Fatalf("before prior package publish, a fresh second-package intent must be blocked by the still-active old reservation: %+v", dec)
+	} else if why := strings.Join(dec.Reasons, " | "); !strings.Contains(why, firstIntent) || !strings.Contains(why, "未释放写域重叠") {
+		t.Fatalf("pre-publish block must name the prior writer reservation %q: %+v", firstIntent, dec)
+	}
+	// 第一包发布：按生产路径 tryReleaseScope 释放其写入步骤的预留写键（PkgPublished 是允许释放路径）。
+	st.Packages["WP-1"].Status = PkgPublished
+	e.tryReleaseScope(st, initial)
+	ts1, ok, err := e.scopes.Tombstone(firstIntent)
+	if err != nil || !ok || !allTombstoneKeysReleased(ts1) {
+		t.Fatalf("published first package must release all its writer keys: ok=%v err=%v ts=%+v", ok, err, ts1)
+	}
+	// 第二包自己的预留未被第一包发布释放，仍完整持有自己的写键与 outbox 键。
+	if ts2, ok, err = e.scopes.Tombstone(secondIntent); err != nil || !ok || ts2.Phase != ScopePhaseReserved || allTombstoneKeysReleased(ts2) {
+		t.Fatalf("second package reservation must stay active and intact: ok=%v err=%v ts=%+v", ok, err, ts2)
+	}
+	if dec := admit(); !dec.Allowed {
+		t.Fatalf("after prior package publish releases its keys, second package fresh intent must admit writes/outbox: %+v", dec)
+	}
+	// 反向确认：第二包的预留没有被第一包发布误释放，因此第一包同成员 outbox 旧键再写仍被第二包新预留拦截。
+	// （生产上旧包已发布不再写；这里只验证第二包预留的键没有被释放或改写成空壳。）
+	if len(unreleasedWriteKeys(ts2)) != len(secondKeys) {
+		t.Fatalf("second package reservation must hold exactly its own write+outbox keys: got %+v want %+v", unreleasedWriteKeys(ts2), secondKeys)
+	}
+}
