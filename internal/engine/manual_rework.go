@@ -683,6 +683,16 @@ func manualReworkPrompt(pkg *PackageState, p *PendingManualRework) string {
 	return b.String()
 }
 
+// manualReworkWriterPrompt 在人工打回 prompt 后追加 DSH 写者提交说明（仅 DSH 绑定成员返回非空）：
+// manual resume 同样是候选 HEAD 之上的续改写者，Engine 会自动提交 owns 内真实改动；与自动 rework
+// 的 prompt 保持一致，告知模型 sandbox 不能写 Git 元数据时不要绕过、保留改动并如实报告。
+func manualReworkWriterPrompt(sess *SessionState, pkg *PackageState, p *PendingManualRework) string {
+	if pkg == nil || p == nil {
+		return ""
+	}
+	return manualReworkPrompt(pkg, p) + dshWriterCommitGuidance(sess, pkg.Assignee)
+}
+
 // startManualWriterResume 在停证/写域交接全部通过后创建同成员的 StepKindResume（不是 StepKindRework）：
 // 不调用 startReworkAttempt、不写 pkg.ReworkRounds、ReworkAttempt=0、Round=pkg.ReworkRounds；
 // 同 worktree/后端会话；ActionPlan=defaultActionPlan(pkg.Owns)、Owns=pkg.Owns；prompt 含真实人工打回 reason 原文。
@@ -707,7 +717,7 @@ func (e *Engine) startManualWriterResume(st *RunState, sess *SessionState, pkg *
 		Cwd: wt, Worktree: wt, WorkPackageID: pkg.ID,
 		Round: pkg.ReworkRounds, ReworkAttempt: 0,
 		AgentID: mb.AgentID, Driver: mb.Driver, Entry: mb.Entry, EntryVersion: mb.EntryVersion,
-		BackendSessionID: backend, Prompt: manualReworkPrompt(pkg, p),
+		BackendSessionID: backend, Prompt: manualReworkWriterPrompt(sess, pkg, p),
 		Kind: StepKindResume, Origin: originForSession(backend),
 		ActionPlan: ap, Owns: append([]string(nil), pkg.Owns...), Depends: append([]string(nil), pkg.Depends...),
 		FrozenRulesDigest: sess.RulesDigest, HandoffInput: mustLoadAuthorityHandoff(e.st.RunDir(st.ID)),

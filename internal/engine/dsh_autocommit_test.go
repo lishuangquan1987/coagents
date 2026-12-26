@@ -510,6 +510,38 @@ func TestDSHWriterCommitGuidanceOnlyForBoundDSHMember(t *testing.T) {
 	}
 }
 
+// TestManualReworkWriterPromptIncludesDSHGuidanceOnlyForDSH 验证人工打回续改 prompt 的 DSH 接线：
+// 原有人工理由/候选/要求保留；仅 DSH 绑定成员追加“沙箱拒写 Git 元数据/Engine 代提交”说明，
+// 与自动 rework 的 prompt 一致（manual resume 同样是候选 HEAD 之上的续改写者）。
+func TestManualReworkWriterPromptIncludesDSHGuidanceOnlyForDSH(t *testing.T) {
+	pkg := &PackageState{ID: "WP-1", Assignee: "coder.c1"}
+	p := &PendingManualRework{CandidateSHA: "cand-sha", Reason: "请修复边界条件", Actor: "tester"}
+	dshSess := &SessionState{Bindings: map[string]MemberBinding{"coder.c1": {MemberID: "coder.c1", Driver: dsh.Name}}}
+	prompt := manualReworkWriterPrompt(dshSess, pkg, p)
+	for _, want := range []string{
+		"【人工打回】", "cand-sha", "请修复边界条件", "完成后正常提交",
+		"【Git 提交说明（DSH 链接 worktree）】", "不要改写 `.git`", "自动提交",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("manual rework DSH prompt missing %q: %q", want, prompt)
+		}
+	}
+	nonDSHSess := &SessionState{Bindings: map[string]MemberBinding{"coder.c1": {MemberID: "coder.c1", Driver: "acp-codex"}}}
+	nonPrompt := manualReworkWriterPrompt(nonDSHSess, pkg, p)
+	if strings.Contains(nonPrompt, "【Git 提交说明（DSH 链接 worktree）】") {
+		t.Fatalf("non-DSH manual rework prompt must not contain DSH commit guidance: %q", nonPrompt)
+	}
+	if !strings.Contains(nonPrompt, "请修复边界条件") || !strings.Contains(nonPrompt, "完成后正常提交") {
+		t.Fatalf("non-DSH manual rework prompt lost original content: %q", nonPrompt)
+	}
+	if got := manualReworkWriterPrompt(nil, pkg, p); !strings.Contains(got, "请修复边界条件") || strings.Contains(got, "【Git 提交说明") {
+		t.Fatalf("nil session should get only the base manual rework prompt without DSH guidance: %q", got)
+	}
+	if got := manualReworkWriterPrompt(dshSess, nil, p); got != "" {
+		t.Fatalf("nil package must return empty prompt: %q", got)
+	}
+}
+
 // TestBuildPackagePromptIncludesDSHCommitGuidanceOnlyForDSH 验证自动派包 prompt 的真实接线：
 // 只有绑定 dsh-native 的写者才看到“不要改写 .git / Engine 代提交”的说明，其它驱动 prompt 不变。
 func TestBuildPackagePromptIncludesDSHCommitGuidanceOnlyForDSH(t *testing.T) {
