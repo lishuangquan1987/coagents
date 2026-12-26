@@ -5,6 +5,12 @@
 // <DataRoot>/sessions 与 runs 的持久事实；两者都不再使用 ui.LocalEngine，也不读写 LocalEngine 的
 // <GlobalDir>/runs 归档。scan/probe/doctor 仍保留原控制面实现（LocalEngine/discovery）。
 // 桌面 coagents 默认仍为 -backend local，不因本工具而改变；-backend engine 为桌面显式 opt-in。
+// P7e 起：若自动派发的工作包尚未全部合并发布（例如已审阅通过停在 PkgPassed 等待人工确认合并），run 返回
+// outcome=awaiting-merge（不调用 run.finish、不误报 completed、不打印 Final），stderr 列出未发布包
+// ID[status] 并提示通过桌面/后续入口人工确认合并；exit 非零。awaiting 条件：存在未发布包、无
+// running/cancelling 步骤、剩余 queued 步骤（若有）全部在等待未发布依赖包（P7d 默认单 coder depends 链里
+// 下游 queued 步骤只是依赖排队，不算活跃运行、不取消）；仅当无 queued/running/cancelling 步骤、无 pending
+// 问题、全部包 PkgPublished（或无包）时才走既有 finish→completed。
 package main
 
 import (
@@ -47,10 +53,16 @@ const usageText = `Coagents 命令行运维工具
       -scan 默认 true（无完整发现缓存时自动扫描本机驱动）；false 只读缓存。
       COAGENTS_GLOBAL_DIR 为空时沿用默认全局目录；COAGENTS_DSH_PERMISSION_MODES 同桌面语义（非法值 exit 1）。
       -timeout 默认 30m，0 表示无限；超时/中断会 best-effort 请求取消真实在飞步骤、不调用 run.finish，exit 非零。
-      输出：run=<runID> session=<sessionID> outcome=<completed|needs-human|pending-questions|cancelled|timeout>
+      输出：run=<runID> session=<sessionID> outcome=<completed|needs-human|pending-questions|awaiting-merge|cancelled|timeout>
         state=<run.State> steps=<n>，completed 时随后打印最后一个完成步骤的真实 Final；needs-human 只打印真实
         Reason 到 stderr，pending-questions 不伪造 Final 且不结束 run（需在桌面/后续入口回答）。
-      退出码：completed=0；needs-human/pending-questions/错误/超时/信号=1；参数错误=2；-h=0。
+        awaiting-merge 表示已派发工作包尚未全部合并发布（如已审阅通过待人工确认合并/待验收/审阅中/失败等非
+        published 状态）：不调用 run.finish、不打印 Final、不伪造 completed/needs-human；stderr 列出未发布
+        工作包 ID[status]（N 个），请通过桌面/后续入口人工确认合并（待验收/合并卡）后再继续，run 保持未完成。
+        判定条件：存在未发布包、无 running/cancelling 步骤、剩余 queued 步骤（若有）仅在等待未发布依赖包（依赖
+        排队不算活跃运行，不取消下游 queued）；若仍有可运行 queued（无依赖/依赖已 published/依赖包不存在）则
+        继续等待 Engine 推进，不判 awaiting。
+      退出码：completed=0；needs-human/pending-questions/awaiting-merge/错误/超时/信号=1；参数错误=2；-h=0。
   coagents-cli sessions [-data-dir <dir>] [-json]
       只读列出该 Engine 数据根下持久化的会话与 run（sessions/*.json 与 runs/*/engine-state.json）。
       不启动 Engine/Runner、不调用模型、不取 .engine.lock、不修改/迁移任何文件，可与运行中的桌面/CLI Engine 并发读取。
@@ -312,6 +324,10 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			if res.Reason != "" {
 				fmt.Fprintf(stderr, "run reason: %s\n", res.Reason)
 			}
+		case workbench.EngineRunAwaitingMerge:
+			// 不打印 Final、不报 completed/needs-human：工作包尚未全部合并发布，run 仍未完成。
+			fmt.Fprintf(stderr, "run awaiting-merge: %d 个工作包尚未合并发布：%s；未调用 run.finish，run 保持未完成。请通过桌面/后续入口人工确认合并（待验收/合并卡）后再继续。\n",
+				len(res.AwaitingPackages), formatAwaitingPackages(res.AwaitingPackages))
 		case workbench.EngineRunCancelled, workbench.EngineRunTimeout:
 			if res.Reason != "" {
 				fmt.Fprintf(stderr, "run reason: %s\n", res.Reason)
@@ -330,6 +346,19 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// formatAwaitingPackages 把 RunEngineTurn 返回的真实未发布包列表渲染为 "ID[status]、..."；
+// 空列表时诚实说明 Engine 未返回包明细（不编造包名/状态）。
+func formatAwaitingPackages(pkgs []workbench.EngineRunPackage) string {
+	if len(pkgs) == 0 {
+		return "（Engine 未返回未发布包明细）"
+	}
+	parts := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		parts = append(parts, fmt.Sprintf("%s[%s]", p.ID, p.Status))
+	}
+	return strings.Join(parts, "、")
 }
 
 // writeRunError 打印 run 错误：workbench.RunEngineTurn 的错误已带 "run: " 前缀，避免重复前缀；

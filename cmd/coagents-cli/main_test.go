@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"coagents/internal/driverboot"
+	"coagents/internal/engine"
 	"coagents/internal/workbench"
 )
 
@@ -561,6 +562,68 @@ func TestCLIRunOutcomeOutputAndExitCodes(t *testing.T) {
 		}
 	})
 
+	t.Run("awaiting-merge lists unpublished packages and does not print final exit 1", func(t *testing.T) {
+		code, out, errText := cliRunStubbed(t, &workbench.EngineRunResult{
+			RunID: "run-am", SessionID: "sess-am", Outcome: workbench.EngineRunAwaitingMerge, State: "idle",
+			Steps: 3, Finished: false, NeedsHuman: false, PendingQuestions: 0,
+			AwaitingPackages: []workbench.EngineRunPackage{
+				{ID: "WP-1", Status: engine.PkgPassed},
+				{ID: "WP-2", Status: engine.PkgAwaitingReview},
+				{ID: "WP-3", Status: engine.PkgNeedsHuman},
+			},
+			Final: "DRAFT-FINAL-MUST-NOT-PRINT",
+		}, nil)
+		if code != 1 {
+			t.Fatalf("awaiting-merge exit = %d, want 1", code)
+		}
+		wantLine := "run=run-am session=sess-am outcome=awaiting-merge state=idle steps=3\n"
+		if !strings.Contains(out, wantLine) {
+			t.Fatalf("awaiting-merge 事实行缺失（want %q）: %q", wantLine, out)
+		}
+		for _, forbidden := range []string{
+			"DRAFT-FINAL-MUST-NOT-PRINT", "outcome=completed", "outcome=needs-human", "outcome=pending-questions",
+		} {
+			if strings.Contains(out, forbidden) || strings.Contains(errText, forbidden) {
+				t.Fatalf("awaiting-merge 不得打印 Final 或伪 completed/needs-human/pending（%q）: out=%q err=%q", forbidden, out, errText)
+			}
+		}
+		for _, want := range []string{
+			"run awaiting-merge: 3 个工作包尚未合并发布：",
+			"WP-1[passed]",
+			"WP-2[awaiting-review]",
+			"WP-3[needs-human]",
+			"未调用 run.finish",
+			"run 保持未完成",
+			"请通过桌面/后续入口人工确认合并（待验收/合并卡）后再继续",
+		} {
+			if !strings.Contains(errText, want) {
+				t.Fatalf("awaiting-merge stderr 缺少真实摘要 %q: %q", want, errText)
+			}
+		}
+		for _, forbidden := range []string{"run needs-human:", "run pending-questions:", "needs-human（未提供 Reason）"} {
+			if strings.Contains(errText, forbidden) {
+				t.Fatalf("awaiting-merge 不得作为 needs-human/pending 输出（%q）: %q", forbidden, errText)
+			}
+		}
+	})
+
+	t.Run("awaiting-merge without package details uses honest fallback exit 1", func(t *testing.T) {
+		code, out, errText := cliRunStubbed(t, &workbench.EngineRunResult{
+			RunID: "run-am0", SessionID: "sess-am0", Outcome: workbench.EngineRunAwaitingMerge, State: "idle", Steps: 1,
+		}, nil)
+		if code != 1 {
+			t.Fatalf("awaiting-merge(no detail) exit = %d, want 1", code)
+		}
+		if !strings.Contains(out, "run=run-am0 session=sess-am0 outcome=awaiting-merge state=idle steps=1\n") {
+			t.Fatalf("awaiting-merge(no detail) 事实行缺失: %q", out)
+		}
+		for _, want := range []string{"0 个工作包尚未合并发布", "Engine 未返回未发布包明细", "未调用 run.finish"} {
+			if !strings.Contains(errText, want) {
+				t.Fatalf("awaiting-merge 空包明细应诚实说明 %q: %q", want, errText)
+			}
+		}
+	})
+
 	t.Run("cancelled exit 1 with context error", func(t *testing.T) {
 		runErr := fmt.Errorf("run: run run-x 在完成前上下文已结束（已 best-effort 请求取消真实在飞步骤，未调用 run.finish，未伪造最终结果）: %w", context.Canceled)
 		code, out, errText := cliRunStubbed(t, &workbench.EngineRunResult{
@@ -841,5 +904,36 @@ func TestCLISessionsUsesReadOnlyListing(t *testing.T) {
 
 	if got := runCalls.Load(); got != 0 {
 		t.Fatalf("sessions 不得调用 runEngineTurnFn，实际 %d 次", got)
+	}
+}
+
+// TestCLIHelpDocumentsAwaitingMergeOutcome 锁定 P7e-2 的 help 契约：outcome 列表/退出码包含 awaiting-merge，
+// 并说明未发布工作包（ID[status]）、未调用 run.finish、不打印 Final、人工确认合并（待验收/合并卡）后继续；
+// P7e-2 修订还锁定 awaiting 条件：存在未发布包、无 running/cancelling、queued 仅在等待未发布依赖（依赖排队
+// 不算活跃运行、不取消下游），可运行 queued（无依赖/依赖已 published/依赖包不存在）不判 awaiting。
+func TestCLIHelpDocumentsAwaitingMergeOutcome(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"-help"}, &out, &errBuf); code != 0 {
+		t.Fatalf("-help exit = %d, stderr=%s", code, errBuf.String())
+	}
+	help := out.String()
+	for _, want := range []string{
+		"outcome=<completed|needs-human|pending-questions|awaiting-merge|cancelled|timeout>",
+		"awaiting-merge 表示已派发工作包尚未全部合并发布",
+		"不调用 run.finish",
+		"不打印 Final",
+		"不伪造 completed/needs-human",
+		"工作包 ID[status]",
+		"人工确认合并（待验收/合并卡）后再继续",
+		"无 running/cancelling 步骤",
+		"剩余 queued 步骤（若有）仅在等待未发布依赖包",
+		"排队不算活跃运行，不取消下游 queued",
+		"无依赖/依赖已 published/依赖包不存在",
+		"继续等待 Engine 推进，不判 awaiting",
+		"awaiting-merge/错误/超时/信号=1",
+	} {
+		if !strings.Contains(help, want) {
+			t.Fatalf("帮助文本缺少 P7e-2 awaiting-merge 说明 %q:\n%s", want, help)
+		}
 	}
 }

@@ -24,12 +24,21 @@ import (
 // CLI 语义（不伪造 Engine 状态）：
 //   - run.Finished → completed；
 //   - run.NeedsHuman → needs-human（不调用 run.finish、不伪称成功）；
-//   - run 无 queued/running/cancelling 步骤且有 pending 问题 → pending-questions（不调用 run.finish，
-//     由用户经桌面/后续入口回答）；
-//   - run 无在飞步骤、无 pending 问题且未 Finished/NeedsHuman → 经 Engine.Submit 提交 CmdFinishRun，
+//   - run 无 Running/Cancelling 步骤、剩余 Queued 步骤（若有）全部在等待未发布依赖包，且仍有 pending 问题 →
+//     pending-questions（不调用 run.finish，由用户经桌面/后续入口回答）；
+//   - run 无 Running/Cancelling 步骤、无 pending 问题，剩余 Queued 步骤（若有）全部在等待未发布依赖包，
+//     且 RunState.Packages 中存在已派发且尚未全部 PkgPublished 的工作包（PkgPending/PkgRunning/PkgReviewing/
+//     PkgAwaitingReview/PkgAwaitingAcceptance/PkgPassed/PkgNeedsHuman/PkgReworking 等任何非 PkgPublished 状态）
+//     → awaiting-merge（P7e）：P7d 默认单 coder 多包 depends 链里下游包 initial step 虽仍 StepQueued（等上游
+//     PkgPublished）也只是依赖排队，不算活跃运行、不取消它；不调用 run.finish，run 保持未 Finished；由用户经
+//     桌面/后续入口人工确认合并（待验收/合并卡）后继续；
+//   - run 无 Running/Cancelling/Queued 步骤（runHasInFlightSteps==false）、无 pending 问题、全部包已 PkgPublished
+//     或无包且未 Finished/NeedsHuman → 经 Engine.Submit 提交 CmdFinishRun，
 //     并以 Publisher/投影确认 Finished、再只读核实 <RunDir>/engine-state.json 已落盘 Finished 后才报告 completed；
-//   - ctx 超时/信号取消 → 仅 best-effort 请求取消真实在飞步骤并短 grace 观察，不调用 run.finish，
-//     返回 cancelled/timeout 与 ctx.Err()。
+//   - ctx 超时/信号取消 → 若已确立 Finished/NeedsHuman/pending-questions/awaiting-merge 则如实返回（不 finish、
+//     不取消）；否则仅对真正活跃步骤（Running/Cancelling 或可运行 queued；依赖未发布而 queued 的下游已按
+//     awaiting 返回、不取消）best-effort 请求取消并短 grace 观察，不调用 run.finish，返回 cancelled/timeout
+//     与 ctx.Err()。
 //
 // 等待由 engine.WithPublisher 的非阻塞通知驱动，ticker 仅作兜底；回调内不调用 Engine/Backend 方法。
 
@@ -42,8 +51,19 @@ const (
 	EngineRunCompleted EngineRunOutcome = "completed"
 	// EngineRunNeedsHuman 表示 Engine 已把该 run 归约为 needs-human（真实失败/停止未证实等）。
 	EngineRunNeedsHuman EngineRunOutcome = "needs-human"
-	// EngineRunPendingQuestions 表示 run 无在飞步骤但仍有 pending 问题批次；未调用 run.finish，等待用户回答。
+	// EngineRunPendingQuestions 表示 run 无 Running/Cancelling 步骤、剩余 Queued 步骤（若有）全部等待未发布
+	// 依赖包，但仍有 pending 问题批次；未调用 run.finish，等待用户回答。
 	EngineRunPendingQuestions EngineRunOutcome = "pending-questions"
+	// EngineRunAwaitingMerge 表示 run 未 Finished/非 NeedsHuman、无 pending 问题；无 Running/Cancelling 步骤，
+	// 且剩余 Queued 步骤（若有）全部在等待未发布依赖包（或没有 queued；依赖未发布的排队下游不算活跃运行，
+	// 不取消）；同时 RunState.Packages 中存在已派发且尚未全部 PkgPublished 的工作包（例如已审阅通过停在
+	// PkgPassed 等待人工确认合并，或 Pending/Running/Reviewing/AwaitingReview/AwaitingAcceptance/NeedsHuman/
+	// Reworking 等任何非 Published 状态；P7d 默认单 coder depends 链中下游 WP-2 的 PackageState 可能为
+	// PkgRunning 而 initial step 仍 StepQueued）。这是已确立的等待态（error 为 nil）：未调用 run.finish，
+	// run 保持未 Finished、持久可恢复；CLI exit1 并提示未发布包与人工确认合并，不把它当作 completed/needs-human。
+	// 若所有包已 Published（或无包），或队列中还有可运行步骤（无依赖/依赖已 Published/依赖不存在），则不是
+	// awaiting-merge（前者继续既有 finish→completed，后者保持旧等待由 Engine 推进）。
+	EngineRunAwaitingMerge EngineRunOutcome = "awaiting-merge"
 	// EngineRunCancelled 表示调用方上下文在 run 完成前被取消（如 Ctrl+C/SIGTERM）。
 	EngineRunCancelled EngineRunOutcome = "cancelled"
 	// EngineRunTimeout 表示调用方上下文在 run 完成前超时（CLI -timeout）。
@@ -66,6 +86,12 @@ type EngineRunRequest struct {
 	App EngineAppOptions
 }
 
+// EngineRunPackage 是 EngineRunResult 中列出的一个真实未发布工作包（ID 与 PackageState.Status 原文）。
+type EngineRunPackage struct {
+	ID     string
+	Status string
+}
+
 // EngineRunResult 是一次 RunEngineTurn 观察到的真实 Engine 事实快照；所有字段均来自 Engine.Projection()
 // 或 Backend 控制面的真实结果，不合成、不猜测。
 type EngineRunResult struct {
@@ -84,8 +110,14 @@ type EngineRunResult struct {
 	Reason string
 	// PendingQuestions 是 Questions 中 Status=="pending" 的真实批次数。
 	PendingQuestions int
+	// AwaitingPackages 列出 RunState.Packages 中 Status != engine.PkgPublished 的已派发包（ID/Status 真实值，
+	// 按 PackageOrder 稳定顺序；PackageOrder 未列出的按 ID 升序补末尾；nil 包跳过）。无未发布包时为 []。
+	// Outcome==awaiting-merge 时它是未合并判断的真实依据；其它 Outcome 也如实填充（如 needs-human 时未发布包
+	// 仍列在此）。CLI 仅在 awaiting-merge 时用 ID[status] 提示人工确认合并。
+	AwaitingPackages []EngineRunPackage
 	// Final 是 StepOrder 中最后一个 Status==done 且 Final 非空的步骤原文（不合成、不跨步骤拼接）。
-	// needs-human/pending-questions 下它可能仍是真实步骤文本；CLI 只在 completed 时把它作为结果打印。
+	// needs-human/pending-questions/awaiting-merge 下它可能仍是真实步骤文本；CLI 只在 completed 时把它作为
+	// 结果打印。
 	Final string
 	// Warnings 是取消请求/清理过程中的非致命诊断（绝不把超时/取消变成成功，也不掩盖真实错误）。
 	Warnings []string
@@ -110,25 +142,33 @@ const (
 // 中按 SessionID==active 且提交前不存在定位唯一新 run。写角色/无工作包/锁冲突/无可用驱动等 Backend 或
 // OpenEngineApp 的真实错误原样包装返回（errors.Is 保留 runlock.ErrLocked / ErrNoUsableDriver 等）。
 //
-// 终态判定优先级：Finished → completed；NeedsHuman → needs-human；无 queued/running/cancelling 步骤且
-// 存在 pending QuestionRequest → pending-questions（不 finish）；无在飞且无 pending 时提交
-// engine.CmdFinishRun（ID 确定性 "cli-finish-"+runID，FinishRunPayload{RunID:runID}）并在 Publisher/投影
-// 确认 Finished 后，再只读读取 <RunDir>/engine-state.json 确认 run.Finished 已真实落盘才 completed；若
-// finish 返回错误而磁盘未确认 Finished（例如先改内存后 persistRun 失败），返回错误且绝不报告 completed。
-// 若 finish 因并发在飞步骤被拒（Engine 缓存 rejected 回执），回到等待循环、在飞行步骤消退后用新尝试
-// ID 重试，绝不误报成功或把 reject 当成终态。
+// 终态/等待态判定优先级：Finished → completed；NeedsHuman → needs-human；无 Running/Cancelling 步骤且剩余
+// Queued 步骤（若有）全部在等待未发布依赖包、存在 pending QuestionRequest → pending-questions（不 finish）；
+// 同一「仅依赖排队（或 none）」步骤条件且无 pending、RunState.Packages 存在任一非 PkgPublished 的已派发包
+// （遍历 PackageOrder/Packages 真实状态；全部 Published 才算完成）→ awaiting-merge（不 finish、不取消依赖
+// 排队，run 保持未 Finished）；只有 runHasInFlightSteps==false（无 queued/running/cancelling）、无 pending、全部包
+// PkgPublished（或无包）且未 Finished/NeedsHuman 时才提交 engine.CmdFinishRun（ID 确定性 "cli-finish-"+runID，
+// FinishRunPayload{RunID:runID}）并在 Publisher/投影确认 Finished 后，再只读读取 <RunDir>/engine-state.json
+// 确认 run.Finished 已真实落盘才 completed；若 finish 返回错误而磁盘未确认 Finished（例如先改内存后
+// persistRun 失败），返回错误且绝不报告 completed。若 finish 因并发在飞步骤被拒（Engine 缓存 rejected 回执），
+// 回到等待循环、在飞行步骤消退后用新尝试 ID 重试，绝不误报成功或把 reject 当成终态。
 //
 // ctx 检查覆盖多个窄窗：入口（Open 前）；OpenEngineApp 成功后、任何提交前；open-workspace 后、submit-input
-// 前；wait 循环顶（终态检查之后、finish 之前）；以及真正 Engine.Submit(CmdFinishRun) 紧前。Open 后或提交
-// 输入前发现 ctx 已结束：返回 cancelled/timeout 结果 + 包装 ctx.Err（不提交输入），defer Close 释放锁。
+// 前；wait 循环顶（终态/等待态检查之后、ctx 取消与 finish 之前）；以及真正 Engine.Submit(CmdFinishRun) 紧前。
+// Open 后或提交输入前发现 ctx 已结束：返回 cancelled/timeout 结果 + 包装 ctx.Err（不提交输入），defer Close
+// 释放锁。等待态优先于 ctx 取消：ctx 已结束时若已能从真实状态判定 pending-questions/awaiting-merge，同样
+// 不 finish、按等待态返回；否则照旧请求取消在飞步骤并返回 cancelled/timeout。
 //
-// ctx 在 run 完成后结束/运行中结束：对仍有在飞步骤的 run 经 Backend.Submit cancel 请求真实 step cancel
-// （失败记入 Warnings，不伪装成功），随后用独立 cleanup context 短 grace 观察收口；不调用 run.finish。
-// 返回的 Outcome 为 cancelled 或 timeout，并返回包装 ctx.Err() 的错误（errors.Is context.Canceled/
-// DeadlineExceeded）。若上下文结束时 run 已真实 Finished 且磁盘确认落盘，则如实返回 completed。
+// ctx 在 run 完成后结束/运行中结束：语义按 run 真实状态区分——若已确立 Finished/NeedsHuman/pending-questions/
+// awaiting-merge（包括恰在 ctx 结束时由投影/取消入口重查发现），如实返回对应终态/等待态，不 finish、不取消；
+// 否则若仍有真正活跃步骤（Running/Cancelling 或可运行 queued；依赖未发布的 queued 已按 awaiting 返回，不会
+// 取消），经 Backend.Submit cancel 请求真实 step cancel（失败记入 Warnings，不伪装成功），用独立 cleanup
+// context 短 grace 观察收口，不调用 run.finish，返回 Outcome cancelled/timeout 与包装 ctx.Err() 的错误
+// （errors.Is context.Canceled/DeadlineExceeded）。若上下文结束时 run 已真实 Finished 且磁盘确认落盘，则如实
+// 返回 completed。
 //
-// 返回值：error 非 nil 表示无法确立/完成结果或资源释放失败；needs-human/pending-questions 是已确立的
-// 非成功 Outcome，error 通常为 nil，调用方按 Outcome 判非成功。成功完成但 app.Close 失败时返回
+// 返回值：error 非 nil 表示无法确立/完成结果或资源释放失败；needs-human/pending-questions/awaiting-merge 是
+// 已确立的非成功 Outcome，error 通常为 nil，调用方按 Outcome 判非成功。成功完成但 app.Close 失败时返回
 // completed + 关闭错误（错误不会被吞掉）。
 func RunEngineTurn(ctx context.Context, req EngineRunRequest) (result *EngineRunResult, runErr error) {
 	if ctx == nil {
@@ -263,13 +303,25 @@ func waitEngineRun(ctx context.Context, app *EngineApp, sessionID, runID string,
 		}
 		inFlight := runHasInFlightSteps(run)
 		pending := pendingQuestionCount(run)
-		if !inFlight && pending > 0 {
+		// 等待态判定不看「queued 即活跃」：P7d 默认单 coder 的 depends 链里，下游包 initial step 仍 StepQueued
+		// （等待依赖包 published），Task/owner 上游已审阅通过 PkgPassed 待人工合并。只有无 Running/Cancelling 且
+		// 所有 Queued 步骤都在等待未发布依赖包（或没有 queued）时，才可判 pending-questions/awaiting-merge；
+		// 仍有可运行 queued（无 Depends/依赖全 Published/依赖包不存在）保持旧等待，让 Engine 推进。
+		waitingOnly := runOnlyWaitingOnUnpublishedDeps(run)
+		if pending > 0 && waitingOnly {
 			res := newEngineRunResult(run, EngineRunPendingQuestions)
+			return &res, nil
+		}
+		// P7e：存在已派发且未全部 PkgPublished 的包，且步骤层面只剩等待未发布依赖的 queued（或 none）→
+		// awaiting-merge；绝不提交 run.finish，也不取消这些 queued 下游步骤。全部 Published 或无包才继续。
+		if runAwaitsPackageMerge(run) {
+			res := newEngineRunResult(run, EngineRunAwaitingMerge)
 			return &res, nil
 		}
 
 		// 终态/等待态之外，若 ctx 已结束（包括在等待 select 中 ctx.Done 与 notify/ticker 同时就绪而选中后者），
-		// 必须先走真实取消路径，绝不能在 ctx 结束后再提交 run.finish。
+		// 必须先走真实取消路径，绝不能在 ctx 结束后再提交 run.finish。已能判定 pending-questions/
+		// awaiting-merge 时上面已按等待态返回（不 finish），不会被取消覆盖。
 		if ctx.Err() != nil {
 			return cancelEngineRun(ctx, app, sessionID, runID, notify)
 		}
@@ -285,8 +337,8 @@ func waitEngineRun(ctx context.Context, app *EngineApp, sessionID, runID string,
 			if merr != nil {
 				return nil, fmt.Errorf("run: 编码 run.finish payload 失败: %w", merr)
 			}
-			// 真正提交 finish 紧前再查一次：若 ctx 已结束，回循环顶部让既有终态（Finished/NeedsHuman/
-			// pending）优先返回；否则顶部 ctx 检查走 cancelEngineRun 取消语义，绝不在此提交 run.finish。
+			// 真正提交 finish 紧前再查一次：若 ctx 已结束，回循环顶部让既有终态/等待态（Finished/NeedsHuman/
+			// pending-questions/awaiting-merge）优先返回；否则顶部 ctx 检查走 cancelEngineRun 取消语义，绝不在此提交 run.finish。
 			if ctx.Err() != nil {
 				continue
 			}
@@ -327,13 +379,18 @@ func waitEngineRun(ctx context.Context, app *EngineApp, sessionID, runID string,
 				res := newEngineRunResult(run2, EngineRunNeedsHuman)
 				return &res, nil
 			}
-			if runHasInFlightSteps(run2) {
-				// 步骤在此窗口被准入/仍在飞：回到等待循环（下一次无在飞检查用新尝试 ID，
-				// 因为被 in-flight 拒绝的回执可能已被 Engine ledger 缓存）。
+			// 步骤层面若仍有 Running/Cancelling 或可运行 queued（无 Depends/依赖已 Published/依赖包不存在），
+			// 回等待循环让 Engine 推进（下一次无在飞检查用新尝试 ID，因为被 in-flight 拒绝的回执可能已被
+			// Engine ledger 缓存）。只有「仅剩等待未发布依赖的 queued（或 none）」才可判等待态。
+			if !runOnlyWaitingOnUnpublishedDeps(run2) {
 				continue
 			}
 			if pendingQuestionCount(run2) > 0 {
 				res := newEngineRunResult(run2, EngineRunPendingQuestions)
+				return &res, nil
+			}
+			if runAwaitsPackageMerge(run2) {
+				res := newEngineRunResult(run2, EngineRunAwaitingMerge)
 				return &res, nil
 			}
 			// 真实 finish 失败（如持久化失败）：如实返回错误，绝不误报 completed/终态。
@@ -351,12 +408,16 @@ func waitEngineRun(ctx context.Context, app *EngineApp, sessionID, runID string,
 		case <-notify:
 		case <-ticker.C:
 		case <-ctx.Done():
-			return cancelEngineRun(ctx, app, sessionID, runID, notify)
+			// 不直接进入取消：回循环顶部重读投影，让已确立的 Finished/NeedsHuman/pending-questions/
+			// awaiting-merge 优先返回（例如审阅刚 pass 待人工合并时 ctx 结束，应按 awaiting-merge 而不
+			// 是 cancelled/timeout，且绝不 finish）。仍无等待/终态时由顶部 ctx 检查走取消路径。
+			continue
 		}
 	}
 }
 
-// cancelEngineRun 在 ctx 结束且 run 未完成时请求取消真实在飞步骤并短 grace 观察收口；绝不调用 run.finish。
+// cancelEngineRun 在 ctx 结束且 run 未完成时先重查已确立的终态/等待态，否则请求取消真正活跃步骤并短 grace
+// 观察收口；绝不调用 run.finish，也不取消仅在等待未发布依赖的 queued 下游。
 func cancelEngineRun(ctx context.Context, app *EngineApp, sessionID, runID string, notify <-chan struct{}) (*EngineRunResult, error) {
 	ctxErr := ctx.Err()
 	if ctxErr == nil {
@@ -364,19 +425,41 @@ func cancelEngineRun(ctx context.Context, app *EngineApp, sessionID, runID strin
 	}
 	outcome := engineRunOutcomeForContext(ctxErr)
 
-	// 上下文结束的同一瞬间 run 可能已真实 Finished：如实报告，不误标 cancelled/timeout。
+	// 上下文结束的同一瞬间 run 可能已真实 Finished/NeedsHuman，或已落到 pending-questions/awaiting-merge：
+	// 已确立的终态/等待态优先如实返回，不误标 cancelled/timeout，也绝不 finish。
 	p := app.Engine.Projection()
-	if run, ok := p.Runs[runID]; ok && run.Finished {
-		res, cerr := completedRunResult(app, run, nil)
-		if cerr != nil {
-			return nil, errors.Join(cerr, fmt.Errorf("run: run %s 在完成前上下文已结束: %w", runID, ctxErr))
+	if run, ok := p.Runs[runID]; ok {
+		if run.Finished {
+			res, cerr := completedRunResult(app, run, nil)
+			if cerr != nil {
+				return nil, errors.Join(cerr, fmt.Errorf("run: run %s 在完成前上下文已结束: %w", runID, ctxErr))
+			}
+			return res, nil
 		}
-		return res, nil
+		if run.NeedsHuman {
+			// 与 wait 循环顶一致：NeedsHuman 是 Engine 对 run 的终态分类，不论是否仍有在飞步骤都如实返回；
+			// 在飞 attempts 由 RunEngineTurn 的 defer Close 取消并等待，不在该分支伪造成功/继续。
+			res := newEngineRunResult(run, EngineRunNeedsHuman)
+			return &res, nil
+		}
+		// 仅当步骤层面只剩等待未发布依赖的 queued（或 none）时，才把 RunState 的未发布包/pending 判为等待态；
+		// 仍存在真正在飞（Running/Cancelling 或可运行 queued）时走下面的真实取消路径。依赖排队不触发取消。
+		if runOnlyWaitingOnUnpublishedDeps(run) {
+			if pendingQuestionCount(run) > 0 {
+				res := newEngineRunResult(run, EngineRunPendingQuestions)
+				return &res, nil
+			}
+			if runAwaitsPackageMerge(run) {
+				res := newEngineRunResult(run, EngineRunAwaitingMerge)
+				return &res, nil
+			}
+		}
 	}
 
 	var warnings []string
 	if run, ok := p.Runs[runID]; ok && runHasInFlightSteps(run) {
-		// best-effort：把真实在飞步骤映射为 step.cancel；失败只作真实诊断，不吞成成功。
+		// 仍有真正活跃步骤（Running/Cancelling，或可运行 queued；依赖未发布的 queued 已在上面按 awaiting 返回，
+		// 不会到达这里被取消）：best-effort 映射为 step.cancel；失败只作真实诊断，不吞成成功。
 		if cerr := app.Backend.Submit(ui.Command{
 			Kind: "cancel", SessionID: sessionID, Fields: map[string]string{"runId": runID},
 		}); cerr != nil {
@@ -445,6 +528,58 @@ func runHasInFlightSteps(run engine.RunState) bool {
 	return false
 }
 
+// stepWaitsOnUnpublishedPackage 报告一个 queued 步骤是否确实在等待未发布的依赖包：其 Depends 中至少有一个
+// 包存在于 run.Packages 且 Status != engine.PkgPublished。无 Depends、依赖全 Published 或依赖包不存在 → false
+// （这类 queued 步骤可被 Engine 调度推进，不能当作 awaiting-merge 的阻塞依赖）。
+func stepWaitsOnUnpublishedPackage(run engine.RunState, step *engine.Step) bool {
+	if step == nil {
+		return false
+	}
+	for _, depID := range step.Depends {
+		pkg, ok := run.Packages[depID]
+		if ok && pkg != nil && pkg.Status != engine.PkgPublished {
+			return true
+		}
+	}
+	return false
+}
+
+// runOnlyWaitingOnUnpublishedDeps 报告 run 当前没有 Running/Cancelling 步骤，且所有仍然 Queued 的步骤都在
+// 等待未发布的依赖包（没有 Queued 时自然成立）。任一 Queued 步骤无 Depends、依赖全 Published 或依赖包不
+// 存在 → false（保持旧等待，让 Engine 推进可运行步骤）；任何 Running/Cancelling → false。
+// 这是 P7e-2 修订的等待态判定：P7d 默认单 coder 多包 depends 链里，下游包的 initial step 仍 StepQueued
+// 等待上游包 PkgPublished，但并非真正活跃运行；不能因为它 queued 就永不判 awaiting，也不能取消它。
+// 调用方仍需自行处理 Finished/NeedsHuman/pending；本 helper 只描述「步骤层面是否只剩等待未发布依赖」。
+func runOnlyWaitingOnUnpublishedDeps(run engine.RunState) bool {
+	for _, s := range run.Steps {
+		if s == nil {
+			continue
+		}
+		switch s.Status {
+		case engine.StepRunning, engine.StepCancelling:
+			return false
+		case engine.StepQueued:
+			if !stepWaitsOnUnpublishedPackage(run, s) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// runAwaitsPackageMerge 是 awaiting-merge 的真实状态判定：存在未全部 PkgPublished 的已派发包，且步骤层面
+// 只剩「等待未发布依赖包的 Queued 步骤」或没有 queued/running/cancelling（runOnlyWaitingOnUnpublishedDeps）。
+// 若所有包已 Published → false（全部 Published 后继续既有 finish→completed）；若队列中还有可运行步骤
+// （无 Depends/依赖已 Published/依赖包不存在）或存在 Running/Cancelling → false（保持旧等待/不 finish）。
+// 调用方须先处理 Finished/NeedsHuman/pending-questions；本 helper 只供等待态判定，不替代 runHasInFlightSteps
+// 的 finish 门禁（finish 仍只在 runHasInFlightSteps==false 且全部包 Published/无包时提交）。
+func runAwaitsPackageMerge(run engine.RunState) bool {
+	if len(unpublishedPackages(run)) == 0 {
+		return false
+	}
+	return runOnlyWaitingOnUnpublishedDeps(run)
+}
+
 // pendingQuestionCount 统计该 run 中 Status=="pending" 的问题批次数（真实字段）。
 func pendingQuestionCount(run engine.RunState) int {
 	n := 0
@@ -469,12 +604,48 @@ func lastDoneFinal(run engine.RunState) string {
 	return final
 }
 
-// newEngineRunResult 从真实 RunState 构建结果（Outcome 由调用方按终态判定传入）。
+// unpublishedPackages 从真实 RunState.Packages/PackageOrder 列出所有 Status != engine.PkgPublished 的已派发包，
+// 返回按 PackageOrder 顺序的 {ID,Status}（nil 条目/重复 ID 跳过；PackageOrder 未列出的按 ID 升序补末尾）。
+// 仅用于 CLI 的 awaiting-merge 判定/提示，不依赖 UI 投影或卡片。
+func unpublishedPackages(run engine.RunState) []EngineRunPackage {
+	out := make([]EngineRunPackage, 0)
+	seen := make(map[string]struct{}, len(run.Packages))
+	for _, id := range run.PackageOrder {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		pkg := run.Packages[id]
+		if pkg == nil || pkg.Status == engine.PkgPublished {
+			continue
+		}
+		out = append(out, EngineRunPackage{ID: id, Status: pkg.Status})
+	}
+	rest := make([]string, 0)
+	for id := range run.Packages {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		rest = append(rest, id)
+	}
+	sort.Strings(rest)
+	for _, id := range rest {
+		pkg := run.Packages[id]
+		if pkg == nil || pkg.Status == engine.PkgPublished {
+			continue
+		}
+		out = append(out, EngineRunPackage{ID: id, Status: pkg.Status})
+	}
+	return out
+}
+
+// newEngineRunResult 从真实 RunState 构建结果（Outcome 由调用方按终态/等待态判定传入）。
 func newEngineRunResult(run engine.RunState, outcome EngineRunOutcome) EngineRunResult {
 	return EngineRunResult{
 		RunID: run.ID, SessionID: run.SessionID, Outcome: outcome, State: run.State,
 		Steps: len(run.Steps), Finished: run.Finished, NeedsHuman: run.NeedsHuman,
-		Reason: run.Reason, PendingQuestions: pendingQuestionCount(run), Final: lastDoneFinal(run),
+		Reason: run.Reason, PendingQuestions: pendingQuestionCount(run),
+		AwaitingPackages: unpublishedPackages(run), Final: lastDoneFinal(run),
 	}
 }
 
