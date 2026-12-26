@@ -890,6 +890,12 @@ runs/<run-id>/
 - **测试**：`scope_namespace_test.go` 8 顶层/9 子，新增 `TestCrossDataRootActiveReservedTombstoneDoesNotBlockDifferentRepoAdmission`（旧根 A active Reserved 后关闭；新根 B 不同 repo：canAdmit true、salted reserve、Admit 写+outbox allowed、A intact；同 repo C 仍 false）与 `TestCrossDataRootSameRepoAliasStillBlocked`（真 junction/symlink 别名 + Windows `strings.ToUpper(realRepo)` 大小写变体：`sameExistingDir=true`、`reposProvablyDifferent=false`、canAdmit 仍 false 成员 tombstone）。主控 `^TestSharedScope|^TestCrossDataRoot` PASS 3.553s；审核员 task-66 4.153s/task-67 4.286s；admission 旧测 5 项 PASS；vet/gofmt/diff-check/build exit0；未重跑全 workbench/全 engine/全仓。
 - **残余（task-66/67 接受）**：①放宽仅限显式共享 ScopeDir + Reserved + 不同 namespace + 同成员 + 两端 repo 目录均存在可读且规范/物理身份证明确不同；旧 repo 缺失/不可读仍保守阻断；同仓库、大小写/junction/symlink 别名、legacy、Cancelling/Abandoned/Unknown、候选 Unknown、写键冲突、混合 legacy blocker、自身 in-flight、未发布 depends 全仍阻断；`Admit` 全局 Cancelling/Unknown 不变；同仓库多数据根与旧根 Cancelling/Abandoned/Unknown 未解决；②helper 证明“不同现有目录”，不等同 Git 仓库身份（父目录 vs 子目录为 true；若允许子目录/linked worktree 作 Repo 需另约定）；③`DomainKey.Identity` 仍按原始 repo 路径字符串（别名下 `domainKeysConflict` 可能漏判），同仓库别名保护依赖 canAdmit 保守 false；不同成员经别名同物理 repo 的既有残余未修；④parser 仅格式启发（生产 step ID 前缀不可达）；⑤`reposProvablyDifferent` 无缓存（跨 ns 同成员每墓碑 ~11ms）；⑥无真实重复 `-data-dir` 端到端复测；真实模型/真窗/多 vendor/安装门仍 BLOCKED，goal 未完成。
 
+## 35. Round 22 最终整体验证（工作树 `ede78cf`；仅文档）
+
+- **静态/构建**：`go vet ./...`、`go build ./...`、`GOOS=windows|darwin|linux GOARCH=amd64 go build ./cmd/coagents ./cmd/coagents-cli`、三端 `go vet -tags coagents_acceptance ./internal/acceptance ./scripts/acceptance-check` 全部 exit0。
+- **全仓测试**：`go test ./... -count=1 -timeout 2400s`（后台单次）除 workbench 外所有包 PASS（含 `internal/engine` 2329.126s、worktree 285.735s、store 34.180s、ui 55.047s、cmd/coagents 4.894s、cmd/coagents-cli 27.559s、agent/acp 26.879s、agent/dsh 43.869s 等）；workbench 935.483s 中唯一 FAIL `TestBackendP7IndependentMembersMergeBothThroughM3/WP-1_then_WP-2`：真实 `package.merge` needs-human，原因 `git rev-parse HEAD 失败: exit status 0xe06d7363 ()`（并行负载下 Windows git 子进程瞬时异常，同期出现 `runtime error R6016 - not enough space for thread data` 噪声）。隔离复跑该测 **PASS 61.271s**（两子 31.06s/30.21s）；workbench 整包单独复跑 **PASS `ok 477.911s`**。结论：单次 `go test ./...` 未一次全绿仅因 1 次瞬时失败，全部包均有 PASS 证据；未发现确定性回归；`-race` 未跑（CGO=0）。
+- **产品门**：`acceptance-check -stage m1|m2|m3 -os windows`（默认纯检查）仍 `BLOCKED`（exit 1/2/1；m1/m3 未连接独立受权来源验证器、m2 无独立实机 CaseID），未伪造。桌面 PID 17316 仍响应；CUA 未重试、`package.merge` 未点击；真实模型多 vendor / 真窗 / 安装门仍 BLOCKED，goal 未完成。详见 HANDOFF §15.15。
+
 ---
 
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
