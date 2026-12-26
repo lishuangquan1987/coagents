@@ -604,12 +604,9 @@ func (e *Engine) sharedWriterStepStructurallyClosable(st *RunState, pkg *Package
 		len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
 		return false
 	}
-	outboxRefs := make(map[string]bool)
-	for _, k := range outboxDomainKeys(st, s) {
-		outboxRefs[DomainScopeRef(k)] = true
-	}
+	outboxKeys := outboxDomainKeys(st, s)
 	for _, k := range ts.WriteKeys {
-		if stepKeyInsideOwns(pkg.Owns, k) || outboxRefs[DomainScopeRef(k)] {
+		if stepKeyInsideOwns(pkg.Owns, k) || outboxKeyMatches(outboxKeys, k) {
 			continue
 		}
 		return false

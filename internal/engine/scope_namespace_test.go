@@ -369,6 +369,31 @@ func TestSharedScopeAdoptsLegacyUnnamespacedReservationAcrossRepoAlias(t *testin
 	if _, ok, terr := e.scopes.Tombstone(salted); terr != nil || ok {
 		t.Fatalf("alias adoption must not create a second namespaced reservation: ok=%v err=%v id=%s", ok, terr, salted)
 	}
+
+	// adopted alias 的旧 writer 完成后，闭合判据必须把 stored real outbox 键与当前 alias outbox 键识别为同一
+	// 物理键（否则 packageClosableWriterSteps 返回空、发布被保守阻断）；allowed 仍返回 stored real 引用。
+	loadedStep.Status = StepDone
+	loadedStep.WriteState = WriteWritten
+	pkg := loaded.Packages["WP-1"]
+	if pkg == nil {
+		t.Fatal("setup: package WP-1 must be loaded")
+	}
+	closedSteps, intents, allowed := e.packageClosableWriterSteps(loaded, pkg)
+	if len(closedSteps) != 1 || closedSteps[0] != loadedStep {
+		t.Fatalf("adopted alias writer must be structurally closable after Done/WriteWritten: steps=%d", len(closedSteps))
+	}
+	if len(intents) != 1 || intents[0] != "scope-"+step.ID {
+		t.Fatalf("closed intent must stay the adopted legacy intent: got=%v", intents)
+	}
+	if !e.sharedWriterStepStructurallyClosable(loaded, pkg, loadedStep) {
+		t.Fatal("sharedWriterStepStructurallyClosable must accept the adopted alias writer's stored real outbox key")
+	}
+	realOutbox := DomainScopeRef(agent.DomainKey{Kind: "path", Identity: realRepo, Resource: ".coagents/outbox/coder.c1/report.md"})
+	aliasOutbox := DomainScopeRef(agent.DomainKey{Kind: "path", Identity: alias, Resource: ".coagents/outbox/coder.c1/report.md"})
+	realA := DomainScopeRef(agent.DomainKey{Kind: "path", Identity: realRepo, Resource: "src/a.txt"})
+	if len(allowed) != 2 || !containsString(allowed, realOutbox) || !containsString(allowed, realA) || containsString(allowed, aliasOutbox) {
+		t.Fatalf("allowed must be the two stored real refs (owns+outbox), not alias refs: got=%v want=[%s %s]", allowed, realOutbox, realA)
+	}
 }
 
 // TestSharedScopeDoesNotAdoptLegacySameRepoFromAnotherDataRoot 回归 task-62 I-1：legacy 采用只能针对

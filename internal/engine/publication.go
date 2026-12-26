@@ -1794,15 +1794,12 @@ func (e *Engine) packageClosableWriterSteps(st *RunState, pkg *PackageState) ([]
 			ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
 			continue
 		}
-		outboxRefs := make(map[string]bool)
-		for _, k := range outboxDomainKeys(st, s) {
-			outboxRefs[DomainScopeRef(k)] = true
-		}
+		outboxKeys := outboxDomainKeys(st, s)
 		stepAllowed := make([]string, 0, len(ts.WriteKeys))
 		bad := false
 		for _, k := range ts.WriteKeys {
 			ref := DomainScopeRef(k)
-			if stepKeyInsideOwns(pkg.Owns, k) || outboxRefs[ref] {
+			if stepKeyInsideOwns(pkg.Owns, k) || outboxKeyMatches(outboxKeys, k) {
 				stepAllowed = append(stepAllowed, ref)
 				continue
 			}
@@ -1823,6 +1820,18 @@ func (e *Engine) packageClosableWriterSteps(st *RunState, pkg *PackageState) ([]
 	}
 	sort.Strings(allowed)
 	return steps, intents, allowed
+}
+
+// outboxKeyMatches 判断已存储写键 k 是否属于该步骤的成员 outbox 白名单：引用完全相等，或资源相同、仅仓库身份
+// 为同一物理目录的别名。后一情形出现在旧 legacy 预约按别名采用、而当前 run 以别名生成 outbox 键时；
+// 命中后调用方仍记录 stored 原引用，不改写持久化字符串。
+func outboxKeyMatches(outbox []agent.DomainKey, k agent.DomainKey) bool {
+	for _, ob := range outbox {
+		if scopeRefMatchesStoredKey(DomainScopeRef(ob), ob, k) {
+			return true
+		}
+	}
+	return false
 }
 
 func stepKeyInsideOwns(owns []string, k agent.DomainKey) bool {
