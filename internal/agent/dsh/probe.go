@@ -151,6 +151,14 @@ func (d *Driver) Probe(ctx context.Context, req agent.ProbeRequest) (agent.Probe
 			d.rememberProbe(entry, out)
 			return out, nil
 		}
+		if err := verifyManifestPatchDigest(m); err != nil {
+			out.RuntimeOK = false
+			out.HandshakeOK = false
+			out.Status = agent.AgentBroken
+			out.Err = err.Error()
+			d.rememberProbe(entry, out)
+			return out, nil
+		}
 		if err := m.CertifiedAvailable(); err != nil {
 			// 未通过真实校准的清单阻止 Run（见 Run 门控），因此缓存中不保留可运行 Caps。
 			out.Caps.Sandbox = false

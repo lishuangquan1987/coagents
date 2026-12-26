@@ -14,7 +14,10 @@
 package dsh
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,6 +53,15 @@ type Config struct {
 	// --permission-mode preset 名的映射。调用方把 preset 名放入此表即表示已核实
 	// 该 preset 在用户机器配置中存在且权限语义与沙箱策略相符；未声明的键绝不猜测。
 	PermissionModes map[string]string
+	// ReadOnlyOutboxRoot 让只读步骤以成员 outbox 目录作为 DSH 进程的会话工作目录，
+	// 并使用显式映射的 workspace-write preset：DSH 的沙箱工作根因此只剩该成员 outbox，
+	// 仓库仍是只读的，但 read-only 角色可以交付 spec/plan/review 等 outbox 文件。
+	// 仅应给会收集/校验 outbox 的 Engine/M3 装配（driverboot.BuildAgents）开启；LocalEngine
+	// 不传 Role.Owns、也不收集 outbox，必须保持 false（沿用原只读行为）。
+	// 开启时 read-only 与 workspace-write 两个 preset 都必须显式配置（前者满足角色绑定校验，
+	// 后者是实际传给 DSH 的 preset）；每次运行逐层拒绝重解析点并精确校验 outbox 目录，
+	// 未配置或路径异常时拒绝运行，不回退到无约束写入。
+	ReadOnlyOutboxRoot bool
 	// VerifiedManifest 是任务 2 的校准清单。只有同时通过 Validate、
 	// CertifiedAvailable 且 EntryArgv[0]、Version 与本入口一致时，Probe 才给 available。
 	// 非 nil 但未通过 CertifiedAvailable 的清单会阻止 Run 执行模型任务。
@@ -165,6 +177,44 @@ func manifestFixedArgs(m *calibration.Manifest) []string {
 		return nil
 	}
 	return append([]string(nil), m.EntryArgv[1:]...)
+}
+
+// verifyManifestPatchDigest 在运行前复核 EntryArgv 中 --patch 指向的 overlay 字节仍与清单的
+// dshPatchSHA256 一致：清单不能只绑定一个可变的外部 provider 配置文件。发现改动立即拒绝运行。
+func verifyManifestPatchDigest(m *calibration.Manifest) error {
+	if m == nil {
+		return nil
+	}
+	fixed := manifestFixedArgs(m)
+	patchArgs := 0
+	for i := 0; i < len(fixed); i++ {
+		if fixed[i] != "--patch" {
+			continue
+		}
+		patchArgs++
+		if i+1 >= len(fixed) {
+			return fmt.Errorf("%w: EntryArgv 的 --patch 缺少文件路径", ErrManifestMismatch)
+		}
+		patchPath := fixed[i+1]
+		want := strings.TrimSpace(m.Digests["dshPatchSHA256"])
+		if want == "" {
+			return fmt.Errorf("%w: EntryArgv 含 --patch 但清单缺少 dshPatchSHA256，无法绑定 overlay", ErrManifestMismatch)
+		}
+		data, err := os.ReadFile(patchPath)
+		if err != nil {
+			return fmt.Errorf("%w: 读取 dsh provider overlay %s 失败: %v", ErrManifestMismatch, patchPath, err)
+		}
+		sum := sha256.Sum256(data)
+		got := "sha256:" + hex.EncodeToString(sum[:])
+		if !strings.EqualFold(got, want) {
+			return fmt.Errorf("%w: dsh provider overlay %s 的 sha256 与清单 dshPatchSHA256 不一致（文件在认证后被改动？）", ErrManifestMismatch, patchPath)
+		}
+		i++
+	}
+	if patchArgs > 1 {
+		return fmt.Errorf("%w: EntryArgv 含多个 --patch；本清单只绑定一个 provider overlay", ErrManifestMismatch)
+	}
+	return nil
 }
 
 func envForChild() []string { return os.Environ() }

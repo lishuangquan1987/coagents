@@ -43,9 +43,10 @@ func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Age
 				return nil, fmt.Errorf("driverboot: 实例 %s（%s）缺少与该入口匹配的有效校准证书（entry=%s），拒绝构造驱动", inst.ID, inst.Label, inst.Path)
 			}
 			agents[inst.ID] = dsh.NewDriver(dsh.Config{
-				EntryPath:        inst.Path,
-				PermissionModes:  b.PermissionModes(),
-				VerifiedManifest: cert,
+				EntryPath:          inst.Path,
+				PermissionModes:    b.PermissionModes(),
+				VerifiedManifest:   cert,
+				ReadOnlyOutboxRoot: true,
 			})
 		case strings.HasPrefix(inst.DriverID, "acp-"):
 			argv, source := b.ACPCommand(inst.DriverID, instances)
