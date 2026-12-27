@@ -525,7 +525,8 @@ func TestRunEngineTurnAwaitingMergeMultiPackageDependsChain(t *testing.T) {
 
 	// 重开前直接只读 engine-state.json 核实持久事实：run 未 Finished/未 NeedsHuman；WP-1 仍 PkgPassed 且有
 	// pending 登记；WP-2 PackageState 仍 PkgRunning、其 initial 步骤仍 StepQueued、CancelRequested=false、
-	// Reason 是真实依赖等待原因。重开策略会改写 queued（见下），故 queued 事实必须在此核实。
+	// Reason 是真实依赖等待原因。重开后干净 awaiting run 的未启动依赖 initial 应保持 queued（见下）；
+	// 先在此核实重开前的磁盘事实。
 	stateRaw, rerr := os.ReadFile(filepath.Join(env.dataRoot, "runs", res.RunID, "engine-state.json"))
 	if rerr != nil {
 		t.Fatalf("读取持久 engine-state.json 失败: %v", rerr)
@@ -572,10 +573,12 @@ func TestRunEngineTurnAwaitingMergeMultiPackageDependsChain(t *testing.T) {
 		t.Fatalf("持久 WP-2 queued 步骤应带真实调度原因（非空），实际空")
 	}
 
-	// 重开真实 EngineApp：WP-1 仍是已审阅通过待人工合并（pending 真）；OpenEngineApp 既有恢复策略
-	// （DisableAutoResumeQueued=true）会把历史 queued 步骤转 interrupted 并把 run/该包标 needs-human
-	// （engine.go loadFromDisk，见重开后分支），但绝不自动执行 WP-2、绝不把 run 标 Finished、也绝不取消
-	// 该步骤；Agent 仍只调用 3 次（无 WP-2 writer）。
+	// 重开真实 EngineApp：WP-1 仍是已审阅通过待人工合并（pending 真）；OpenEngineApp 的
+	// DisableAutoResumeQueued=true 对“干净 awaiting run 中全部 queued 都是从未启动、等待未发布依赖的
+	// initial 工作包步骤”保留 queued（选择性恢复，见 engine.canPreserveQueuedForRestart），但重开本身绝不
+	// 自动执行 WP-2、绝不把 run 标 Finished、也绝不取消该步骤；Agent 仍只调用 3 次（无 WP-2 writer）。
+	// 后续由用户显式合并 WP-1 后调度器才放行 WP-2（完整重开→合并→下游执行由
+	// TestReopenAwaitingMergeResumesDownstreamAfterManualMerge 覆盖）。
 	reopened, oerr := workbench.OpenEngineApp(context.Background(), opts)
 	if oerr != nil {
 		t.Fatalf("多包 awaiting-merge 后应可重新 Open（锁释放、持久可恢复）: %v", oerr)
@@ -621,29 +624,18 @@ func TestRunEngineTurnAwaitingMergeMultiPackageDependsChain(t *testing.T) {
 		_ = reopened.Close()
 		t.Fatalf("awaiting-merge 不得请求取消依赖排队的 WP-2 步骤: %+v", wp2Step)
 	}
-	switch wp2Step.Status {
-	case engine.StepQueued:
-		// 若恢复策略保留 queued：仍不得自动运行，WP-2 仍 PkgRunning。
-		if pkg2.Status != engine.PkgRunning {
-			_ = reopened.Close()
-			t.Fatalf("重开后 WP-2 仍 queued 时 PackageState 应仍为 PkgRunning，实际 status=%q reason=%q", pkg2.Status, pkg2.Reason)
-		}
-	case engine.StepInterrupted:
-		// OpenEngineApp 固定 DisableAutoResumeQueued=true：既有 Engine 恢复逻辑把历史 queued 转 interrupted 并把
-		// run/该包标 needs-human（不自动执行）。如实断言这一真实恢复事实，区别于本次 awaiting 的取消/完成语义。
-		if !run.NeedsHuman || pkg2.Status != engine.PkgNeedsHuman {
-			_ = reopened.Close()
-			t.Fatalf("重开把历史 queued 转 interrupted 时应同步 needs-human（run/包）: run.NeedsHuman=%v state=%q pkg2=%+v",
-				run.NeedsHuman, run.State, pkg2)
-		}
-		if !strings.Contains(run.Reason, "重启后禁用自动恢复排队步骤") || !strings.Contains(wp2Step.Reason, "重启后禁用自动恢复排队步骤") {
-			_ = reopened.Close()
-			t.Fatalf("重开 interrupted 应说明既有重启恢复策略（不自动执行），实际 run.reason=%q step.reason=%q", run.Reason, wp2Step.Reason)
-		}
-	default:
+	if wp2Step.Status != engine.StepQueued {
 		_ = reopened.Close()
-		t.Fatalf("重开后 WP-2 initial 步骤只能是 queued 或既有恢复策略的 interrupted（不得 running/done/cancelled），实际 status=%q cancelRequested=%v reason=%q",
+		t.Fatalf("重开后干净 awaiting run 的 WP-2 未启动依赖 initial 应选择性保持 queued（不得转 interrupted/running/done/cancelled），实际 status=%q cancelRequested=%v reason=%q",
 			wp2Step.Status, wp2Step.CancelRequested, wp2Step.Reason)
+	}
+	if run.NeedsHuman {
+		_ = reopened.Close()
+		t.Fatalf("重开后按窄豁免保留 WP-2 queued 的 awaiting run 不应标 needs-human: state=%q reason=%q", run.State, run.Reason)
+	}
+	if pkg2.Status != engine.PkgRunning {
+		_ = reopened.Close()
+		t.Fatalf("重开后 WP-2 仍 queued 时 PackageState 应仍为 PkgRunning，实际 status=%q reason=%q", pkg2.Status, pkg2.Reason)
 	}
 	p5AssertNoFinishCommands(t, env.dataRoot, res.RunID)
 	if got := ag.totalCalls(); got != 3 {

@@ -26,7 +26,8 @@ import (
 // 本文件不调用 LocalEngine/SessionService/RecoveryService；默认不注册 Engine publisher（OnProjection
 // 为 nil 时行为不变），仅当调用方显式设置 EngineAppOptions.OnProjection 时经 engine.WithPublisher 注册
 // （只做非阻塞通知，禁止回调内同步调用 Engine/Backend）。恢复只走 engine.NewEngine 内部的 loadFromDisk，
-// 且以 DisableAutoResumeQueued 禁止重启自动续跑旧 queued 步骤。
+// 且以 DisableAutoResumeQueued 禁止重启自动续跑旧 queued 步骤；仅干净等待未发布依赖的 initial 工作包
+// 步骤可保持 queued（依赖发布前仍不准入），供重开后人工合并依赖再恢复下游。
 
 // ErrNoUsableDriver 表示启动时没有任何可用的 agent 驱动（发现缓存为空、实例均不可用或未注入 Agent）。
 // OpenEngineApp 在 len(agents)==0 时返回包装该 sentinel 的错误并列出实例状态/原因；不会创建会话或
@@ -200,7 +201,8 @@ func OpenEngineApp(ctx context.Context, cfg EngineAppOptions, opts ...Option) (*
 	}
 
 	// 6) AgentRunner + 真实 Engine；显式 ScopeDir 与 LocalEngine 共享 tombstone 目录，
-	//    DisableAutoResumeQueued=true 确保重启不会自动执行旧 queued 步骤。
+	//    DisableAutoResumeQueued=true 不自动执行旧 queued 步骤；干净 awaiting run 的未启动依赖 initial
+	//    步骤保持 queued，依赖发布前被 canAdmit 拒绝，用户重开后手工合并依赖可继续下游。
 	runner := engine.NewAgentRunner(agents)
 	engineOpts := make([]engine.Option, 0, 1)
 	if cfg.OnProjection != nil {

@@ -32,8 +32,10 @@ type Config struct {
 	Store *store.Store
 	// Runner 在独立协程执行模型/工具调用；必填，nil 会被 NewEngine 拒绝（测试必须显式传 NoopRunner）。
 	Runner Runner
-	// DisableAutoResumeQueued 为 true 时，重开不会把历史 queued 步骤自动重新入队，
-	// 而是归为 interrupted/needs-human 并写确定性 system feed 交人处理；
+	// DisableAutoResumeQueued 为 true 时，重开不会自动执行历史 queued 步骤：一般情形归为
+	// interrupted/needs-human 并写确定性 system feed 交人处理；唯一窄豁免是干净 run 中全部 queued
+	// 步骤都属于从未启动、等待尚未发布依赖的 initial 工作包步骤——它们保持 queued 并重新入队，但在
+	// 依赖 published 前仍被 canAdmit 拒绝，不会在重开时自动执行（详见 canPreserveQueuedForRestart）。
 	// 默认 false 保持既有自动重新入队行为。
 	DisableAutoResumeQueued bool
 	// ScopeDir 是写域墓碑 BarrierStore 目录；默认使用 Store.Root()/scope-barriers。
@@ -523,6 +525,9 @@ func (e *Engine) loadFromDisk() error {
 	}
 	// 本次按 DisableAutoResumeQueued 把旧 queued 归为 interrupted 的 run；全部加载后再写回磁盘。
 	convertedQueued := make(map[string]bool)
+	// 显式保留为 queued 的窄类依赖等待步骤（仅 DisableAutoResumeQueued=true 且 canPreserveQueuedForRestart）；
+	// 只把这些步骤重新入队，其它仍按旧策略转 interrupted 的步骤绝不入队。
+	resumableQueued := make(map[string]bool)
 	for _, rd := range runs {
 		if !rd.IsDir() {
 			continue
@@ -562,18 +567,26 @@ func (e *Engine) loadFromDisk() error {
 		}
 		// finished run 没有自动准入的可能（入队整体跳过），不得把其中残留的 queued 步骤改成
 		// interrupted/needs-human：deriveRunState 先看 Finished，run 仍呈 finished，而 feed 却说人工。
+		// 干净 awaiting run 中全部为「从未启动、等待未发布依赖」的 initial 包步骤时，保留 queued 以便
+		// 重开后用户手工合并依赖即可恢复下游；其余情况维持旧策略全部转 interrupted/needs-human。
 		if e.disableAutoResumeQueued && !st.Finished {
-			for _, s := range queuedStepsInOrder(st) {
-				// 禁用自动恢复时旧 queued 不再入队：归为 interrupted/needs-human 并写确定性 system feed，
-				// 保证既不自动启动、也不悄悄丢失；step.Reason 覆盖掉旧的排队原因，避免误导人工。
-				s.Status = StepInterrupted
-				s.Reason = "重启后禁用自动恢复排队步骤：原状态 queued，未自动入队并转为 interrupted；需人工处理后显式恢复"
-				st.NeedsHuman = true
-				e.markQueuedInterruptedPackage(st, s)
-				if ferr := e.feedQueuedNotResumedStep(st, s); ferr != nil {
-					return fmt.Errorf("record not-resumed queued step %s: %w", s.ID, ferr)
+			if canPreserveQueuedForRestart(st) {
+				for _, s := range queuedStepsInOrder(st) {
+					resumableQueued[st.ID+"\x00"+s.ID] = true
 				}
-				converted = true
+			} else {
+				for _, s := range queuedStepsInOrder(st) {
+					// 禁用自动恢复时旧 queued 不再入队：归为 interrupted/needs-human 并写确定性 system feed，
+					// 保证既不自动启动、也不悄悄丢失；step.Reason 覆盖掉旧的排队原因，避免误导人工。
+					s.Status = StepInterrupted
+					s.Reason = "重启后禁用自动恢复排队步骤：原状态 queued，未自动入队并转为 interrupted；需人工处理后显式恢复"
+					st.NeedsHuman = true
+					e.markQueuedInterruptedPackage(st, s)
+					if ferr := e.feedQueuedNotResumedStep(st, s); ferr != nil {
+						return fmt.Errorf("record not-resumed queued step %s: %w", s.ID, ferr)
+					}
+					converted = true
+				}
 			}
 		}
 		// Reason 不能由 map 遍历顺序决定：既有非空原因（如合并/审阅的具体原因）保留；否则按固定优先级汇总，
@@ -669,8 +682,19 @@ func (e *Engine) loadFromDisk() error {
 		}
 	}
 	// 将恢复后仍为 queued 的步骤重新放回调度队列，由 canAdmit 把关依赖/写域/成员锁。
-	// DisableAutoResumeQueued=true 时上文已把 queued 转 interrupted；这里再显式跳过整个入队阶段。
-	if !e.disableAutoResumeQueued {
+	// DisableAutoResumeQueued=true 时只入队上面显式保留的依赖等待 initial 步骤（其余旧 queued 已转
+	// interrupted，绝不再入队）；这些保留步骤在依赖 published 前都会被 canAdmit 拒绝，重开不会自动执行。
+	// 用 queuedStepsInOrder 而非仅 StepOrder：保留集合本身也由 queuedStepsInOrder 产生，缺 StepOrder 的
+	// queued 步骤也必须一并入队，避免保留成“永不入队”的悬挂状态；默认 false 分支保持既有入队行为不变。
+	if e.disableAutoResumeQueued {
+		for _, st := range e.runs {
+			for _, s := range queuedStepsInOrder(st) {
+				if resumableQueued[st.ID+"\x00"+s.ID] {
+					e.enqueueStep(st, s)
+				}
+			}
+		}
+	} else {
 		for _, st := range e.runs {
 			for _, id := range st.StepOrder {
 				if s := st.Steps[id]; s != nil && s.Status == StepQueued {
