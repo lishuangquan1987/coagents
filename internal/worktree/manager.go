@@ -20,9 +20,17 @@ const reservedMissionLeaf = "mission"
 
 const memberWorktreeRollbackTimeout = 15 * time.Second
 
-// memberWorktreeAdd 默认执行真实 git worktree add -b；仅测试可替换以注入“git 已部分/完整创建但报告失败”。
+// memberWorktreeCreateBranch 是成员分支所有权的原子边界：只有本调用 git branch 成功，
+// 后续 worktree attach 失败时回滚才允许删除该分支。外部并发同名分支若先出现，本调用失败且绝不回滚它。
+var memberWorktreeCreateBranch = func(ctx context.Context, repo, branch, baseOID string) error {
+	_, err := runGit(ctx, repo, "branch", branch, baseOID)
+	return err
+}
+
+// memberWorktreeAdd 把已由 memberWorktreeCreateBranch 创建的本成员分支 attach 到 wtPath（不再用 -b 建分支）；
+// 仅测试可替换以注入“git 已部分/完整创建但报告失败”。
 var memberWorktreeAdd = func(ctx context.Context, repo, wtPath, branch, baseOID string) error {
-	_, err := runGit(ctx, repo, "worktree", "add", "-b", branch, wtPath, baseOID)
+	_, err := runGit(ctx, repo, "worktree", "add", wtPath, branch)
 	return err
 }
 
@@ -376,9 +384,11 @@ func (m *Manager) CreateMemberWorktree(ctx context.Context, memberID string) (Me
 }
 
 // CreateMemberWorktreeAt 从指定 base（空则取当前 mission HEAD）创建成员 worktree。
-// 创建前已确认 target path 与成员分支都不存在；若 git worktree add 失败（含 branch 已建后 admin/path/checkout
-// 失败），用 fresh 超时 ctx 回滚本次调用可能留下的 branch、worktree path 与 admin 目录残留，绝不触碰调用前既有
-// 分支/路径/其它 worktree；回滚失败会把原错与如实遗留一并返回。
+// 先按路径探测与 MemberBranchExists（正确区分退出码 1=不存在与其它 git 错误）拒绝既有目标；再以独立的
+// git branch 命令原子创建并取得成员分支所有权；末尾 git worktree add <path> <branch> 只 attach 已拥有分支。
+// 外部并发同名分支若在预检后出现，本调用的 branch 创建失败、直接返回且不回滚删除外部分支；只有 branch 创建
+// 成功后 worktree attach 失败（含 admin/path/checkout 失败）才用 fresh 超时 ctx 回滚本次自己的 branch、worktree
+// path 与 admin 残留，绝不触碰调用前既有分支/路径/其它 worktree；回滚失败会把原错与如实遗留一并返回。
 func (m *Manager) CreateMemberWorktreeAt(ctx context.Context, memberID, baseOID string) (MemberWorktree, error) {
 	branch, err := MemberBranch(m.RunID, memberID)
 	if err != nil {
@@ -390,8 +400,11 @@ func (m *Manager) CreateMemberWorktreeAt(ctx context.Context, memberID, baseOID 
 	} else if !os.IsNotExist(err) {
 		return MemberWorktree{}, err
 	}
-	ref := "refs/heads/" + branch
-	if _, err := runGit(ctx, m.Repo, "show-ref", "--verify", "--hash", ref); err == nil {
+	exists, err := MemberBranchExists(ctx, m.Repo, branch)
+	if err != nil {
+		return MemberWorktree{}, err
+	}
+	if exists {
 		return MemberWorktree{}, fmt.Errorf("成员分支已存在（拒绝重名）: %s", branch)
 	}
 	if baseOID == "" {
@@ -416,6 +429,10 @@ func (m *Manager) CreateMemberWorktreeAt(ctx context.Context, memberID, baseOID 
 		} else if os.IsNotExist(rerr) {
 			adminBefore = map[string]bool{}
 		}
+	}
+	if err := memberWorktreeCreateBranch(ctx, m.Repo, branch, baseOID); err != nil {
+		// branch 所有权边界：创建失败绝不进入回滚，避免误删预检后由外部并发建立的同名分支。
+		return MemberWorktree{}, fmt.Errorf("创建成员分支 %s 失败: %w", branch, err)
 	}
 	if err := memberWorktreeAdd(ctx, m.Repo, wtPath, branch, baseOID); err != nil {
 		rbErr := rollbackMemberWorktreeCreate(m.Repo, wtPath, branch, adminDir, adminBefore)

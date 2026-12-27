@@ -141,7 +141,7 @@ func TestCreateMemberWorktreeAtPartialCreationRollsBackBranchPathAdmin(t *testin
 	origAdd := memberWorktreeAdd
 	defer func() { memberWorktreeAdd = origAdd }()
 	memberWorktreeAdd = func(callCtx context.Context, repoArg, wtArg, branchArg, baseArg string) error {
-		if _, err := runGit(callCtx, repoArg, "worktree", "add", "-b", branchArg, wtArg, baseArg); err != nil {
+		if err := origAdd(callCtx, repoArg, wtArg, branchArg, baseArg); err != nil {
 			return err
 		}
 		return errors.New("injected partial worktree creation failure after real git add")
@@ -213,7 +213,7 @@ func TestCreateMemberWorktreeAtRollbackFailureKeepsOriginalAndReportsLeftover(t 
 		memberWorktreeRollbackGit = origRollback
 	}()
 	memberWorktreeAdd = func(callCtx context.Context, repoArg, wtArg, branchArg, baseArg string) error {
-		if _, err := runGit(callCtx, repoArg, "worktree", "add", "-b", branchArg, wtArg, baseArg); err != nil {
+		if err := origAdd(callCtx, repoArg, wtArg, branchArg, baseArg); err != nil {
 			return err
 		}
 		return errors.New("injected primary worktree add failure after real git add")
