@@ -783,7 +783,31 @@ func mergeActionClaim(st *RunState, pkg *PackageState, gate GateProgress) (bool,
 			return false, "ApprovedSHA 与已登记待验收候选不一致（或为空），拒绝合并"
 		}
 	}
+	if peer, blocked := peerInFlightStepForMerge(st, pkg); blocked {
+		return false, fmt.Sprintf("对端工作包 %s 的步骤 %s 仍在飞（%s/%s）；其写域/outbox 预留尚未闭合，请等待该步骤结束（对端审阅或写入完成）后再确认合并（当前不会消耗待验收候选）",
+			peer.WorkPackageID, peer.ID, peer.Kind, peer.Status)
+	}
 	return true, ""
+}
+
+// peerInFlightStepForMerge 返回同 run 其它工作包仍在飞（Running/Cancelling）的首个步骤。
+// M-1：对端在飞步骤（无论写者或只读 review/repair）的写域/outbox 预留尚未闭合，此时确认合并本包会在
+// 发布阶段被保守判 needs-human（未决写域），虽可恢复但会打断协作并消耗一次人工确认。卡片 claim 与
+// cmdPackageMerge 共用本判据，提前禁用/零副作用拒绝，等对端步骤结束后用同一候选正常合并。
+func peerInFlightStepForMerge(st *RunState, pkg *PackageState) (*Step, bool) {
+	if st == nil || pkg == nil {
+		return nil, false
+	}
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.WorkPackageID == "" || s.WorkPackageID == pkg.ID {
+			continue
+		}
+		if s.Status == StepRunning || s.Status == StepCancelling {
+			return s, true
+		}
+	}
+	return nil, false
 }
 
 // manualReworkClaim 是 rework（人工打回）动作的唯一共享本地判据（P4d-2 卡片 claims 与 cmdManualRework 准入前提一致）：
