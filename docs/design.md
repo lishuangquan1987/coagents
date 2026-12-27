@@ -975,6 +975,18 @@ runs/<run-id>/
 - **测试/实测**：引擎表 `TestCanPreserveQueuedForRestart` 29 子例 PASS（含环/带 passed 分支环/重复包/legacy 无工作包/混合 rework 等）；新增真实 Backend+Engine+Git E2E `TestReopenAwaitingMergeResumesDownstreamAfterManualMerge`：重开后 WP-2 仍 queued/150ms 无 Agent 调用→真实 `SubmitCardCommand` 合并 WP-1→WP-2 自动写者/审阅者 pending（coder 2、reviewer 2、analyst 1、5 步）→run idle→真实合并 WP-2→两包 published、无 needs-human、Agent 共 5；最终定向 PASS 40.63s，审核员三次 PASS 68.82s/43.61s/32.25s（另验证 Close 未合并→再次重开仍 queued/不自动跑后完整链 PASS）。既有 `TestRunEngineTurnAwaitingMergeMultiPackageDependsChain` 收紧为必须 queued/不 needs-human，PASS 11.97s。修复前 HEAD `5556a27` 临时 worktree/overlay 新 E2E 必 FAIL 于重开 needs-human（非恒真）；task-77 真 Engine 探针确认 legacy A↔B queued 环重开为 needs-human/interrupted/Agent 0，不误杀菱形 DAG/三包链。`vet/build/gofmt/diff-check` exit0。
 - **全包/残余**：最终树 `internal/workbench` 全包 PASS `615.234s`（`%TEMP%\round30-workbench-full-final2.log`），`internal/engine` 全包 PASS `1969.929s`（`%TEMP%\round30-engine-full-final.log`）。未重跑全仓/三端 build/acceptance-tag vet、`-race` 不可用；真实 DSH 模型重开恢复 E2E 未重跑（本轮 E2E 用 Fake Agent）；真实模型 fail→rework→pass、真实别名重复 data-dir、真窗 `m3.real-window`/m1/macOS/Linux 仍待，goal 未完成。
 
+## 44. Round 31 落地记录（E2E10 真实 DSH 模型端到端验证 Round 30 重开恢复）
+
+- **提交**：本轮无生产/测试代码改动；仅真实 E2E10 运行证据与文档（详见 HANDOFF §15.25）。代码仍 `603ecf4`（Round 30 修复）；E2E10 使用当前树 `HEAD=7c2ac3f` 构建的 CLI + 临时 harness。独立审计见本轮审核记录/最终提交说明。
+- **方法**：全新 E2E10 根 `real-e2e10-20261227-1445`（repo 从 E2E9 `master a70d9d0` 干净克隆、独立 `global` 仅复制 `agents.json`、独立 `engine-data`、ACL 预修 + watcher）；`coagents-cli-r31.exe`（sha `73E6F375…`）真实 DSH 首轮至 awaiting-merge；临时未入库 harness `tmp-e2e10-reopen.exe`（sha `6F3C818E…`；源码副本在证据目录、源目录已删）**直接调真实 `workbench.OpenEngineApp`（`DisableAutoResumeQueued=true`）**，经真实 `Backend.M3Cards`/`SubmitCardCommand` 单次提交六键 `package.merge`，不再用自定义 Engine/绕过开关。
+- **真实结果（2026-12-27）**：
+  1. CLI 14:52:08 `awaiting-merge`（WP-1 `passed`, candidate `1699a4ed…`/digest `5b51ede1…`；WP-2 initial `queued`；4 steps）。
+  2. 14:52:34–14:52:37 第一次真实重开：run `running/needsHuman=false`、WP-2 仍 `queued`；3 秒后仍 `queued`、无 DSH 启动→`REOPEN_INSPECT_OK`、cleanup ok。
+  3. 14:52:47 第二次真实重开仍保留 WP-2 queued；14:52:59.773 WP-1 `package.merge` accepted/published，merge `ccb408fb68e35bff32cf7e15682808b970cfd5c9`；同刻 `step-pkg-WP-2-5 queued→running`，真实 DSH WP-2 writer（AgentID `dsh-native-8ac93cae`、Driver/Entry `dsh-native`、session-b22bad6c…）14:52:59.560–14:54:12.613；Engine 自动提交 `b00caa6f2add472efd53d677199d885226dac5fb`（+14/+51 仅 owns 2 文件）；真实 reviewer（session-c55edcf4…）14:54:16.973–14:55:19.475，`review.json` pass/issues[]/AC-7,8/files + go test 全过；14:55:22.160 WP-2 `passed` pending candidate `b00caa6f2add…`/digest `b41fc9053108e8a5586e1e5f97ebb34578d7df679c5448577484425a9ca67547`，5 步 done、run idle/needsHuman=false。
+  4. 14:55:56 第三次真实重开（4 卡：WP-1 published 只读、WP-2 passed pending、两 review pass）；14:56:02.477 WP-2 `package.merge` accepted/published，merge `2a899b1456aac659b3c8f2398893f49e0a5ece51`；两包 published、5 步 done、run idle/finished=false/needsHuman=false。
+- **佐证**：真实 DSH events：WP-2 writer 共 46 events、reviewer 共 32 events（总数含 lifecycle/status；rich 类 writer 8 tool_call/8 tool_result/7 thinking/2 text/1 final/1 session，reviewer 5/5/4/1/1/1）；真实 mission DAG `a70d9d0→1699a4e→ccb408f` + `b00caa6→2a899b1`（父链如 HANDOFF），mission HEAD `2a899b1`、clean、master `a70d9d0`；worktree `go test` PASS 0.457s，mission `go test` PASS 0.441s；live 与归档 engine-state SHA 一致 `87440304…`；证据 `m3-e2e10`。
+- **结论/边界**：Round 30 窄豁免在真实 DSH 模型 + 真实 OpenEngineApp 下完成目标闭环（重开不自动跑→再次重开手工合并 WP-1→WP-2 自动真实写/审→合并 WP-2）；Round 30 登记的“真实 DSH 重开恢复 E2E 未重跑”关闭。`m3.real-window` 真窗/CUA 仍 BLOCKED；真实模型 fail→rework→pass、真实别名重复 data-dir、m1 入口/安装、macOS/Linux 实机仍待；未重跑全仓/三端 build/tag-vet（Round 30 全 workbench/engine 已 PASS）；`-race` 不可用。详见 HANDOFF §15.25。
+
 ---
 
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
