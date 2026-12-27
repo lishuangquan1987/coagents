@@ -946,6 +946,15 @@ runs/<run-id>/
 - **验证**：主控相关 14 顶/2 子 PASS 3.412s、SharedScope 组 PASS 6.139s、outbox/闭合回归 8 测 PASS 19.289s；审核员 task-71 官方+探针、task-72 SharedScope+回归 7 顶/多子 PASS 23.102s+11 例 outbox 边界+真实 publish 探针；vet/gofmt/diff-check exit0。全包复跑（树 `9f9282a`）：engine 1956.381s 仅 2 项环境噪声失败（R6016 / git `0xe06d7363`，两测隔离均 PASS 8.31s/20.25s 合计 28.803s），workbench 干净 PASS 540.616s；未重跑全仓/三端 build/tag-vet（Round 22 全过），`-race` 未跑。详见 HANDOFF §15.20。
 - **残余/边界**：其余 `closedKeys`/`peerKeys`/`BarrierStore mirror` 等字符串 map 仍精确（保守）；outbox 资源原始串精确（未归一 stored resource 仍 miss）；missing/file/空 identity 不做别名；`sameDomainLocation` 未缓存、重叠路径跨 repo 仍付 stat；真实模型/真窗/多 vendor/安装门仍 BLOCKED，goal 未完成。
 
+## 41. Round 28 落地记录（M3 真实窗口内容滚动 + 输入面板贴底）
+
+- **提交**：`25f3738`「fix: make M3 content scrollable with a pinned input footer」；新 `internal/ui/m3_root_real_window_test.go`；审核 task-73 首轮不通过（I-1 footer 贴底回归）→ 修复后 task-74 通过（0C/0I，2 Minor）。详见 HANDOFF §15.22。
+- **真窗问题**：E2E7 1584×1067 真实窗口（构建 `B47349B9…`）打开手动合并二次确认后，必填原因/“确认提交/取消”溢出到窗口底与固定“发送消息”面板之外，用户/滚轮不可达。根因：`renderM3Root` 根 Column 固定 `Height(Fill)` 且无滚动；卡片/确认区增长后超窗。中间失效尝试：根 Column 加 `Overflow(Scroll)` 导致 `Grow(1)` 失效、默认/短页 footer 上移 265px（I-1）；只滚中部 Row 在真实 E2E7 header+角色团队占满高度后视口中部被压到约 0，合并卡不可见。
+- **最终布局（`internal/ui/mygo.go`，`git diff -w` 实质 +8 行）**：根 Column 保持固定 `Height(Fill)`；把顶部区+中部内容整体包进 `ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.Gap(8))`；流末“发送消息”Card 原样留在 ScrollView 外、为根 Column 最后子项固定贴底。顶部/选择器/角色团队/卡片/确认区/详情/消息在同一滚动区；内层“群聊消息流” ScrollView 保留并先于外层滚动链。`footer` 不受滚动影响（始终距底 43.7px）。未改业务/controller/命令语义。
+- **Tester 回归（MyGo 官方 `ui.NewTester`，1584×1067，完整 `renderM3Root`+真控制器）**：`TestM3RootMergeConfirmReachableInRealWindowSize` 从关闭态点击合并→滚动→空原因提交被拒→Focus/Type 原因→再滚动→确认提交，断言 fake 恰 1 条 `package.merge` 且 reason 精确；`TestM3RootDefaultFooterStaysPinnedAtBottom` 断言默认空页 footer 贴底。两测均经四变体证实非恒真（HEAD 无滚动：Merge FAIL；root-scroll：Default gap 309.1 FAIL、Merge gap -744.8 FAIL；sticky 去掉 Grow(1)：Default FAIL），多尺寸/嵌套滚动/drawer/page 探针通过。
+- **验证**：`internal/ui` 全包 PASS 23.290s（主控；审核员独立 29.070s）；两条新测 `-count=10` PASS 0.712s，审核员 20/20 + `-count=20` 无 flake；vet/build/gofmt/diff-check exit0；未重跑全仓。已知视觉变化：空页“群聊消息流”自然上移 132.7px（顶部区/footer 与基线一致，功能无影响，作为已知布局变化接受）。
+- **真窗**：sticky 构建 `FE8F0773…` 在 1584×1067 真实窗口：初始 footer 贴底→滚动到合并卡→点击打开确认区→滚动后原因输入（已聚焦）+确认提交/取消完整可见，footer 仍贴底（证据截图 `m3-e2e7\real-window-r28-*.png`）。最终真实 `package.merge` 未执行（CUA 后台 typeText/paste/pressKey 不写入 MyGo 文本框、Value.SetValue UNSUPPORTED、系统输入审批不可获；原因框已聚焦为空、PID 26164 仍停确认区）；E2E7 仍 idle/passed、mission/master 未动，`m3.real-window` 仍未 PASS。其余门禁/真实模型残余见 HANDOFF §15.22。
+
 ---
 
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
