@@ -1175,11 +1175,17 @@ func (e *Engine) sharedScopeReleaseAllowed(st *RunState, step *Step) bool {
 }
 
 // inheritWriterScopeIntent 让同一工作包、同一成员、同一 worktree 的后续写步骤（自动打回/人工续改）
-// 沿用该包初始写者尚未释放的写域预留，而不是新建与之重叠的新 IntentID。
+// 沿用最近一个仍持有活跃写域预留的初始/自动打回/人工续改完成步骤，而不是新建与之重叠的新 IntentID。
 // 背景（真实 E2E3）：写者正常完成后其写域预留按设计保留到合并/发布，canAdmit 已允许同成员下一写者继承，
 // 但工具级 ScopeManager.Admit 只认 req.IntentID 自身预留；若 rework 新建 IntentID，每次写/outbox 工具调用
 // 都会被旧预留以“未释放写域重叠”拒绝，自动打回永远无法落盘。仅当旧预留活跃、无 Unknown 屏障且逐键覆盖
 // 新步骤全部 ActionPlan+outbox 写键时才继承；否则保持新 IntentID（fail-closed，交给原有门禁拒绝）。
+//
+// 真实 E2E12：人工打回交接会先释放初始写者的写域预留，manual resume 因此以新的 IntentID 继续写；
+// 该续改完成后，随后自动 rework 仍只回看初始写者，找不到活跃预留而新建重叠 IntentID，被 manual resume
+// 的未释放预留拒绝。因此不能只认初始写者，必须按 StepOrder 从最近完成的同 lineage 写步骤开始查找。
+// 冷启动步骤（StepKindColdStart）不在可继承范围内：既有 hardening 契约要求显式 resume 冷启动步骤
+// 生成独立写域预留，不复用冷启动承接的旧 IntentID。
 func (e *Engine) inheritWriterScopeIntent(st *RunState, step *Step) {
 	if e == nil || e.scopes == nil || st == nil || step == nil || step.ReadOnly || step.ScopeIntentID != "" ||
 		(step.Kind != StepKindRework && step.Kind != StepKindResume) || step.WorkPackageID == "" {
@@ -1189,9 +1195,9 @@ func (e *Engine) inheritWriterScopeIntent(st *RunState, step *Step) {
 	if wt == "" || !step.ActionPlan.WriteKeys.Complete || len(step.ActionPlan.WriteKeys.Keys) == 0 {
 		return
 	}
-	for _, id := range st.StepOrder {
-		old := st.Steps[id]
-		if old == nil || old.ID == step.ID || old.Kind != StepKindInitial || old.WorkPackageID != step.WorkPackageID ||
+	for i := len(st.StepOrder) - 1; i >= 0; i-- {
+		old := st.Steps[st.StepOrder[i]]
+		if old == nil || old.ID == step.ID || !isWriterScopeLineageKind(old.Kind) || old.WorkPackageID != step.WorkPackageID ||
 			old.MemberID != step.MemberID || old.ReadOnly || old.CancelRequested || old.Status != StepDone ||
 			stepWorktreeIdentity(old) != wt {
 			continue
@@ -1216,6 +1222,17 @@ func (e *Engine) inheritWriterScopeIntent(st *RunState, step *Step) {
 		}
 		step.ScopeIntentID = oldIntent
 		return
+	}
+}
+
+// isWriterScopeLineageKind 限定可被后续写步骤继承活跃写域预留的前驱种类：
+// 初始写者、自动打回、人工续改。冷启动步骤显式排除（见 inheritWriterScopeIntent 注释）。
+func isWriterScopeLineageKind(kind string) bool {
+	switch kind {
+	case StepKindInitial, StepKindRework, StepKindResume:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -120,6 +120,91 @@ func TestWriterContinuationInheritsActiveReservationAndAdmitsWritesAndOutbox(t *
 	}
 }
 
+// TestAutoReworkInheritsLatestActiveReservationAfterManualHandover 回归真实 E2E12：
+// 人工打回交接释放了初始写者的写域预留，manual resume 因此以自己的新 IntentID 继续写；
+// manual resume 完成后自动 review fail，自动 rework 若仍只回看初始写者就会新建重叠 IntentID，
+// 被 manual resume 的未释放预留以“未释放写域重叠”拒绝并 needs-human。
+// 修复后自动 rework（以及其后的第二轮自动 rework）必须继承最近完成的活跃续改预留，
+// 并在真实 ScopeManager.Admit 上放行写入与 outbox；修复前首个“继承”断言即失败。
+func TestAutoReworkInheritsLatestActiveReservationAfterManualHandover(t *testing.T) {
+	e, st, initial, writeKey := newWriterScopeFixture(t)
+	initialIntent := scopeIntentID(initial)
+
+	// 人工打回交接：手工/自动续改前的旧写者可闭合，释放其写域写键（与 manualReworkHandoverBarrier 同路径）。
+	st.PendingManualRework = &PendingManualRework{PackageID: "WP-1"}
+	e.tryReleaseScope(st, initial)
+	tsInitial, ok, err := e.scopes.Tombstone(initialIntent)
+	if err != nil || !ok || !allTombstoneKeysReleased(tsInitial) {
+		t.Fatalf("manual handover must release initial writer reservation keys: ok=%v err=%v ts=%+v", ok, err, tsInitial)
+	}
+
+	// manual resume 在旧写者预留已释放后启动：它不能复用旧 IntentID，只能以自己的新预留继续写。
+	manualResume := newWriterContinuationStep(st, "manual-rework-WP-1-e2e12", StepKindResume, []agent.DomainKey{writeKey})
+	e.inheritWriterScopeIntent(st, manualResume)
+	if manualResume.ScopeIntentID != "" {
+		t.Fatalf("manual resume must not inherit an already released initial reservation: got %q", manualResume.ScopeIntentID)
+	}
+	if err := e.reserveScopeTombstone(st, manualResume); err != nil {
+		t.Fatalf("reserve manual resume fresh scope: %v", err)
+	}
+	manualIntent := scopeIntentID(manualResume)
+	if manualIntent == initialIntent {
+		t.Fatalf("manual resume must continue with a fresh active IntentID, got %q", manualIntent)
+	}
+	manualResume.Status = StepDone
+	manualResume.WriteState = WriteWritten
+	st.Steps[manualResume.ID] = manualResume
+	st.StepOrder = append(st.StepOrder, manualResume.ID)
+	st.PendingManualRework = nil
+	st.Packages["WP-1"].Status = PkgReviewing
+
+	// v2 真实审阅 fail 后的第一轮自动 rework：必须继承 manual resume 的活跃预留。
+	rework1 := newWriterContinuationStep(st, "rework-WP-1-r1-e2e12", StepKindRework, []agent.DomainKey{writeKey})
+	freshRework1 := scopeIntentID(rework1)
+	e.inheritWriterScopeIntent(st, rework1)
+	if rework1.ScopeIntentID != manualIntent {
+		t.Fatalf("auto rework must inherit latest active manual-resume reservation %q, got %q (fresh would be %q)", manualIntent, rework1.ScopeIntentID, freshRework1)
+	}
+	if _, ok, err := e.scopes.Tombstone(freshRework1); err != nil || ok {
+		t.Fatalf("inherited auto rework must not reserve a separate fresh tombstone %q: ok=%v err=%v", freshRework1, ok, err)
+	}
+	if err := e.reserveScopeTombstone(st, rework1); err != nil {
+		t.Fatalf("reserve inherited auto rework scope: %v", err)
+	}
+	assertContinuationAdmitted := func(step *Step, label string) {
+		t.Helper()
+		ts, ok, err := e.scopes.Tombstone(step.ScopeIntentID)
+		if err != nil || !ok || ts.Phase == ScopePhaseSettled || ts.Phase == ScopePhaseAbandoned || ts.Phase == ScopePhaseCancelling {
+			t.Fatalf("%s: inherited scope tombstone must stay active: ok=%v err=%v ts=%+v", label, ok, err, ts)
+		}
+		keys := append([]agent.DomainKey{writeKey}, outboxDomainKeys(st, step)...)
+		dec := e.scopes.Admit(ScopeRequest{
+			IntentID: step.ScopeIntentID, ScopeRevision: ts.Revision, Member: "coder.c1", RunID: st.ID,
+			Kind: "tool", ToolName: "write", Plan: step.ActionPlan,
+			Write: agent.DomainSet{Complete: true, Keys: keys}, Frozen: ScopePermission{Sandbox: "workspace-write"},
+		})
+		if !dec.Allowed {
+			t.Fatalf("%s: write/outbox under inherited manual-resume reservation must be admitted: %+v", label, dec)
+		}
+	}
+	assertContinuationAdmitted(rework1, "auto rework round 1")
+	rework1.Status = StepDone
+	rework1.WriteState = WriteWritten
+	st.Steps[rework1.ID] = rework1
+	st.StepOrder = append(st.StepOrder, rework1.ID)
+
+	// 若修复后的 v3 仍 fail，第二轮自动 rework 同样必须沿用最近一轮续改的活跃预留，不能再新建重叠 Intent。
+	rework2 := newWriterContinuationStep(st, "rework-WP-1-r2-e2e12", StepKindRework, []agent.DomainKey{writeKey})
+	e.inheritWriterScopeIntent(st, rework2)
+	if rework2.ScopeIntentID != manualIntent {
+		t.Fatalf("second auto rework must inherit the same latest active continuation reservation %q, got %q", manualIntent, rework2.ScopeIntentID)
+	}
+	if err := e.reserveScopeTombstone(st, rework2); err != nil {
+		t.Fatalf("reserve second auto rework inherited scope: %v", err)
+	}
+	assertContinuationAdmitted(rework2, "auto rework round 2")
+}
+
 func TestWriterContinuationDoesNotInheritReservationThatDoesNotCoverNewKeys(t *testing.T) {
 	e, st, initial, writeKey := newWriterScopeFixture(t)
 	extraKey := agent.DomainKey{Kind: "path", Identity: writeKey.Identity, Resource: "src/b.txt"}
