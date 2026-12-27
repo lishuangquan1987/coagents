@@ -81,6 +81,10 @@ type EngineRunRequest struct {
 	// Model 与 DriverID 是可选选择器，原样传给 Backend；空表示跟随模板/实例解析。
 	Model    string
 	DriverID string
+	// WorkMerge 是工作包合并模式：空/“manual”=默认，审阅通过后登记待验收等待人工确认合并；
+	// “auto”=显式 opt-in，由 Engine 在收齐通过的审阅分片后自动合入 mission，全部包发布后
+	// 本入口再按既有完成路径请求 run.finish。其它值在打开 Engine 前直接拒绝。
+	WorkMerge string
 	// App 是 OpenEngineApp 的完整启动配置：DataRoot/GlobalDir/PermissionModes/AutoScan 由 CLI 解析，
 	// 测试/嵌入方可注入 Instances/Agents/Manifests/DriverRoot/ManifestDir/MissionRef/Workspaces 等接缝。
 	App EngineAppOptions
@@ -178,6 +182,11 @@ func RunEngineTurn(ctx context.Context, req EngineRunRequest) (result *EngineRun
 		return &EngineRunResult{Outcome: engineRunOutcomeForContext(cerr)},
 			fmt.Errorf("run: 引擎轮次启动前上下文已结束: %w", cerr)
 	}
+	workMerge, werr := normalizeWorkMerge(req.WorkMerge)
+	if werr != nil {
+		return nil, fmt.Errorf("run: %w", werr)
+	}
+	req.WorkMerge = workMerge
 
 	opts := req.App
 	notify := make(chan struct{}, 1)
@@ -252,7 +261,7 @@ func runEngineTurnOnOpenApp(ctx context.Context, app *EngineApp, req EngineRunRe
 	}
 	if err := app.Backend.Submit(ui.Command{
 		Kind: "submit-input", SessionID: active, Workspace: req.Dir, Role: req.Role,
-		Model: req.Model, DriverID: req.DriverID, Text: req.Prompt,
+		Model: req.Model, DriverID: req.DriverID, WorkMerge: req.WorkMerge, Text: req.Prompt,
 	}); err != nil {
 		return nil, fmt.Errorf("run: 提交输入失败: %w", err)
 	}

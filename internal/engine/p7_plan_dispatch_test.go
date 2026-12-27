@@ -2345,7 +2345,9 @@ func TestP7PlanDispatchReviewAllCreatesFullACShardPerReviewer(t *testing.T) {
 // TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards 验证 reviewAll 多分片下的失败闭环：
 // 首轮 sh1 真实 blocker fail 必须先触发自动 rework（不能因 sh2 尚缺结果/尚在排队而假 pass）；rework 写者提交
 // 新候选后，第二轮必须重新派发并收齐两个分片（review-WP-1-v2-WP-1-sh1/sh2），两片均 pass 后才进入 pending；
-// 全程无 needs-human，最终 ReworkRounds=1。该测也固化旧轮次排队分片不得污染新候选门禁的语义。
+// 全程无 needs-human，最终 ReworkRounds=1。该测也固化旧轮次排队分片不得污染新候选门禁的语义：Round39 起
+// 新候选产生时旧轮 queued 分片直接 queued-cancel（不启动），防止它在 rework 后启动却带旧 ReviewRound 完成时
+// 把当前轮误判 needs-human（E2E20 暴露的竞态；过期结果直接提交仍由 submitAutoShardReview fail-closed）。
 func TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards(t *testing.T) {
 	const runID = "run-p7-review-all-rework"
 	roles := p7BaseRoles([]string{"c1"}, []string{"r1", "r2"})
@@ -2398,15 +2400,39 @@ func TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards(t *tes
 	}
 	allReviews := p7cStepsOf(rr, "WP-1", StepKindReview)
 	seenRoundShard := map[string]string{}
+	var staleSh2 *Step
 	for _, rv := range allReviews {
 		seenRoundShard[fmt.Sprintf("v%d:%s", rv.ReviewRound, rv.ShardID)] = rv.Status
-	}
-	for _, key := range []string{"v1:WP-1-sh1", "v1:WP-1-sh2", "v2:WP-1-sh1", "v2:WP-1-sh2"} {
-		if seenRoundShard[key] != StepDone {
-			t.Fatalf("reviewAll rework must preserve both old shard results and complete both new-round shards; %s=%q all=%v", key, seenRoundShard[key], seenRoundShard)
+		if rv.ReviewRound == 1 && rv.ShardID == "WP-1-sh2" {
+			staleSh2 = rr.Steps[rv.ID]
 		}
 	}
-	// 旧轮次 sh2 若在 sh1 fail 后已排队：它只能留下旧轮次结果，不能替代新候选的第二轮重审。
+	// v1 sh1 真实失败并触发 rework；v1 sh2 在 sh1 完成时仍排队，未被准入。新候选产生后旧轮 queued 分片
+	// 必须取消而不启动（否则它会在 rework 后审阅新 HEAD 却带旧 ReviewRound，完成时把当前轮误判 needs-human）。
+	wantStatus := map[string]string{
+		"v1:WP-1-sh1": StepDone,
+		"v1:WP-1-sh2": StepCancelled,
+		"v2:WP-1-sh1": StepDone,
+		"v2:WP-1-sh2": StepDone,
+	}
+	for key, want := range wantStatus {
+		if seenRoundShard[key] != want {
+			t.Fatalf("reviewAll rework 旧轮 queued 分片应取消、新轮两分片应完成：%s=%q want=%q all=%v", key, seenRoundShard[key], want, seenRoundShard)
+		}
+	}
+	if staleSh2 == nil {
+		t.Fatal("应保留旧轮 v1 的 sh2 审阅步骤记录（queued-cancel）")
+	}
+	if staleSh2.WriteState != WriteNone || !staleSh2.CancelRequested || !staleSh2.StartedAt.IsZero() || staleSh2.ResultSessionID != "" ||
+		!strings.Contains(staleSh2.Reason, "已被新候选轮次 v2 取代") || !strings.Contains(staleSh2.Reason, "在排队阶段取消，未启动执行") {
+		t.Fatalf("旧轮 v1 sh2 必须是从未启动的 queued-cancel（无 Runner/无写/无会话），不能留下旧结果或替代第二轮重审：%+v", staleSh2)
+	}
+	msgs := readFeedProduction(t, fx.st, runID)
+	cancelMsg := feedMessageByID(t, msgs, "feed-system-step-cancelled-"+staleSh2.ID)
+	if cancelMsg.Kind != "system" || cancelMsg.Author != "system" || !strings.Contains(cancelMsg.Body, "旧候选审阅轮次 v1") || !strings.Contains(cancelMsg.Body, "在排队阶段取消，未启动执行") {
+		t.Fatalf("旧轮 queued-cancel 应留下真实 system feed 说明：%+v", cancelMsg)
+	}
+	// 新候选第二轮必须完整由两个新分片重新审阅，旧轮结果不得计入。
 	v2 := p7cStepsOf(rr, "WP-1", StepKindReview)
 	round2 := 0
 	for _, rv := range v2 {

@@ -867,6 +867,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			pkg.Reason = "打回修改已交付，等待新审查结果"
 			// 新 HEAD 已真实产出：旧候选/旧分片裁定/旧 blocker 不再代表当前候选，必须先失效再等待新审阅。
 			e.invalidateReviewCandidateForNewHead(st, pkg)
+			e.cancelSupersededAutoReviewSteps(st, pkg)
 			_ = e.feedStepDone(st, step, completedRec.Seq)
 			if pkg.AutoReview {
 				// P7c：打回/续改真实写入后按新候选 CodeVersion 自动派发只读审阅。
@@ -904,6 +905,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 				pkg.Status = PkgAwaitingReview
 				pkg.CodeVersion++
 				pkg.Reason = "执行完成，等待审查"
+				e.cancelSupersededAutoReviewSteps(st, pkg)
 				_ = e.feedStepDone(st, step, completedRec.Seq)
 				if pkg.AutoReview {
 					// P7c：写者真实写入后自动派发只读审阅；writer 步骤内的 review 原始文本不参与自动审阅。

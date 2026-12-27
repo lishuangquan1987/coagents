@@ -1850,3 +1850,86 @@ func TestP2CancelQueuedStepWarningsFlowToProjectionNotice(t *testing.T) {
 		t.Fatalf("告警场景的取消终态也不得伪造 ProvenStopped：%+v", s.StopFacts)
 	}
 }
+
+// TestP2SubmitInputWorkMergeOptInAndValidation 覆盖 ui.Command.WorkMerge 的控制面边界：
+//   - 非法值（含未知/大小写/空白）在首条输入冻结前拒绝，Engine 投影/草稿/Runner 均不变；
+//   - 显式 auto 作为 opt-in 同时写入冻结会话 Merge 与 FrozenRules.Merge（Engine 发布门禁读取后者）；
+//   - 空值默认 manual 保持既有语义（本测试的非法尝试之后仍能以 auto 正常启动）；
+//   - 会话冻结后显式再传 WorkMerge 直接拒绝，不新建 run、不调用 Runner，绝不静默改冻结模式。
+func TestP2SubmitInputWorkMergeOptInAndValidation(t *testing.T) {
+	hits := &atomic.Int64{}
+	f := newFixtureWithRunner(t, hits, continueAwareRunner(hits))
+	b := p2Backend(t, f,
+		workbench.WithGlobalDir(t.TempDir()),
+		workbench.WithWorkspaces(f.repo),
+		workbench.WithMissionRef("refs/heads/main"),
+	)
+	if err := b.Submit(ui.Command{Kind: "open-workspace", Workspace: f.repo, Role: "analyst"}); err != nil {
+		t.Fatalf("open-workspace: %v", err)
+	}
+	beforeInvalid := f.eng.Projection()
+	for _, raw := range []string{"bogus", "AUTO", " auto", "manual ", "auto,main=manual"} {
+		err := b.Submit(ui.Command{Kind: "submit-input", Text: "不应冻结", WorkMerge: raw})
+		if err == nil || !strings.Contains(err.Error(), "非法 work 合并模式") || !strings.Contains(err.Error(), "auto 或 manual") {
+			t.Fatalf("WorkMerge=%q 应被明确拒绝并说明可选值，err=%v", raw, err)
+		}
+	}
+	if afterInvalid := f.eng.Projection(); !reflect.DeepEqual(beforeInvalid, afterInvalid) {
+		t.Fatalf("非法 WorkMerge 不得改变 Engine 投影/冻结会话：\nbefore=%+v\nafter=%+v", beforeInvalid, afterInvalid)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("非法 WorkMerge 不得调用 Runner，实际 %d 次", got)
+	}
+	active := b.Projection().ActiveSessionID
+	if active == "" || active == f.sessionID {
+		t.Fatalf("非法拒绝后应保留未冻结草稿为活动会话，实际 %q", active)
+	}
+	if d := p2FindSession(t, b.Projection(), active); d.Frozen || d.Closed || d.Run != nil {
+		t.Fatalf("非法 WorkMerge 后草稿应仍可编辑且未冻结：%+v", d)
+	}
+
+	if err := b.Submit(ui.Command{Kind: "submit-input", Text: "显式 auto 合并", WorkMerge: "auto"}); err != nil {
+		t.Fatalf("显式 WorkMerge=auto 应能启动: %v", err)
+	}
+	ep := f.eng.Projection()
+	sess, ok := ep.Sessions[active]
+	if !ok || !sess.Frozen {
+		t.Fatalf("提交后应冻结真实会话 %s：%+v", active, ep.Sessions)
+	}
+	if sess.Merge != "auto" || sess.FrozenRules.Merge != "auto" {
+		t.Fatalf("显式 auto 应同时写入会话 Merge 与冻结规则 Merge，实际 sess=%q rules=%q", sess.Merge, sess.FrozenRules.Merge)
+	}
+	var runID string
+	for id, run := range ep.Runs {
+		if run.SessionID == active {
+			runID = id
+			if run.Merge != "auto" {
+				t.Fatalf("新 run 的 Merge 应为 auto，实际 %q", run.Merge)
+			}
+		}
+	}
+	if runID == "" {
+		t.Fatalf("显式 auto 提交后应有真实 run（session=%s）", active)
+	}
+	run := ep.Runs[runID]
+	step := p2StepByKind(t, run, engine.StepKindInitial)
+	p2WaitStep(t, f, runID, step.ID, engine.StepDone)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("显式 auto 首轮应恰好调用 Runner 1 次，实际 %d", got)
+	}
+
+	runsBefore := len(f.eng.Projection().Runs)
+	err := b.Submit(ui.Command{Kind: "submit-input", Text: "续聊不应改合并模式", WorkMerge: "manual"})
+	if err == nil || !strings.Contains(err.Error(), "已冻结") || !strings.Contains(err.Error(), "更改合并模式") {
+		t.Fatalf("冻结会话显式更改 WorkMerge 应被拒绝，err=%v", err)
+	}
+	if got := len(f.eng.Projection().Runs); got != runsBefore {
+		t.Fatalf("拒绝更改冻结合并模式不得创建新 run：before=%d after=%d", runsBefore, got)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("拒绝更改冻结合并模式不得调用 Runner：want 1 got %d", got)
+	}
+	if s := f.eng.Projection().Sessions[active]; s.Merge != "auto" || s.FrozenRules.Merge != "auto" {
+		t.Fatalf("拒绝后冻结 Merge 必须保持 auto：sess=%q rules=%q", s.Merge, s.FrozenRules.Merge)
+	}
+}

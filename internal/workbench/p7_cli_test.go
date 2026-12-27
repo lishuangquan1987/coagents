@@ -399,6 +399,154 @@ func TestRunEngineTurnAwaitingMergeDoesNotFinish(t *testing.T) {
 	appAcquireLockProbe(t, env.dataRoot)
 }
 
+// TestRunEngineTurnAutoMergeFinishesRun 是 work=auto 的生产入口闭环 E2E：真实 RunEngineTurn 经
+// Backend session.start 写入 WorkMerge/FrozenRules.Merge=auto → analyst/coder/reviewer 三真实步骤 →
+// ReviewGate 收齐通过由 Engine 自动合并入规范 mission 分支（非人工登记 pending）→ 全部包 published 后
+// 既有等待循环提交 run.finish 并只读确认落盘 → Outcome=completed/Finished=true。默认 manual 的
+// awaiting-merge 行为由既有测试继续覆盖。断言真实 Git 合并提交、mission 头、候选祖先、无人工 pending、
+// 重开后合并模式/发布事实一致且不重跑 Agent、ledger 确有 cli-finish 且数据根锁已释放。
+func TestRunEngineTurnAutoMergeFinishesRun(t *testing.T) {
+	env := newAppTestEnv(t, "should not be used")
+	ag := newP7eCLIAgent()
+	opts := p5OptionsWithAgent(env, ag)
+	opts.MissionRef = ""
+	const prompt = "请先产出 spec.md 与 plan.json，再自动派发实现与审阅（work=auto 自动合并并完成）"
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	res, err := workbench.RunEngineTurn(ctx, workbench.EngineRunRequest{
+		Dir: env.repo, Role: "analyst", Prompt: prompt, WorkMerge: "auto", App: opts,
+	})
+	if err != nil {
+		t.Fatalf("work=auto 全流程应完成，err=%v res=%+v", err, res)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("应在 deadline 前完成，ctx.Err=%v res=%+v", ctx.Err(), res)
+	}
+	if res == nil {
+		t.Fatal("RunEngineTurn 未返回结果")
+	}
+	if res.Outcome != workbench.EngineRunCompleted || !res.Finished || res.NeedsHuman {
+		t.Fatalf("work=auto 自动合并全部发布后应 completed/Finished/非 needs-human，实际 %+v", res)
+	}
+	if res.State != "finished" || res.Steps != 3 || res.PendingQuestions != 0 || len(res.AwaitingPackages) != 0 {
+		t.Fatalf("completed 结果应有 3 步/finished/无等待包/pending：%+v", res)
+	}
+	if res.RunID == "" || res.SessionID == "" || res.Final != "reviewer wrote review.json" {
+		t.Fatalf("completed 结果应带真实 run/session 与最后 Done 步骤原文: %+v", res)
+	}
+	if got := ag.callCount("analyst.analyst"); got != 1 {
+		t.Fatalf("analyst fake 应恰好调用 1 次，实际 %d", got)
+	}
+	if got := ag.callCount("coder.coder"); got != 1 {
+		t.Fatalf("coder fake 应恰好调用 1 次（真实提交 WP-1），实际 %d", got)
+	}
+	if got := ag.callCount("reviewer.reviewer"); got != 1 {
+		t.Fatalf("reviewer fake 应恰好调用 1 次（自动审阅单分片），实际 %d", got)
+	}
+	if got := ag.totalCalls(); got != 3 {
+		t.Fatalf("自动合并完成流程应只调用 Agent 3 次，实际 %d", got)
+	}
+	if _, ok := p5LedgerKeys(t, env.dataRoot)["cli-finish-"+res.RunID]; !ok {
+		t.Fatalf("全部包自动合并发布后应真实提交确定性 cli-finish-%s 命令", res.RunID)
+	}
+
+	reopened, oerr := workbench.OpenEngineApp(context.Background(), opts)
+	if oerr != nil {
+		t.Fatalf("completed 后应可重新 Open（数据根锁已释放、状态已落盘）: %v", oerr)
+	}
+	ep := reopened.Engine.Projection()
+	run, ok := ep.Runs[res.RunID]
+	if !ok {
+		_ = reopened.Close()
+		t.Fatalf("重开后应存在持久 run %s", res.RunID)
+	}
+	sess, ok := ep.Sessions[res.SessionID]
+	if !ok || !sess.Frozen {
+		_ = reopened.Close()
+		t.Fatalf("重开后应存在冻结会话 %s: %+v", res.SessionID, ep.Sessions)
+	}
+	if sess.Merge != "auto" || sess.FrozenRules.Merge != "auto" {
+		_ = reopened.Close()
+		t.Fatalf("冻结会话应保留 WorkMerge/FrozenRules.Merge=auto，实际 sess=%q rules=%q", sess.Merge, sess.FrozenRules.Merge)
+	}
+	if !run.Finished || run.NeedsHuman || run.State != "finished" || run.Merge != "auto" {
+		_ = reopened.Close()
+		t.Fatalf("重开后持久 run 应为 finished/非 needs-human/merge=auto: %+v", run)
+	}
+	if len(run.PackageOrder) != 1 || run.PackageOrder[0] != "WP-1" {
+		_ = reopened.Close()
+		t.Fatalf("重开后 PackageOrder 应含 WP-1: %v", run.PackageOrder)
+	}
+	pkg := run.Packages["WP-1"]
+	if pkg == nil {
+		_ = reopened.Close()
+		t.Fatal("重开后应有真实持久包 WP-1")
+	}
+	if pkg.Status != engine.PkgPublished || !pkg.AutoReview || !pkg.ReviewPassed || pkg.ReworkRounds != 0 || pkg.CodeVersion != 1 {
+		_ = reopened.Close()
+		t.Fatalf("WP-1 应自动审阅通过且已 published（无 rework）：%+v", pkg)
+	}
+	if pkg.ApprovedSHA == "" || pkg.MergeCommit == "" || pkg.MergeCommit == pkg.ApprovedSHA {
+		_ = reopened.Close()
+		t.Fatalf("自动合并应有独立真实 merge commit 与批准候选 SHA：%+v", pkg)
+	}
+	if pkg.PendingDigest != "" || pkg.PendingCandidateSHA != "" {
+		_ = reopened.Close()
+		t.Fatalf("work=auto 不应登记人工待验收 pending（那是 manual 路径）：%+v", pkg)
+	}
+	if run.MissionRef == "" || run.MissionDir == "" || run.BaseOID == "" || run.BaseOID == pkg.MergeCommit {
+		_ = reopened.Close()
+		t.Fatalf("自动合并应建立规范 mission 上下文且产生新提交: ref=%q dir=%q base=%q merge=%q", run.MissionRef, run.MissionDir, run.BaseOID, pkg.MergeCommit)
+	}
+	if code := p7eGitExitCode(t, env.repo, "cat-file", "-e", pkg.ApprovedSHA+"^{commit}"); code != 0 {
+		_ = reopened.Close()
+		t.Fatalf("批准候选 %s 应存在于真实仓库（git cat-file exit=%d）", pkg.ApprovedSHA, code)
+	}
+	if code := p7eGitExitCode(t, env.repo, "merge-base", "--is-ancestor", pkg.ApprovedSHA, run.MissionRef); code != 0 {
+		_ = reopened.Close()
+		t.Fatalf("批准候选 %s 应已合入 mission %s（git merge-base exit=%d）", pkg.ApprovedSHA, run.MissionRef, code)
+	}
+	missionHead := p7eGitOut(t, env.repo, "rev-parse", run.MissionRef)
+	if missionHead != pkg.MergeCommit {
+		_ = reopened.Close()
+		t.Fatalf("mission 头应等于持久 MergeCommit：head=%q merge=%q", missionHead, pkg.MergeCommit)
+	}
+	parents := strings.Fields(p7eGitOut(t, env.repo, "rev-list", "--parents", "-n", "1", pkg.MergeCommit))
+	if len(parents) != 3 || parents[0] != pkg.MergeCommit {
+		_ = reopened.Close()
+		t.Fatalf("自动合并提交应为含 base+候选两父的真实 merge commit，rev-list=%v", parents)
+	}
+	if got := ag.totalCalls(); got != 3 {
+		_ = reopened.Close()
+		t.Fatalf("重开/读取完成事实不得重跑 Agent（总计应仍为 3），实际 %d", got)
+	}
+	if cerr := reopened.Close(); cerr != nil {
+		t.Fatalf("reopened.Close: %v", cerr)
+	}
+	appAcquireLockProbe(t, env.dataRoot)
+}
+
+// TestRunEngineTurnRejectsInvalidWorkMergeBeforeOpen 覆盖 work 模式在打开 Engine 前 fail closed：
+// 非 auto/manual 值返回错误且不返回结果、不创建数据根目录、不获取锁/不启动 Agent。
+func TestRunEngineTurnRejectsInvalidWorkMergeBeforeOpen(t *testing.T) {
+	missingRoot := filepath.Join(t.TempDir(), "not-opened")
+	for _, raw := range []string{"bogus", "AUTO", " auto", "manual ", "auto,main=manual"} {
+		res, err := workbench.RunEngineTurn(context.Background(), workbench.EngineRunRequest{
+			Dir: "unused-repo", Role: "analyst", Prompt: "unused", WorkMerge: raw,
+			App: workbench.EngineAppOptions{DataRoot: missingRoot},
+		})
+		if err == nil || !strings.Contains(err.Error(), "非法 work 合并模式") || !strings.Contains(err.Error(), "auto 或 manual") {
+			t.Fatalf("WorkMerge=%q 应被拒绝并说明可选值，err=%v res=%+v", raw, err, res)
+		}
+		if res != nil {
+			t.Fatalf("WorkMerge=%q 拒绝时不得返回结果: %+v", raw, res)
+		}
+	}
+	if _, statErr := os.Stat(missingRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("非法 WorkMerge 必须在 OpenEngineApp 前拒绝，不得创建数据根目录（stat err=%v）", statErr)
+	}
+}
+
 // p7eFindInitialStep 按真实 StepOrder 找到指定工作包的 initial 步骤（找不到返回 nil）。
 func p7eFindInitialStep(run engine.RunState, pkgID string) *engine.Step {
 	for _, stepID := range run.StepOrder {

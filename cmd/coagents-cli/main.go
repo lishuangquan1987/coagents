@@ -10,7 +10,8 @@
 // ID[status] 并提示通过桌面/后续入口人工确认合并；exit 非零。awaiting 条件：存在未发布包、无
 // running/cancelling 步骤、剩余 queued 步骤（若有）全部在等待未发布依赖包（P7d 默认单 coder depends 链里
 // 下游 queued 步骤只是依赖排队，不算活跃运行、不取消）；仅当无 queued/running/cancelling 步骤、无 pending
-// 问题、全部包 PkgPublished（或无包）时才走既有 finish→completed。
+// 问题、全部包 PkgPublished（或无包）时才走既有 finish→completed。默认 -work manual（人工确认合并），
+// -work auto 为显式 opt-in：审阅通过后由 Engine 自动合入 mission，全部包发布后由本入口 finish。
 package main
 
 import (
@@ -42,7 +43,7 @@ const usageText = `Coagents 命令行运维工具
       -skip 在扫描进行中立即请求跳过当前批次（不写缓存、不留后台继续写入）。
   coagents-cli probe -path <p> [-vendor <dsh|claude|codex|reasonix>] [-json]
       对单个入口做只读 Probe（--version/--help），不启动模型任务。
-  coagents-cli run -dir <git-dir> -role <role> -prompt <text> [-model <id>] [-driver <id>]
+  coagents-cli run -dir <git-dir> -role <role> -prompt <text> [-model <id>] [-driver <id>] [-work manual|auto]
                    [-data-dir <dir>] [-scan=true|false] [-timeout <duration>]
       经真实 internal/engine（workbench.OpenEngineApp）在指定 Git 目录新建会话并同步执行一轮任务。
       -role 必须是启用的只读默认角色；写角色/工作包/写计划尚未接线，控制面会如实拒绝（exit 1，不创建会话）。
@@ -52,6 +53,9 @@ const usageText = `Coagents 命令行运维工具
         可关闭占用或改用 -data-dir 指定独立数据根；不同数据根可并行；run 不读写 <GlobalDir>/runs 的 LocalEngine 归档。
       -scan 默认 true（无完整发现缓存时自动扫描本机驱动）；false 只读缓存。
       COAGENTS_GLOBAL_DIR 为空时沿用默认全局目录；COAGENTS_DSH_PERMISSION_MODES 同桌面语义（非法值 exit 1）。
+      -work 合并模式默认 manual：审阅通过后登记待验收/合并卡，等人工确认合并；auto 为显式 opt-in：
+        审阅通过后 Engine 自动合入 mission；全部包 published 后才按既有路径 run.finish→completed。
+        auto 不绕过审阅门禁/写域/冲突检查：审阅未过、冲突或 needs-human 仍非成功退出；其它值 exit 2。
       -timeout 默认 30m，0 表示无限；超时/中断会 best-effort 请求取消真实在飞步骤、不调用 run.finish，exit 非零。
       输出：run=<runID> session=<sessionID> outcome=<completed|needs-human|pending-questions|awaiting-merge|cancelled|timeout>
         state=<run.State> steps=<n>，completed 时随后打印最后一个完成步骤的真实 Final；needs-human 只打印真实
@@ -252,6 +256,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	prompt := fs.String("prompt", "", "任务输入内容（必填）")
 	model := fs.String("model", "", "显式模型 ID（留空跟随模板/实例默认）")
 	driverID := fs.String("driver", "", "驱动实例 ID（留空自动选 available 实例）")
+	work := fs.String("work", "manual", "工作包合并模式：manual（默认，审阅通过后等待人工确认合并）| auto（审阅通过后自动合入 mission）")
 	dataDir := fs.String("data-dir", "", "engine 数据根（空=与桌面 -backend engine 相同的默认数据根）")
 	scan := fs.Bool("scan", true, "无完整发现缓存时自动扫描本机 agent 驱动")
 	timeout := fs.Duration("timeout", 30*time.Minute, "本轮超时（0 表示无限）")
@@ -266,6 +271,10 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *timeout < 0 {
 		fmt.Fprintf(stderr, "run: -timeout 不能为负数（收到 %s；0 表示无限）\n", timeout.String())
+		return 2
+	}
+	if *work != "manual" && *work != "auto" {
+		fmt.Fprintf(stderr, "run: 非法 -work %q（只允许 manual 或 auto；默认 manual）\n", *work)
 		return 2
 	}
 	modes, perr := driverboot.ParsePermissionModes(os.Getenv("COAGENTS_DSH_PERMISSION_MODES"))
@@ -292,7 +301,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		defer cancel()
 	}
 	res, err := runEngineTurnFn(runCtx, workbench.EngineRunRequest{
-		Dir: *dir, Role: *role, Prompt: *prompt, Model: *model, DriverID: *driverID,
+		Dir: *dir, Role: *role, Prompt: *prompt, Model: *model, DriverID: *driverID, WorkMerge: *work,
 		App: workbench.EngineAppOptions{
 			DataRoot: dataRoot, GlobalDir: globalDir, PermissionModes: modes, AutoScan: *scan,
 		},
@@ -326,8 +335,14 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 		case workbench.EngineRunAwaitingMerge:
 			// 不打印 Final、不报 completed/needs-human：工作包尚未全部合并发布，run 仍未完成。
-			fmt.Fprintf(stderr, "run awaiting-merge: %d 个工作包尚未合并发布：%s；未调用 run.finish，run 保持未完成。请通过桌面/后续入口人工确认合并（待验收/合并卡）后再继续。\n",
-				len(res.AwaitingPackages), formatAwaitingPackages(res.AwaitingPackages))
+			if *work == "auto" {
+				// auto 不提供人工 merge 卡：未发布可能是未过审/阻断/冲突等真实原因，不能误导用户去找待验收卡。
+				fmt.Fprintf(stderr, "run awaiting-merge: %d 个工作包尚未自动合并发布：%s；-work auto 不会绕过审阅门禁/写域/冲突检查，当前未满足自动发布条件；未调用 run.finish，run 保持未完成。请查看未发布包状态，处理后重试或通过桌面/后续入口继续。\n",
+					len(res.AwaitingPackages), formatAwaitingPackages(res.AwaitingPackages))
+			} else {
+				fmt.Fprintf(stderr, "run awaiting-merge: %d 个工作包尚未合并发布：%s；未调用 run.finish，run 保持未完成。请通过桌面/后续入口人工确认合并（待验收/合并卡）后再继续。\n",
+					len(res.AwaitingPackages), formatAwaitingPackages(res.AwaitingPackages))
+			}
 		case workbench.EngineRunCancelled, workbench.EngineRunTimeout:
 			if res.Reason != "" {
 				fmt.Fprintf(stderr, "run reason: %s\n", res.Reason)

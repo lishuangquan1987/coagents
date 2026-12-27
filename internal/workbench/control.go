@@ -556,8 +556,9 @@ func firstNonEmpty(values ...string) string {
 // 只读默认角色才允许首条输入：写角色的默认成员（FrozenRole.Sandbox != "read-only"）明确拒绝，
 // 此时尚未调用 Engine，草稿保持可改；角色模板加载失败/无启用模板/默认角色不存在也同样拒绝。
 //
-// payload 保留模板真实 AgentID/Model；FrozenRules{ID:target, Roles, Binding, Merge:"manual"}、
-// Bindings、Dir/Cwd/Repo=dir、GroupName="coagents"、WorkMerge="manual"、MaxRounds=0；
+// payload 保留模板真实 AgentID/Model；FrozenRules{ID:target, Roles, Binding, Merge:workMerge}、
+// Bindings、Dir/Cwd/Repo=dir、GroupName="coagents"、WorkMerge=workMerge、MaxRounds=0；workMerge
+// 只允许 manual（默认）或 auto（显式 opt-in，审阅通过后由 Engine 自动合入 mission）；
 // UserInput 与 Prompt 均为原文（不 trim），并显式提供只读受信空写 ActionPlan（Complete=true、
 // EvidenceRef="read-only-role"、MemberID=默认成员），便于语义核对与 Engine 原子校验。
 //
@@ -565,7 +566,7 @@ func firstNonEmpty(values ...string) string {
 // 成员的实例绑定，再用解析结果同时写 FrozenRules.Binding 与 payload.Bindings（AgentID/Driver/
 // ModelChoice/ModelObserved.EntryVersion 由 driverboot 归一）；失败直接返回错误，尚未调用 Engine、
 // 不落盘、不移除草稿。未注入 boot 时保持 P2 原样。
-func (b *Backend) buildStartPayload(target, dir, role, model, driverID, text string) (engine.StartSessionPayload, agent.MemberID, error) {
+func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerge, text string) (engine.StartSessionPayload, agent.MemberID, error) {
 	if dir == "" {
 		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 工作区目录为空，无法创建会话")
 	}
@@ -617,18 +618,31 @@ func (b *Backend) buildStartPayload(target, dir, role, model, driverID, text str
 		}
 		bindings = resolved
 	}
-	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: "manual"}
+	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: workMerge}
 	plan := agent.ActionPlan{
 		ID: "ap-" + target + "-initial", MemberID: string(member),
 		WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "read-only-role"},
 	}
 	payload := engine.StartSessionPayload{
 		Dir: dir, Cwd: dir, Repo: dir, MissionRef: b.missionRef,
-		DefaultRole: defaultRole, GroupName: "coagents", WorkMerge: "manual", MaxRounds: 0,
+		DefaultRole: defaultRole, GroupName: "coagents", WorkMerge: workMerge, MaxRounds: 0,
 		FrozenRules: rules, Bindings: bindings,
 		UserInput: text, Prompt: text, MemberID: member, ActionPlan: plan,
 	}
 	return payload, member, nil
+}
+
+// normalizeWorkMerge 归一化新建会话的 work 合并模式：空沿用 Backend 默认 manual，仅允许显式
+// auto/manual；其它值（含空白/大小写变体）一律拒绝，绝不静默回退。
+func normalizeWorkMerge(raw string) (string, error) {
+	switch raw {
+	case "":
+		return "manual", nil
+	case "auto", "manual":
+		return raw, nil
+	default:
+		return "", fmt.Errorf("非法 work 合并模式 %q（只允许 auto 或 manual）", raw)
+	}
 }
 
 // defaultReadOnlyMember 在冻结会话的 FrozenRules.Roles 中按声明顺序取默认角色的首个启用成员，
@@ -682,7 +696,8 @@ func runHasInFlightWork(run engine.RunState) bool {
 //   - 输入仅空白：明确报错，不改草稿/Engine；
 //   - target 是 Engine 冻结会话：当前 run 有在飞/排队步骤时拒绝（运行中不排队/不续聊）；默认成员须只读；
 //     payload {UserInput:原文, Prompt:原文, MemberID:默认成员} 经 session.continue 发起新 run（不传写计划）；
-//   - target 是未关闭本地草稿：按 roles.LoadAll+roles.Freeze 构建 session.start（首条输入原文 + 首步），
+//   - target 是未关闭本地草稿：按 roles.LoadAll+roles.Freeze 构建 session.start（首条输入原文 + 首步；
+//     cmd.WorkMerge 为空默认 manual，显式 auto 才允许审阅通过后自动合并入 mission，非法值直接拒绝），
 //     成功后才移除草稿并把 active 指向 Engine 返回的会话 ID；失败（含写角色拒绝）草稿保留可改。
 //     唯一例外是 session.start 返回错误但 Engine 实际已保留冻结 needs-human 会话（首条输入 feed 写失败
 //     的约定降级结果）：此时本地草稿已被真实 Engine 会话取代，reconcileStartFailure 移除被遮蔽的陈旧草稿
@@ -694,6 +709,10 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("workbench: 输入内容为空，未提交")
 	}
+	workMerge, err := normalizeWorkMerge(cmd.WorkMerge)
+	if err != nil {
+		return fmt.Errorf("workbench: %w", err)
+	}
 	ep := b.eng.Projection()
 	target := b.resolveTarget(ep, cmd.SessionID)
 	if target == "" {
@@ -701,6 +720,9 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	}
 	// Engine 会话优先：草稿若已冻结（或上次启动已生效但本地未及清理），按续聊处理。
 	if sess, ok := ep.Sessions[target]; ok {
+		if cmd.WorkMerge != "" {
+			return fmt.Errorf("workbench: 会话 %s 已冻结（当前 work=%s），不能用 submit-input 更改合并模式", target, sess.Merge)
+		}
 		return b.continueSession(ep, target, sess, text)
 	}
 	b.mu.Lock()
@@ -720,7 +742,7 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	if role == "" {
 		role = snap.DefaultRole
 	}
-	payload, _, err := b.buildStartPayload(target, snap.Dir, role, snap.Model, snap.DriverID, text)
+	payload, _, err := b.buildStartPayload(target, snap.Dir, role, snap.Model, snap.DriverID, workMerge, text)
 	if err != nil {
 		return err
 	}

@@ -178,6 +178,33 @@ func (e *Engine) dispatchAutoReviews(st *RunState, pkg *PackageState, writer *St
 	pkg.Reason = "已自动派发只读审阅，等待审阅结果"
 }
 
+// cancelSupersededAutoReviewSteps 在新候选产生（CodeVersion 已递增）后，取消同一包旧轮次尚未启动的
+// AutoReview 审阅分片：它们仍留在调度队列时会与写者 worktree 互斥而等待，rework 完成、新轮派发后却
+// 可能先于新轮分片被准入，审阅新 HEAD 却带着旧 ReviewRound，完成时触发“轮次不匹配”把当前轮误判
+// needs-human。这里只 queued-cancel 从未启动的步骤（与 applyCancelStep 的 queued 语义一致：无 Runner、
+// 无写域预留/墓碑），并保留真实 system feed；正在运行或已完成的旧轮结果不在此改状态——若其送达，
+// submitAutoShardReview 仍按既有轮次不匹配 fail-closed，绝不把旧结果计入新候选。
+func (e *Engine) cancelSupersededAutoReviewSteps(st *RunState, pkg *PackageState) {
+	if st == nil || pkg == nil || !pkg.AutoReview {
+		return
+	}
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.WorkPackageID != pkg.ID || s.Kind != StepKindReview || s.ReviewRound <= 0 ||
+			s.ReviewRound >= pkg.CodeVersion || s.Status != StepQueued {
+			continue
+		}
+		changed, _, err := e.applyCancelStep(st, s)
+		if err != nil || !changed {
+			continue
+		}
+		body := fmt.Sprintf("步骤 %s（成员 %s，分片 %s）属于旧候选审阅轮次 v%d，已被新候选轮次 v%d 取代；在排队阶段取消，未启动执行",
+			s.ID, s.MemberID, s.ShardID, s.ReviewRound, pkg.CodeVersion)
+		s.Reason = body
+		_ = e.feedStepStatus(st, s, 0, "cancelled", body)
+	}
+}
+
 // buildReviewPrompt 用真实包/分片/冻结成员构造自动审阅 prompt：列出必需 AC、权威 handoff 路径、候选=当前
 // worktree HEAD、只读约束、唯一可写 outbox/review.json，以及冻结 reviewMeta 契约与失败语义；不写伪造的文件/
 // 工具链/测试/在线状态，也不声称 reviewer 会收到 ShardMeta（ShardMeta 由 Engine 从 reviewMeta 客观映射）。

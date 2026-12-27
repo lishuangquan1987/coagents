@@ -269,6 +269,9 @@ func TestCLIRunBuildsEngineRequest(t *testing.T) {
 		if gotReq.Dir != dir || gotReq.Role != "analyst" || gotReq.Prompt != prompt || gotReq.Model != "model-x" || gotReq.DriverID != "inst-dsh" {
 			t.Fatalf("RunEngineRequest 字段应原样传递: %+v", gotReq)
 		}
+		if gotReq.WorkMerge != "manual" {
+			t.Fatalf("默认 -work 应为 manual（保持既有待人工确认合并语义），实际 %q", gotReq.WorkMerge)
+		}
 		if gotReq.App.DataRoot != wantRoot {
 			t.Fatalf("默认 DataRoot = %q, want DefaultEngineDataRoot()=%q", gotReq.App.DataRoot, wantRoot)
 		}
@@ -296,6 +299,30 @@ func TestCLIRunBuildsEngineRequest(t *testing.T) {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("completed 输出缺少 %q: %s", want, out.String())
 			}
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("completed 不应写 stderr: %s", errBuf.String())
+		}
+	})
+
+	t.Run("explicit work auto opt-in forwarded", func(t *testing.T) {
+		isolateCLIEnv(t)
+		var gotReq workbench.EngineRunRequest
+		swapRunEngineTurn(t, func(_ context.Context, req workbench.EngineRunRequest) (*workbench.EngineRunResult, error) {
+			gotReq = req
+			return &workbench.EngineRunResult{RunID: "r-auto", SessionID: "s-auto", Outcome: workbench.EngineRunCompleted, State: "finished", Steps: 3, Finished: true, Final: "auto merged"}, nil
+		})
+		dir := filepath.Join(t.TempDir(), "repo")
+		var out, errBuf bytes.Buffer
+		code := run([]string{"run", "-dir", dir, "-role", "analyst", "-prompt", "p", "-work", "auto"}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("run -work auto exit = %d, want 0; out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if gotReq.WorkMerge != "auto" {
+			t.Fatalf("显式 -work auto 应原样传入 RunEngineTurn，实际 %q", gotReq.WorkMerge)
+		}
+		if !strings.Contains(out.String(), "outcome=completed state=finished steps=3\n") || !strings.Contains(out.String(), "auto merged\n") {
+			t.Fatalf("自动合并完成输出应显示真实 completed 结果/Final: %s", out.String())
 		}
 		if errBuf.Len() != 0 {
 			t.Fatalf("completed 不应写 stderr: %s", errBuf.String())
@@ -437,6 +464,22 @@ func TestCLIRunRejectsInvalidInputWithoutStarting(t *testing.T) {
 			code, out, errText := runCase(t, args)
 			if code != 2 {
 				t.Fatalf("args %v exit = %d, want 2; out=%s err=%s", args, code, out, errText)
+			}
+		}
+	})
+
+	t.Run("invalid work merge is exit 2 before engine", func(t *testing.T) {
+		for _, raw := range []string{"", "AUTO", " auto", "manual ", "merge", "true"} {
+			args := append(append([]string{}, validArgs...), "-work", raw)
+			code, out, errText := runCase(t, args)
+			if code != 2 {
+				t.Fatalf("非法 -work %q exit = %d, want 2; out=%s err=%s", raw, code, out, errText)
+			}
+			if !strings.Contains(errText, "非法 -work") || !strings.Contains(errText, "manual 或 auto") {
+				t.Fatalf("非法 -work %q 错误应说明可选值: %s", raw, errText)
+			}
+			if out != "" {
+				t.Fatalf("非法 -work %q 不应有 stdout 结果: %q", raw, out)
 			}
 		}
 	})
@@ -603,6 +646,46 @@ func TestCLIRunOutcomeOutputAndExitCodes(t *testing.T) {
 		for _, forbidden := range []string{"run needs-human:", "run pending-questions:", "needs-human（未提供 Reason）"} {
 			if strings.Contains(errText, forbidden) {
 				t.Fatalf("awaiting-merge 不得作为 needs-human/pending 输出（%q）: %q", forbidden, errText)
+			}
+		}
+	})
+
+	t.Run("awaiting-merge with work auto reports unmet auto publish conditions not manual card", func(t *testing.T) {
+		swapRunEngineTurn(t, func(context.Context, workbench.EngineRunRequest) (*workbench.EngineRunResult, error) {
+			return &workbench.EngineRunResult{
+				RunID: "run-am-auto", SessionID: "sess-am-auto", Outcome: workbench.EngineRunAwaitingMerge, State: "idle",
+				Steps: 3, Finished: false, NeedsHuman: false,
+				AwaitingPackages: []workbench.EngineRunPackage{{ID: "WP-1", Status: engine.PkgNeedsHuman}},
+				Final:            "DRAFT-FINAL-MUST-NOT-PRINT",
+			}, nil
+		})
+		var out, errBuf bytes.Buffer
+		code := run([]string{"run", "-dir", "repo", "-role", "analyst", "-prompt", "p", "-work", "auto"}, &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("auto awaiting-merge exit = %d, want 1; out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(out.String(), "run=run-am-auto session=sess-am-auto outcome=awaiting-merge state=idle steps=3\n") {
+			t.Fatalf("auto awaiting-merge 事实行缺失: %q", out.String())
+		}
+		if strings.Contains(out.String(), "DRAFT-FINAL-MUST-NOT-PRINT") || strings.Contains(out.String(), "outcome=completed") {
+			t.Fatalf("auto awaiting-merge 不得打印 Final/伪 completed: %q", out.String())
+		}
+		errText := errBuf.String()
+		for _, want := range []string{
+			"run awaiting-merge: 1 个工作包尚未自动合并发布：WP-1[needs-human]",
+			"-work auto 不会绕过审阅门禁/写域/冲突检查",
+			"当前未满足自动发布条件",
+			"未调用 run.finish",
+			"run 保持未完成",
+			"请查看未发布包状态",
+		} {
+			if !strings.Contains(errText, want) {
+				t.Fatalf("auto awaiting-merge stderr 缺少真实摘要 %q: %q", want, errText)
+			}
+		}
+		for _, forbidden := range []string{"人工确认合并", "待验收/合并卡", "outcome=completed", "DRAFT-FINAL-MUST-NOT-PRINT"} {
+			if strings.Contains(errText, forbidden) || strings.Contains(out.String(), forbidden) {
+				t.Fatalf("auto awaiting-merge 不得误导为人工卡/完成（%q）: out=%q err=%q", forbidden, out.String(), errText)
 			}
 		}
 	})

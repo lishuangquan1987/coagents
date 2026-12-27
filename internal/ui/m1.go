@@ -26,6 +26,7 @@ type Command struct {
 	Role       string
 	Model      string
 	DriverID   string
+	WorkMerge  string // 仅 submit-input/start 新建冻结会话可选的 work 合并模式："auto" 或 "manual"；空沿用 Backend 默认 manual
 	Text       string
 	Path       string
 	Vendor     string
