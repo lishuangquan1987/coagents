@@ -955,6 +955,17 @@ runs/<run-id>/
 - **验证**：`internal/ui` 全包 PASS 23.290s（主控；审核员独立 29.070s）；两条新测 `-count=10` PASS 0.712s，审核员 20/20 + `-count=20` 无 flake；vet/build/gofmt/diff-check exit0；未重跑全仓。已知视觉变化：空页“群聊消息流”自然上移 132.7px（顶部区/footer 与基线一致，功能无影响，作为已知布局变化接受）。
 - **真窗**：sticky 构建 `FE8F0773…` 在 1584×1067 真实窗口：初始 footer 贴底→滚动到合并卡→点击打开确认区→滚动后原因输入（已聚焦）+确认提交/取消完整可见，footer 仍贴底（证据截图 `m3-e2e7\real-window-r28-*.png`）。最终真实 `package.merge` 未执行（CUA 后台 typeText/paste/pressKey 不写入 MyGo 文本框、Value.SetValue UNSUPPORTED、系统输入审批不可获；原因框已聚焦为空、PID 26164 仍停确认区）；E2E7 仍 idle/passed、mission/master 未动，`m3.real-window` 仍未 PASS。其余门禁/真实模型残余见 HANDOFF §15.22。
 
+## 42. Round 29 落地记录（E2E9 真实两包依赖链：WP-1 合并→同成员 WP-2 真实 DSH 自动执行/提交/审阅→WP-2 合并）
+
+- **提交**：本轮无生产/测试代码改动，仅文档（design §42/HANDOFF §15.23/m3 台账）与运行证据；临时验证 harness 未入库。详见 HANDOFF §15.23。
+- **过程连续性与偏差**：`OpenEngineApp` 固定 `DisableAutoResumeQueued:true`，直接重开 E2E9 会把等待 WP-1 的 queued WP-2 转 interrupted/needs-human；这是已登记的“重开→桌面合并→恢复下游”残余。为等价延续“WP-1 审阅后真实 Engine 进程仍在运行、等待人工确认”，本轮用临时、未入库 Go harness 复刻 `OpenEngineApp` 同一真实栈（runlock、正式 store、真实 driverboot/DSH agents、真实 AgentRunner+ScopeAdmitGate、真实 Engine、真实 workbench.Backend），对本次业务/命令语义唯一有影响的差异是设 `DisableAutoResumeQueued:false`（仅验证 M3 卡片/合并，未传 `WithDiscovery`、`MissionRef`/`Workspaces` 等 UI 投影选项，`M3Cards`/`SubmitCardCommand` 不读它们）；`package.merge` 经真实 `Backend.M3Cards` + `Backend.SubmitCardCommand` 单次提交（六键 payload/UI 同公式 stable actionID/失败不重试），非手写状态、非绕过 Git/校验。**这是 Backend 程序化路径，不是 `m3.real-window` 真窗验证**。
+- **真实结果（2026-12-27，同成员 `coder.coder`/同一共享 worktree）**：
+  1. WP-1 `package.merge`（command `wb-card-package.merge-2d8b4afebad12da1`）12:37:05 `accepted=true/status=published`，merge `c119e36e6c7a57c5ad95cd6d2d0ebd02bbcd3d75`；**同一时刻** WP-2 初始 step `step-pkg-WP-2-5` 由 `queued→running`，真实 DSH 写者自动启动。
+  2. WP-2 写者 12:37:37 已在 worktree 写出 `slug_extra.go`/`slug_extra_test.go`；12:38:41 step done，Engine 自动提交 `3115f62a77a56b6dad40f3ab867dbfebb839e331`（仅 owns 2 文件 +61；DSH 沙箱不能写 linked-worktree `.git` 的同既有回退）；WP-2 `reviewing`，真实 reviewer 自动派发 `review-WP-2-v1-WP-2-sh1` running。
+  3. 12:39:45 真实审阅 pass：WP-2 `passed`，pending candidate `3115f62a…`、pending digest `57e57b1ace5ff971b8f45b2872d7adfa0d3f86edd21d3ac860d55699bbff228b`；真实 `review.json` `verdict:"pass"`、`issues:[]`、`coveredAcs:[AC-7,AC-8]`、`files:[slug_extra.go,slug_extra_test.go]`；真实 coder report 记录 gofmt/go vet/go test 全过及 git commit 被沙箱拒后交 Engine 自动提交。主控独立 worktree `go test ./... -count=1 -v` PASS 0.416s（`TestSlugList` 4 子 + `TestSlug` 11 子；审核员只读复跑 coder worktree PASS 0.411s）。
+  4. WP-2 `package.merge`（command `wb-card-package.merge-2287affd77078dec`）12:40:47 `accepted=true/status=published`，merge `0b6021001b272640db6b76153694141e3dfef251`。最终真实 DAG：base `a70d9d0`；WP-1 `6489794`（parent `a70d9d0`）→ merge `c119e36`（parents `a70d9d0`+`6489794`；tree 同 `6489794`）；WP-2 `3115f62`（parent `6489794`）→ merge `0b60210`（parents `c119e36`+`3115f62`；tree 同 `3115f62`）。两包 `published`、5 步 `done`、mission clean、`go test ./...` PASS 0.099s（`mission-go-test.log`；审核员同 workdir 只读复跑 0.642s）；run `idle`/`finished=false`/`needsHuman=false`（无自动 `run.finish`，属显式独立命令）。
+- **意义/边界**：真实模型下“同成员第二包自动执行/自动提交/真实审阅”不再只有单测/脚本 fake Runner 证据；两包均经真实 Git 合并入 mission 且测试通过。仍不代表真实 fail→rework→pass、真实别名重复 `-data-dir`、真窗产品门/m1 安装入口、macOS/Linux；重开恢复下游 queued 未修（harness 以连续运行等价绕过）；未重跑全仓/三端 build/acceptance-tag vet。证据：`m3-e2e9\{wp1-merge-and-wp2-auto.log,wp2-merge.log,engine-state.*,meta.*,feed.*,review-wp2.json,coder-wp2-report.md,mission-git-log.txt,mission-go-test.log,tmp-e2e9-harness-main.go.txt}`。
+
 ---
 
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
