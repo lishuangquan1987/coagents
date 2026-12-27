@@ -242,20 +242,24 @@ type PublicationConfig struct {
 	Store       *store.Store       // 可选：非空时把候选/合并事件写入正式 store
 	AuditDir    string             // 合并审计与待验收文件目录；默认 <repo>/.coagents/audit/<runID>
 	Scope       *ScopeManager      // 可选：写域 tombstone / Unknown 屏障检查
+	// ScopeNamespace 是显式共享 ScopeDir 时由 Engine 传入的数据根 salted 命名空间；
+	// 仅用于在发布检查中忽略其它数据根可证明不同物理仓库的 active Reserved 预留，空值保持原全局阻断。
+	ScopeNamespace string
 }
 
 // PublicationManager 负责受冻结合并配置约束的 work 与 main 合并。
 // 它是独立导出结构体，Engine 可持有它或经由命令处理函数调用，不依赖 UI 当前临时值。
 type PublicationManager struct {
-	mu          sync.Mutex
-	repo        string
-	runID       string
-	wm          *worktree.Manager
-	frozen      FrozenMerge
-	st          *store.Store
-	auditDir    string
-	scope       *ScopeManager
-	usedActions map[string]string // actionID -> 绑定的候选 SHA（同 actionID 重放防护）
+	mu             sync.Mutex
+	repo           string
+	runID          string
+	wm             *worktree.Manager
+	frozen         FrozenMerge
+	st             *store.Store
+	auditDir       string
+	scope          *ScopeManager
+	scopeNamespace string
+	usedActions    map[string]string // actionID -> 绑定的候选 SHA（同 actionID 重放防护）
 }
 
 // NewPublicationManager 按冻结配置创建 PublicationManager。
@@ -297,14 +301,15 @@ func NewPublicationManager(cfg PublicationConfig) (*PublicationManager, error) {
 		auditDir = filepath.Join(cfg.Repo, ".coagents", "audit", runID)
 	}
 	return &PublicationManager{
-		repo:        cfg.Repo,
-		runID:       runID,
-		wm:          wm,
-		frozen:      fm,
-		st:          cfg.Store,
-		auditDir:    auditDir,
-		scope:       cfg.Scope,
-		usedActions: make(map[string]string),
+		repo:           cfg.Repo,
+		runID:          runID,
+		wm:             wm,
+		frozen:         fm,
+		st:             cfg.Store,
+		auditDir:       auditDir,
+		scope:          cfg.Scope,
+		scopeNamespace: cfg.ScopeNamespace,
+		usedActions:    make(map[string]string),
 	}, nil
 }
 
@@ -369,9 +374,11 @@ func ownDomainKeys(repo string, owns []string) []DomainKey {
 }
 
 // admitPublishScope 执行发布写域屏障检查。
-// 未声明 ClosedWriteIntents/PeerAutoClosedWriteIntents 时完全走 ScopeManager.Admit；声明本包 ClosedWriteIntents
-// 时仅等价放宽“本 run 已完成写者预留”的未释放写键：仍要求这些预留存在、属于本 run、非 Cancelling/Abandoned、
-// 无 Unknown 屏障、全部未释放写键落在本包 owns 内，且其它任何未闭合写域/Unknown/Cancelling/Abandoned 预留照常阻断。
+// 未声明 ClosedWriteIntents/PeerAutoClosedWriteIntents 时完全走 ScopeManager.Admit（legacy/无闭合写者保守路径，
+// 不跳过异根 Reserved）；声明本包 ClosedWriteIntents 时仅等价放宽“本 run 已完成写者预留”的未释放写键：仍要求
+// 这些预留存在、属于本 run、非 Cancelling/Abandoned、无 Unknown 屏障、全部未释放写键落在本包 owns 内；其它
+// 未闭合写域/Unknown/Cancelling/Abandoned 预留照常阻断，唯一例外是显式共享 ScopeDir 且 Engine 已注入本根
+// scopeNamespace 时，可由 isCrossRootForeignReservedScope 跳过的其它数据根不同物理仓库 active Reserved。
 // PeerAutoClosedWriteIntents 只在 Engine 已证明其为同 run 其它 AutoReview 包的干净已完成写者、且其 allowed
 // 写键与本包 owns/ClosedWriteKeys 不相交时，用于忽略 forbidden/other-reserved 扫描中的这些 peer 预留；
 // 不把它们当成当前包 own 可覆盖的闭合写者，也不在本包合并后释放。
@@ -466,6 +473,11 @@ func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDeci
 	}
 	for _, ts := range tombstones {
 		if ts.Phase == ScopePhaseSettled {
+			continue
+		}
+		// 显式共享 ScopeDir 下，其它数据根不同物理仓库的 active Reserved 预留不参与本包发布闭合检查；
+		// 与 Engine.collectUnresolvedAutoScopes/canAdmit 同一保守边界。其余状态/同仓库/legacy 仍阻断。
+		if isCrossRootForeignReservedScope(m.scopeNamespace, m.repo, ts) {
 			continue
 		}
 		if ts.Phase == ScopePhaseCancelling || ts.Phase == ScopePhaseAbandoned {
@@ -1992,6 +2004,12 @@ func (e *Engine) collectUnresolvedAutoScopes(st *RunState, sess *SessionState, c
 				if ts.Phase == ScopePhaseSettled {
 					continue
 				}
+				// 显式共享 ScopeDir 下，其它数据根不同物理仓库的 active Reserved 预留与本 run 的写域不相交，
+				// 不应阻断本根合并（与 canAdmit 的 crossRootOtherRepo 同一保守边界）。同仓库/别名、legacy
+				// 未命名空间、Cancelling/Abandoned/Unknown 或仓库路径不可证不同时仍照常全局阻断。
+				if e.crossRootForeignReservedScope(st, ts) {
+					continue
+				}
 				if closed[ts.IntentID] && ts.Phase != ScopePhaseCancelling && ts.Phase != ScopePhaseAbandoned &&
 					!ts.UnknownWrite && len(ts.UnknownKinds) == 0 && len(ts.UnknownScopes) == 0 {
 					continue
@@ -2029,6 +2047,31 @@ func (e *Engine) collectUnresolvedAutoScopes(st *RunState, sess *SessionState, c
 	return unresolved, facts
 }
 
+// crossRootForeignReservedScope 判断墓碑是否为其它数据根、可证明不同物理仓库的 active Reserved 预留，
+// 从而不参与本 run 的未决写域汇总。仅在显式共享 ScopeDir（scopeIntentNamespace 非空）时启用；要求
+// salted 命名空间非空且不同于本根，Phase 恰为 Reserved 且无 Unknown 屏障，并由 reposProvablyDifferent
+// 证明两端仓库均存在可读且非同一物理目录（别名/大小写变体/缺失或不可读路径均返回 false，保守阻断）。
+func (e *Engine) crossRootForeignReservedScope(st *RunState, ts ScopeTombstone) bool {
+	return isCrossRootForeignReservedScope(e.scopeIntentNamespace, canonicalRepoIdentity(st), ts)
+}
+
+// isCrossRootForeignReservedScope 是 Engine 未决写域汇总与 PublicationManager 发布闭合检查共用的
+// 跨数据根保守判据：scopeNamespace 非空（显式共享 ScopeDir）、ts 为其它 salted 数据根的 active
+// Reserved、无 Unknown，且 reposProvablyDifferent 证明仓库不同。缺一即 false（保持全局阻断）。
+func isCrossRootForeignReservedScope(scopeNamespace, repo string, ts ScopeTombstone) bool {
+	if scopeNamespace == "" || ts.Phase != ScopePhaseReserved {
+		return false
+	}
+	if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+		return false
+	}
+	tsNS := scopeIntentIDNamespace(ts.IntentID)
+	if tsNS == "" || tsNS == scopeNamespace || ts.RepoIdentity == "" {
+		return false
+	}
+	return reposProvablyDifferent(ts.RepoIdentity, repo)
+}
+
 // publicationManagerForRun 按 run 的冻结配置构造并缓存 PublicationManager，保留同进程动作幂等记录。
 // 复用调用方真实创建的 mission 分支/worktree；这里只构造指向既有 missionRef 的只读管理器快照，
 // 不重建分支、不覆盖 worktree。
@@ -2050,7 +2093,8 @@ func (e *Engine) publicationManagerForRun(st *RunState, sess *SessionState, fm F
 	cfg := PublicationConfig{
 		Repo: repo, RunID: st.ID, Manager: wm, Merge: fm,
 		Store: e.st, Scope: e.scopes,
-		AuditDir: filepath.Join(repo, ".coagents", "audit", st.ID),
+		ScopeNamespace: e.scopeIntentNamespace,
+		AuditDir:       filepath.Join(repo, ".coagents", "audit", st.ID),
 	}
 	if sess != nil {
 		cfg.FrozenRules = &sess.FrozenRules
