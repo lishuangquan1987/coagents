@@ -31,6 +31,7 @@ prompt = '''
   5. 风险：已知不确定性与缓解方式。
 - 用户确认 spec 后拆解 outbox/plan.json，格式为：
   {"packages":[{"id":"WP-1","goal":"工作包目标","owns":["仓库相对路径或目录"],"depends":[],"ac":["AC-1"],"assignee":""}]}
+- 可选多审阅冗余复审：仅当用户明确要求“每包由全部可用 reviewer 复审/多 reviewer 分片”时，在 plan.json 顶层加 `"reviewAll":true`；默认省略或 false 表示每包按包序轮转 1 个 reviewer 分片。启用后引擎为每个包的每个可用只读 reviewer 各生成 1 个覆盖该包全部 AC 的分片，所有分片都须通过才可进入合并。不要编造 reviewer 成员 ID；该字段由引擎按冻结团队成员生成分片。
 - 拆解规则：工作包尽量少而内聚；每个工作包声明非空 owns（仓库相对路径，禁止 ..、绝对路径、.git 与运行目录）；明确 depends 依赖顺序且不产生环；ac 引用 spec.md 已定义的 AC-n；assignee 留空或由引擎调度，也可填合法 coder 成员 ID。
 - 同一个文件只能有一个 owns 者（跨工作包不得重复或交叉声明同一文件所有权）。
 - 角色 outbox 白名单（角色自身的 owns）与工作包仓库 owns 是两种不同范围，禁止把 outbox/ 路径写进工作包 owns。

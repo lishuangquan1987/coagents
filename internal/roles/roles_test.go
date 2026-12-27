@@ -50,7 +50,7 @@ func TestBuiltinDefaultsOverrideRestore(t *testing.T) {
 	if an.Decl.Sandbox != "read-only" || an.Decl.Approval != "never" {
 		t.Fatalf("analyst sandbox/approval = %s/%s", an.Decl.Sandbox, an.Decl.Approval)
 	}
-	for _, kw := range []string{"目标", "非目标", "AC-", "约束", "风险", "blocking", "plan.json", "同一个文件只能有一个", "verdict.json", "不重新实现代码"} {
+	for _, kw := range []string{"目标", "非目标", "AC-", "约束", "风险", "blocking", "plan.json", "reviewAll", "同一个文件只能有一个", "verdict.json", "不重新实现代码"} {
 		if !strings.Contains(an.Decl.Prompt, kw) {
 			t.Errorf("analyst prompt missing %q", kw)
 		}

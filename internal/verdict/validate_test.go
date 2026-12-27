@@ -214,6 +214,15 @@ func TestPlanRejectsUnknownDepsCyclesPathEscapeAndUnknownAssignee(t *testing.T) 
 	if err != nil || len(p.Packages) != 2 {
 		t.Fatalf("valid plan rejected: %+v err=%v", p, err)
 	}
+	reviewAllPlan := `{"reviewAll":true,"packages":[{"id":"WP-1","goal":"g1","owns":["internal/a"],"depends":[],"ac":["AC-1"]}]}`
+	pRA, err := ValidatePlan([]byte(reviewAllPlan), opts)
+	if err != nil || pRA.ReviewAll != true || len(pRA.Packages) != 1 {
+		t.Fatalf("plan reviewAll=true must be parsed and preserved: %+v err=%v", pRA, err)
+	}
+	pDefault, err := ValidatePlan([]byte(valid), opts)
+	if err != nil || pDefault.ReviewAll {
+		t.Fatalf("omitted reviewAll must default false: %+v err=%v", pDefault, err)
+	}
 
 	badPlans := []struct {
 		name string
@@ -237,6 +246,9 @@ func TestPlanRejectsUnknownDepsCyclesPathEscapeAndUnknownAssignee(t *testing.T) 
 		{"cycle", `{"packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":["WP-3"],"ac":["AC-1"]},{"id":"WP-2","goal":"g","owns":["b"],"depends":["WP-1"],"ac":["AC-1"]},{"id":"WP-3","goal":"g","owns":["c"],"depends":["WP-2"],"ac":["AC-1"]}]}`},
 		{"non coder assignee", `{"packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":[],"ac":["AC-1"],"assignee":"analyst.analyst"}]}`},
 		{"unlisted coder assignee", `{"packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":[],"ac":["AC-1"],"assignee":"coder.stranger"}]}`},
+		{"reviewAll string", `{"reviewAll":"true","packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":[],"ac":["AC-1"]}]}`},
+		{"reviewAll null", `{"reviewAll":null,"packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":[],"ac":["AC-1"]}]}`},
+		{"reviewAll number", `{"reviewAll":1,"packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":[],"ac":["AC-1"]}]}`},
 	}
 	for _, tc := range badPlans {
 		t.Run(tc.name, func(t *testing.T) {

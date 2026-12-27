@@ -53,6 +53,7 @@ type autoPlanDispatch struct {
 	KnownACs    []string
 	CoderIDs    []agent.MemberID
 	ReviewerIDs []agent.MemberID
+	ReviewAll   bool
 	PlanDigest  string
 	SpecDigest  string
 }
@@ -267,14 +268,14 @@ func (e *Engine) buildAutoPlanDispatch(sess *SessionState, specBytes, planBytes 
 	if err := validateAutoPlan(plan, pkgs, coderIDs); err != nil {
 		return nil, err
 	}
-	shards := buildAutoReviewShards(sess, pkgs, reviewerIDs)
+	shards := buildAutoReviewShards(sess, pkgs, reviewerIDs, plan.ReviewAll)
 	prompts := make(map[string]string, len(pkgs))
 	for _, wp := range pkgs {
 		prompts[wp.ID] = buildPackagePrompt(sess, wp, agent.MemberID(wp.Assignee))
 	}
 	return &autoPlanDispatch{
 		Packages: pkgs, Prompts: prompts, Shards: shards, KnownACs: knownACs,
-		CoderIDs: coderIDs, ReviewerIDs: reviewerIDs,
+		CoderIDs: coderIDs, ReviewerIDs: reviewerIDs, ReviewAll: plan.ReviewAll,
 		PlanDigest: store.DigestBytes(planBytes), SpecDigest: store.DigestBytes(specBytes),
 	}, nil
 }
@@ -630,12 +631,29 @@ func cleanupAutoPlanMemberWorktrees(repo, baseOID string, created []autoPlanCrea
 	return leftovers
 }
 
-// buildAutoReviewShards 为每个自动派发包构造恰好 1 个只读审阅分片：ShardID=<pkgID>-sh1、Member 按包索引
-// 对 reviewer 列表轮转、RequiredAC=包 ACs 的独立副本、Sandbox=read-only、RoleID 取冻结 reviewer 角色。
-// RunID/Artifact/Base/RuleDigest 留空，由后续 ReviewGate 按真实候选/审计基点/规则摘要补齐；不设置 AllowReassign。
-func buildAutoReviewShards(sess *SessionState, pkgs []agent.WorkPackage, reviewerIDs []agent.MemberID) map[string][]ReviewShardSpec {
+// buildAutoReviewShards 为每个自动派发包构造只读审阅分片。默认（reviewAll=false）每包恰好 1 个分片：
+// ShardID=<pkgID>-sh1、Member 按包索引对 reviewer 列表轮转、RequiredAC=包 ACs 的独立副本、Sandbox=read-only、
+// RoleID 取冻结 reviewer 角色。reviewAll=true 时每包为每个可用 reviewer 各建一个分片（<pkgID>-sh1..shN，
+// RequiredAC 均为该包全部 ACs 的独立副本，Option A 全量冗余复审）；顺序跟随冻结 reviewer 列表，所有分片都须
+// 经既有 ReviewGate 通过才可自动 gated pass/pending。RunID/Artifact/Base/RuleDigest 留空，由后续 ReviewGate
+// 按真实候选/审计基点/规则摘要补齐；均不设置 AllowReassign。
+func buildAutoReviewShards(sess *SessionState, pkgs []agent.WorkPackage, reviewerIDs []agent.MemberID, reviewAll bool) map[string][]ReviewShardSpec {
 	out := make(map[string][]ReviewShardSpec, len(pkgs))
 	for i, wp := range pkgs {
+		if reviewAll {
+			specs := make([]ReviewShardSpec, 0, len(reviewerIDs))
+			for j, member := range reviewerIDs {
+				specs = append(specs, ReviewShardSpec{
+					ShardID:    fmt.Sprintf("%s-sh%d", wp.ID, j+1),
+					Member:     member,
+					RequiredAC: append([]string(nil), wp.ACs...),
+					RoleID:     roleFrozenFor(sess, member).RoleID,
+					Sandbox:    agent.SandboxPolicy("read-only"),
+				})
+			}
+			out[wp.ID] = specs
+			continue
+		}
 		member := reviewerIDs[i%len(reviewerIDs)]
 		out[wp.ID] = []ReviewShardSpec{{
 			ShardID:    wp.ID + "-sh1",
@@ -767,20 +785,28 @@ type autoPlanDispatchedData struct {
 func (e *Engine) recordPlanDispatched(st *RunState, step *Step, d *autoPlanDispatch) {
 	pkgIDs := make([]string, 0, len(d.Packages))
 	assignees := make([]string, 0, len(d.Packages))
-	reviewers := make([]string, 0, len(d.Packages))
-	shardIDs := make([]string, 0, len(d.Packages))
+	shardCap := len(d.Packages)
+	if d.ReviewAll {
+		shardCap = len(d.Packages) * len(d.ReviewerIDs)
+	}
+	reviewers := make([]string, 0, shardCap)
+	shardIDs := make([]string, 0, shardCap)
 	details := make([]string, 0, len(d.Packages))
 	for _, wp := range d.Packages {
-		reviewer, shardID := "", ""
+		shardDetails := make([]string, 0, len(d.Shards[wp.ID]))
 		if specs := d.Shards[wp.ID]; len(specs) > 0 {
-			shardID = specs[0].ShardID
-			reviewer = string(specs[0].Member)
+			for _, sh := range specs {
+				reviewers = append(reviewers, string(sh.Member))
+				shardIDs = append(shardIDs, sh.ShardID)
+				shardDetails = append(shardDetails, fmt.Sprintf("%s→%s", sh.ShardID, sh.Member))
+			}
+		} else {
+			reviewers = append(reviewers, "")
+			shardIDs = append(shardIDs, "")
 		}
 		pkgIDs = append(pkgIDs, wp.ID)
 		assignees = append(assignees, wp.Assignee)
-		reviewers = append(reviewers, reviewer)
-		shardIDs = append(shardIDs, shardID)
-		details = append(details, fmt.Sprintf("%s→%s（审阅分片 %s→%s）", wp.ID, wp.Assignee, shardID, reviewer))
+		details = append(details, fmt.Sprintf("%s→%s（审阅分片 %s）", wp.ID, wp.Assignee, strings.Join(shardDetails, "、")))
 	}
 	coderStrs := make([]string, 0, len(d.CoderIDs))
 	for _, id := range d.CoderIDs {
@@ -790,8 +816,12 @@ func (e *Engine) recordPlanDispatched(st *RunState, step *Step, d *autoPlanDispa
 	for _, id := range d.ReviewerIDs {
 		reviewerStrs = append(reviewerStrs, string(id))
 	}
-	body := fmt.Sprintf("已从 analyst 步骤 %s 的权威 handoff（spec.md + plan.json）自动派发 %d 个工作包（每成员独立 worktree，同成员多包共享其 worktree；每个包 1 个只读审阅分片，AutoReview=true；审阅尚未执行）：%s。不同成员独立包可无 depends，但调度仍受既有成员/写域/读域/依赖规则约束，不保证并行（不夸大并行能力）。",
-		step.ID, len(d.Packages), strings.Join(details, "、"))
+	shardPolicy := "每个包 1 个只读审阅分片"
+	if d.ReviewAll {
+		shardPolicy = fmt.Sprintf("reviewAll=true：每个包为全部 %d 个可用 reviewer 各建 1 个覆盖该包全部 AC 的只读冗余分片，所有分片均须通过", len(d.ReviewerIDs))
+	}
+	body := fmt.Sprintf("已从 analyst 步骤 %s 的权威 handoff（spec.md + plan.json）自动派发 %d 个工作包（每成员独立 worktree，同成员多包共享其 worktree；%s，AutoReview=true；审阅尚未执行）：%s。不同成员独立包可无 depends，但调度仍受既有成员/写域/读域/依赖规则约束，不保证并行（不夸大并行能力）。",
+		step.ID, len(d.Packages), shardPolicy, strings.Join(details, "、"))
 	rec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 		Kind: "plan.dispatched", StepID: step.ID, MemberID: string(step.MemberID), Body: body,
 		Data: mustJSON(autoPlanDispatchedData{

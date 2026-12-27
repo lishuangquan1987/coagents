@@ -148,6 +148,13 @@ func ValidatePlan(data []byte, opts PlanOptions) (*agent.Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	reviewAll := false
+	if rawReviewAll, ok := m["reviewAll"]; ok {
+		reviewAll, err = decodeBool(rawReviewAll, "reviewAll")
+		if err != nil {
+			return nil, err
+		}
+	}
 	elems, err := decodeArray(rawPkgs, "packages")
 	if err != nil {
 		return nil, err
@@ -164,7 +171,7 @@ func ValidatePlan(data []byte, opts PlanOptions) (*agent.Plan, error) {
 		coderIDs[id] = true
 	}
 
-	plan := &agent.Plan{Packages: make([]agent.WorkPackage, 0, len(elems))}
+	plan := &agent.Plan{Packages: make([]agent.WorkPackage, 0, len(elems)), ReviewAll: reviewAll}
 	idSet := map[string]bool{}
 	for i, el := range elems {
 		prefix := fmt.Sprintf("packages[%d]", i)

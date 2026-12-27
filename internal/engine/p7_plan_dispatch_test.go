@@ -74,6 +74,13 @@ func p7PlanJSON(pkgs ...p7PkgSpec) string {
 	return `{"packages":[` + strings.Join(parts, ",") + `]}`
 }
 
+func p7PlanJSONReviewAll(reviewAll bool, pkgs ...p7PkgSpec) string {
+	if !reviewAll {
+		return p7PlanJSON(pkgs...)
+	}
+	return strings.TrimSuffix(p7PlanJSON(pkgs...), "}") + `,"reviewAll":true}`
+}
+
 func p7TwoPackagePlan() string {
 	return p7PlanJSON(
 		p7PkgSpec{ID: "WP-1", Goal: "实现 A 模块", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
@@ -107,9 +114,10 @@ func p7BaseRoles(coders, reviewers []string) []agent.FrozenRole {
 
 // p7TestReviewCfg 是 P7b 测试 runner 在 P7c 自动派审启用后为 review step 提供的合法 reviewMeta 声明（按包）。
 type p7TestReviewCfg struct {
-	Files     []string
-	ACs       []string
-	Toolchain string
+	Files         []string
+	ACs           []string
+	Toolchain     string
+	FailOnceShard string // 仅该 shard 首次审阅返回 blocker fail；后续轮次/其它 shard 正常 pass
 }
 
 // p7DispatchRunner 生成脚本化 runner：analyst 只读无包步骤按调用序号写 outbox/spec.md|plan.json|questions.json；
@@ -124,6 +132,7 @@ func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite, revi
 	}
 	var mu sync.Mutex
 	analystCalls := 0
+	failedOnceShard := ""
 	r.fn = func(_ int, spec StepSpec, _ func(StepEvent)) (StepResult, error) {
 		sid := spec.BackendSessionID
 		if sid == "" {
@@ -165,8 +174,21 @@ func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite, revi
 			if toolchain == "" {
 				toolchain = "go1.27.3-test"
 			}
+			verdictStr, summary := "pass", "P7 测试审阅通过 "+spec.WorkPackageID
+			issues := []any{}
+			mu.Lock()
+			if cfg.FailOnceShard != "" && spec.ShardID == cfg.FailOnceShard && failedOnceShard != spec.ShardID {
+				failedOnceShard = spec.ShardID
+				verdictStr, summary = "fail", "P7 测试审阅 blocker "+spec.ShardID
+				issues = []any{map[string]any{
+					"id": "B-1", "severity": "blocker", "file": files[0], "line": 1, "ac": cfg.ACs[0],
+					"title": "reviewAll 测试注入 blocker", "detail": "首轮 shard 发现可复现 blocker",
+					"suggestion": "按测试约定修正后重审",
+				}}
+			}
+			mu.Unlock()
 			raw, merr := json.Marshal(map[string]any{
-				"verdict": "pass", "summary": "P7 测试审阅通过 " + spec.WorkPackageID, "issues": []any{},
+				"verdict": verdictStr, "summary": summary, "issues": issues,
 				"reviewMeta": map[string]any{
 					"files": files, "coveredAcs": append([]string(nil), cfg.ACs...), "toolchain": toolchain,
 				},
@@ -192,7 +214,11 @@ func p7DispatchRunner(analyst func(call int, spec StepSpec) p7AnalystWrite, revi
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 				return StepResult{Err: err, ExitCode: 1, WriteState: WriteUnknown}, nil
 			}
-			if err := os.WriteFile(full, []byte("package "+spec.WorkPackageID+"\n"), 0o644); err != nil {
+			content := "package " + spec.WorkPackageID + "\n"
+			if spec.Kind == StepKindRework {
+				content = fmt.Sprintf("package %s rework attempt %d\n", spec.WorkPackageID, spec.ReworkAttempt)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
 				return StepResult{Err: err, ExitCode: 1, WriteState: WriteUnknown}, nil
 			}
 			if _, err := autoGit(spec.Cwd, "add", rel); err != nil {
@@ -2184,4 +2210,222 @@ func keysOfBytesMap(m map[string][]byte) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// TestP7PlanDispatchReviewAllCreatesFullACShardPerReviewer 验证 P7f 可选冗余多审阅切片：
+// plan.json 顶层 reviewAll=true 时，单个包为全部 2 个可用只读 reviewer 各建 1 个全量 AC 分片
+// （WP-1-sh1→reviewer.r1、WP-1-sh2→reviewer.r2，RequiredAC 均为完整 AC-1/AC-2）；两片真实经自动派发、
+// 串行审阅并全部由既有 gated gate 收齐后才 pass/pending；审计/feed 明示 reviewAll=true 与全部分片。
+// 默认 reviewAll=false 的单分片轮转由既有 plan 测试继续覆盖。
+func TestP7PlanDispatchReviewAllCreatesFullACShardPerReviewer(t *testing.T) {
+	const runID = "run-p7-review-all"
+	roles := p7BaseRoles([]string{"c1"}, []string{"r1", "r2"})
+	spec := p7SpecTwoAC
+	plan := p7PlanJSONReviewAll(true, p7PkgSpec{
+		ID: "WP-1", Goal: "实现全部规则", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1", "AC-2"},
+	})
+	runner := p7DispatchRunner(func(call int, _ StepSpec) p7AnalystWrite {
+		if call == 1 {
+			return p7AnalystWrite{Spec: spec, Plan: plan}
+		}
+		return p7AnalystWrite{}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/a.txt"}, ACs: []string{"AC-1", "AC-2"}},
+	})
+	// 纯 builder 断言（不经 Projection 克隆）：多包×多 reviewer 的全量 AC、shard 顺序及每个 shard 独立
+	// backing array；同时验证构造出的每个 shard 只读且 RequiredAC 不别名包 ACs 或兄弟 shard。
+	probeRoles := make(map[string]agent.FrozenRole, len(roles))
+	for _, r := range roles {
+		probeRoles[string(r.Member)] = r
+	}
+	probeSess := &SessionState{Roles: probeRoles}
+	probePkgs := []agent.WorkPackage{
+		{ID: "WP-1", ACs: []string{"AC-1", "AC-2"}},
+		{ID: "WP-2", ACs: []string{"AC-2"}},
+	}
+	probe := buildAutoReviewShards(probeSess, probePkgs, []agent.MemberID{"reviewer.r1", "reviewer.r2"}, true)
+	if len(probe["WP-1"]) != 2 || len(probe["WP-2"]) != 2 ||
+		probe["WP-1"][0].ShardID != "WP-1-sh1" || probe["WP-1"][1].Member != "reviewer.r2" ||
+		probe["WP-2"][0].ShardID != "WP-2-sh1" || probe["WP-2"][1].ShardID != "WP-2-sh2" {
+		t.Fatalf("pure builder multi-package order mismatch: WP-1=%+v WP-2=%+v", probe["WP-1"], probe["WP-2"])
+	}
+	if len(probe["WP-2"][1].RequiredAC) != 1 || probe["WP-2"][1].RequiredAC[0] != "AC-2" {
+		t.Fatalf("pure builder WP-2 shard must carry WP-2 full ACs only: %+v", probe["WP-2"][1])
+	}
+	if &probe["WP-1"][0].RequiredAC[0] == &probe["WP-1"][1].RequiredAC[0] ||
+		&probe["WP-1"][0].RequiredAC[0] == &probePkgs[0].ACs[0] {
+		t.Fatalf("RequiredAC must not alias sibling shard or source package ACs: %+v", probe["WP-1"])
+	}
+	probe["WP-1"][0].RequiredAC[0] = "MUTATED"
+	if probe["WP-1"][1].RequiredAC[0] != "AC-1" || probePkgs[0].ACs[0] != "AC-1" {
+		t.Fatalf("mutating one shard RequiredAC must not change sibling/package ACs: sibling=%v source=%v", probe["WP-1"][1].RequiredAC, probePkgs[0].ACs)
+	}
+	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
+	rr := p7WaitPackages(t, fx.e, runID, 1)
+	if rr.NeedsHuman || rr.Reason != "" {
+		t.Fatalf("reviewAll plan dispatch must not leave needs-human: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
+	}
+	waitCond(t, 60*time.Second, "WP-1 multi-reviewer pass registers manual pending", func() bool {
+		cur := p7Run(fx.e, runID)
+		ps := cur.Packages["WP-1"]
+		return !cur.NeedsHuman && ps != nil && ps.Status == PkgPassed && ps.ReviewPassed &&
+			ps.PendingDigest != "" && ps.PendingCandidateSHA != "" && ps.ApprovedSHA == ps.PendingCandidateSHA
+	})
+	rr = p7Run(fx.e, runID)
+	pkg := rr.Packages["WP-1"]
+	if pkg == nil || pkg.CodeVersion != 1 || pkg.ReworkRounds != 0 || len(pkg.ReviewShards) != 2 {
+		t.Fatalf("reviewAll must create exactly two full-AC shards for two available reviewers: %+v", pkg)
+	}
+	wantMembers := []agent.MemberID{"reviewer.r1", "reviewer.r2"}
+	for i, sh := range pkg.ReviewShards {
+		if sh.ShardID != fmt.Sprintf("WP-1-sh%d", i+1) || sh.Member != wantMembers[i] ||
+			sh.RoleID != "reviewer" || sh.Sandbox != agent.SandboxPolicy("read-only") || sh.AllowReassign {
+			t.Fatalf("reviewAll shard %d mismatch: %+v", i, sh)
+		}
+		if len(sh.RequiredAC) != 2 || sh.RequiredAC[0] != "AC-1" || sh.RequiredAC[1] != "AC-2" {
+			t.Fatalf("reviewAll shard %s must require the package's full ACs, got %v", sh.ShardID, sh.RequiredAC)
+		}
+		if sh.RunID != "" || sh.Artifact != "" || sh.Base != "" || sh.RuleDigest != "" {
+			t.Fatalf("reviewAll shard must keep gate-resolved fields empty: %+v", sh)
+		}
+	}
+	// 修改 projection 返回副本不得影响权威状态（每个分片 RequiredAC 独立副本）。
+	pkg.ReviewShards[0].RequiredAC[0] = "MUTATED"
+	if got := p7Run(fx.e, runID).Packages["WP-1"].ReviewShards[0].RequiredAC[0]; got != "AC-1" {
+		t.Fatalf("projection shard copy must be independent, state got %q", got)
+	}
+	reviews := p7cStepsOf(rr, "WP-1", StepKindReview)
+	if len(reviews) != 2 {
+		t.Fatalf("reviewAll must dispatch one review step per shard, got %d: %+v", len(reviews), reviews)
+	}
+	for i, rv := range reviews {
+		if rv.ShardID != fmt.Sprintf("WP-1-sh%d", i+1) || rv.MemberID != wantMembers[i] ||
+			rv.Status != StepDone || rv.Kind != StepKindReview || rv.ReviewRound != 1 || rv.RoleID != "reviewer" {
+			t.Fatalf("reviewAll review step %d mismatch: %+v", i, rv)
+		}
+	}
+	frags := p7cGateFragments(t, fx.e, runID, "WP-1", "r37-review-all")
+	if len(frags) != 2 {
+		t.Fatalf("gated pass must have collected both shard fragments, got %d: %+v", len(frags), frags)
+	}
+	seenFrag := map[string]agent.MemberID{}
+	for _, f := range frags {
+		if f.Source != "review" || f.ShardID == "" || f.Member == "" || len(f.Covered) != 2 {
+			t.Fatalf("reviewAll fragment invalid: %+v", f)
+		}
+		seenFrag[f.ShardID] = f.Member
+	}
+	if seenFrag["WP-1-sh1"] != "reviewer.r1" || seenFrag["WP-1-sh2"] != "reviewer.r2" {
+		t.Fatalf("reviewAll gate fragments must cover both distinct reviewers: %+v", seenFrag)
+	}
+	evs := p7RunEvents(t, fx.e, runID, "plan.dispatched")
+	if len(evs) != 1 {
+		t.Fatalf("reviewAll plan must emit exactly one plan.dispatched event, got %d", len(evs))
+	}
+	var data autoPlanDispatchedData
+	if err := json.Unmarshal(evs[0].Data, &data); err != nil {
+		t.Fatalf("decode plan.dispatched data: %v", err)
+	}
+	if strings.Join(data.Reviewers, ",") != "reviewer.r1,reviewer.r2" ||
+		strings.Join(data.ShardIDs, ",") != "WP-1-sh1,WP-1-sh2" ||
+		strings.Join(data.ReviewerMemberIDs, ",") != "reviewer.r1,reviewer.r2" {
+		t.Fatalf("reviewAll audit must list every shard and reviewer in order: %+v", data)
+	}
+	feed := p7FeedWithPrefix(t, fx.e, runID, "feed-system-plan-dispatched-")
+	if len(feed) != 1 {
+		t.Fatalf("reviewAll must emit exactly one plan-dispatched feed, got %d", len(feed))
+	}
+	for _, want := range []string{"reviewAll=true", "全部 2 个可用 reviewer", "所有分片均须通过", "WP-1-sh1→reviewer.r1", "WP-1-sh2→reviewer.r2"} {
+		if !strings.Contains(feed[0].Body, want) {
+			t.Fatalf("reviewAll feed missing %q: %s", want, feed[0].Body)
+		}
+	}
+}
+
+// TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards 验证 reviewAll 多分片下的失败闭环：
+// 首轮 sh1 真实 blocker fail 必须先触发自动 rework（不能因 sh2 尚缺结果/尚在排队而假 pass）；rework 写者提交
+// 新候选后，第二轮必须重新派发并收齐两个分片（review-WP-1-v2-WP-1-sh1/sh2），两片均 pass 后才进入 pending；
+// 全程无 needs-human，最终 ReworkRounds=1。该测也固化旧轮次排队分片不得污染新候选门禁的语义。
+func TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards(t *testing.T) {
+	const runID = "run-p7-review-all-rework"
+	roles := p7BaseRoles([]string{"c1"}, []string{"r1", "r2"})
+	plan := p7PlanJSONReviewAll(true, p7PkgSpec{
+		ID: "WP-1", Goal: "实现全部规则", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1", "AC-2"},
+	})
+	runner := p7DispatchRunner(func(call int, _ StepSpec) p7AnalystWrite {
+		if call == 1 {
+			return p7AnalystWrite{Spec: p7SpecTwoAC, Plan: plan}
+		}
+		return p7AnalystWrite{}
+	}, map[string]p7TestReviewCfg{
+		"WP-1": {Files: []string{"src/a.txt"}, ACs: []string{"AC-1", "AC-2"}, FailOnceShard: "WP-1-sh1"},
+	})
+	fx := startP7PlanDispatchFixture(t, runID, roles, runner)
+	rr := p7WaitPackages(t, fx.e, runID, 1)
+	if rr.NeedsHuman || rr.Reason != "" {
+		t.Fatalf("reviewAll plan dispatch must not leave needs-human: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		cur := p7Run(fx.e, runID)
+		ps := cur.Packages["WP-1"]
+		if !cur.NeedsHuman && ps != nil && ps.Status == PkgPassed && ps.ReviewPassed &&
+			ps.PendingDigest != "" && ps.ReworkRounds == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			for _, sid := range cur.StepOrder {
+				if st := cur.Steps[sid]; st != nil {
+					t.Logf("TIMEOUT step=%s kind=%s shard=%s round=%d status=%s reason=%q err=%q", st.ID, st.Kind, st.ShardID, st.ReviewRound, st.Status, st.Reason, st.Err)
+				}
+			}
+			t.Fatalf("reviewAll first-round blocker did not reach second-round pending: runState=%s needsHuman=%v reason=%q pkg=%+v", cur.State, cur.NeedsHuman, cur.Reason, ps)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	rr = p7Run(fx.e, runID)
+	if rr.NeedsHuman || rr.Reason != "" {
+		t.Fatalf("reviewAll blocker→rework→second-round pass must not leave needs-human: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
+	}
+	pkg := rr.Packages["WP-1"]
+	if pkg == nil || pkg.ReworkRounds != 1 || pkg.CodeVersion != 2 || pkg.Status != PkgPassed ||
+		!pkg.ReviewPassed || pkg.PendingDigest == "" || pkg.ApprovedSHA == "" || pkg.ReviewCandidateSHA != pkg.ApprovedSHA {
+		t.Fatalf("reviewAll rework final package state mismatch: %+v", pkg)
+	}
+	reworkSteps := p7cStepsOf(rr, "WP-1", StepKindRework)
+	if len(reworkSteps) != 1 || reworkSteps[0].Status != StepDone {
+		t.Fatalf("reviewAll blocker must produce exactly one completed auto rework step: %+v", reworkSteps)
+	}
+	allReviews := p7cStepsOf(rr, "WP-1", StepKindReview)
+	seenRoundShard := map[string]string{}
+	for _, rv := range allReviews {
+		seenRoundShard[fmt.Sprintf("v%d:%s", rv.ReviewRound, rv.ShardID)] = rv.Status
+	}
+	for _, key := range []string{"v1:WP-1-sh1", "v1:WP-1-sh2", "v2:WP-1-sh1", "v2:WP-1-sh2"} {
+		if seenRoundShard[key] != StepDone {
+			t.Fatalf("reviewAll rework must preserve both old shard results and complete both new-round shards; %s=%q all=%v", key, seenRoundShard[key], seenRoundShard)
+		}
+	}
+	// 旧轮次 sh2 若在 sh1 fail 后已排队：它只能留下旧轮次结果，不能替代新候选的第二轮重审。
+	v2 := p7cStepsOf(rr, "WP-1", StepKindReview)
+	round2 := 0
+	for _, rv := range v2 {
+		if rv.ReviewRound == 2 {
+			round2++
+		}
+	}
+	if round2 != 2 {
+		t.Fatalf("second-round candidate must get two fresh shard reviews, got %d of %d reviews: %+v", round2, len(v2), v2)
+	}
+	frags := p7cGateFragments(t, fx.e, runID, "WP-1", "r37-review-all-rework")
+	if len(frags) != 2 {
+		t.Fatalf("final gated pass must collect exactly the second round's two shard fragments, got %d: %+v", len(frags), frags)
+	}
+	seenFrag := map[string]agent.MemberID{}
+	for _, f := range frags {
+		seenFrag[f.ShardID] = f.Member
+	}
+	if seenFrag["WP-1-sh1"] != "reviewer.r1" || seenFrag["WP-1-sh2"] != "reviewer.r2" {
+		t.Fatalf("final second-round fragments must cover both reviewers: %+v", seenFrag)
+	}
 }
