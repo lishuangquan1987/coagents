@@ -337,7 +337,7 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 // session.continue，cancel → step.cancel）或本地控制面（open-workspace/new-session/set-default-role/
 // set-model/set-driver/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
 // save-role-template 仅创建新的自定义角色模板，update-role-template/delete-role-template 仅编辑/删除
-// 既有自定义角色模板；
+// 既有自定义角色模板，update-builtin-role-template 仅编辑内置角色的 Name/Prompt/启用停用；
 // 文件（不发送 Engine 命令、不改冻结会话/旧 run，见 roles_config.go）；其余命令（retry/rework/
 // set-rules/update-rules/rescan/skip-scan/add-manual/install-bridge/未知/空 Kind）返回包装
 // ErrCommandNotWired 的错误且不改任何状态。
@@ -348,7 +348,7 @@ func (b *Backend) Submit(cmd ui.Command) error {
 	switch cmd.Kind {
 	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver",
 		"close-draft", "submit-input", "start", "cancel", "set-role-members", "restore-role-default",
-		"save-role-template", "update-role-template", "delete-role-template":
+		"save-role-template", "update-role-template", "delete-role-template", "update-builtin-role-template":
 	default:
 		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
 	}
@@ -377,6 +377,8 @@ func (b *Backend) Submit(cmd ui.Command) error {
 		return b.updateRoleTemplate(cmd)
 	case "delete-role-template":
 		return b.deleteRoleTemplate(cmd)
+	case "update-builtin-role-template":
+		return b.updateBuiltinRoleTemplate(cmd)
 	}
 	return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine", ErrCommandNotWired, cmd.Kind)
 }

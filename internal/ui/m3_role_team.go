@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"coagents/internal/agent"
@@ -19,30 +20,34 @@ type RoleMemberDraft struct {
 // RoleEditView 是 M3 角色成员编辑器当前草稿的只读快照；由 controller 本地状态导出，
 // 成功保存/恢复或切换会话后清空。Workspace 是打开编辑器时记录的当前工作区路径（可为空=无活动会话）。
 type RoleEditView struct {
-	RoleID    string
-	Name      string
-	Prompt    string
-	Sandbox   string
-	Workspace string
-	Scope     string // "user" | "workspace"
-	Members   []RoleMemberDraft
-	Create    bool
-	Custom    bool
-	Dirty     bool
+	RoleID          string
+	Name            string
+	Prompt          string
+	Sandbox         string
+	Workspace       string
+	Scope           string // "user" | "workspace"
+	Members         []RoleMemberDraft
+	Create          bool
+	Custom          bool
+	BuiltinTemplate bool
+	Enabled         bool
+	Dirty           bool
 }
 
 // roleEditDraft 是 controller 持有的角色成员编辑草稿；editor 的控件信号只做展示，权威输入在此。
 type roleEditDraft struct {
-	RoleID    string
-	Name      string
-	Prompt    string
-	Sandbox   string
-	Workspace string
-	Scope     string
-	Members   []RoleMemberDraft
-	Create    bool
-	Custom    bool
-	Dirty     bool
+	RoleID          string
+	Name            string
+	Prompt          string
+	Sandbox         string
+	Workspace       string
+	Scope           string
+	Members         []RoleMemberDraft
+	Create          bool
+	Custom          bool
+	BuiltinTemplate bool
+	Enabled         bool
+	Dirty           bool
 }
 
 // RoleDeleteView 是控制器本地“删除自定义角色”待确认快照（不是投影事实）：Request 只设置它、
@@ -184,6 +189,46 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	return nil
 }
 
+// OpenBuiltinTemplateEditor 打开“编辑内置角色”独立全字段草稿（零命令）：仅 engine 后端成功加载的内置
+// analyst/coder/reviewer（MembersEditable && !CustomEditable && Error==""）可用。populate Name/Prompt/
+// Enabled/Sandbox/Scope/Workspace/Members；LocalEngine/自定义/错误/不存在拒绝并记录 Notice。
+func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
+	roleID = strings.TrimSpace(roleID)
+	m1v := c.m1.View()
+	rt := findRoleTemplateSummary(m1v.RoleTemplates, roleID)
+	if rt == nil {
+		return c.recordNotice(fmt.Errorf("未找到角色模板 %q，无法编辑内置角色", roleID))
+	}
+	if rt.Error != "" {
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：模板加载失败（%s），未发送任何命令", roleID, rt.Error))
+	}
+	if !m3RoleBuiltinTemplateActions(*rt) {
+		if rt.CustomEditable {
+			return c.recordNotice(fmt.Errorf("角色模板 %q 不是内置角色，不能用内置角色编辑器编辑；自定义角色请使用“编辑角色”，未发送任何命令", roleID))
+		}
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端内置 analyst/coder/reviewer 可编辑内置角色名称/Prompt/启停（LocalEngine 只读），未发送任何命令", roleID))
+	}
+	members := make([]RoleMemberDraft, 0, len(rt.Members))
+	for _, m := range rt.Members {
+		members = append(members, RoleMemberDraft{LocalID: m.LocalID, AgentID: m.AgentID, Model: m.Model})
+	}
+	scope := "user"
+	if rt.Source == "workspace" {
+		scope = "workspace"
+	}
+	draft := &roleEditDraft{
+		RoleID: rt.ID, Name: rt.Name, Prompt: rt.Prompt, Sandbox: rt.Sandbox, Enabled: rt.Enabled,
+		Workspace: roleTeamWorkspace(m1v), Scope: scope, Members: members, BuiltinTemplate: true,
+	}
+	c.m1.clearLocalNotice()
+	c.mu.Lock()
+	c.roleEdit = draft
+	c.roleDelete = nil
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
+
 // OpenNewRoleEditor 打开“新建自定义角色”的本地草稿（不持久化、不发命令、不写文件）。
 // 仅 RoleCatalogEditable=true 的 engine 后端允许；LocalEngine 明确记录只读原因且不建草稿。
 // 初始为 1 个成员空行（默认选首个 available 实例）、Sandbox=read-only、Scope=user，
@@ -227,6 +272,9 @@ func (c *M3Controller) AddRoleMember() error {
 	if c.roleEdit == nil {
 		return c.roleEditNoticeLocked(errors.New("尚未打开角色成员编辑器，无法添加成员"))
 	}
+	if c.roleEdit.BuiltinTemplate {
+		return c.roleEditNoticeLocked(errors.New("内置角色模板编辑不修改成员，请使用“编辑成员”配置成员"))
+	}
 	c.roleEdit.Members = append(c.roleEdit.Members, RoleMemberDraft{AgentID: agentID})
 	c.roleEdit.Dirty = true
 	return nil
@@ -239,6 +287,9 @@ func (c *M3Controller) RemoveRoleMember(index int) error {
 	defer c.mu.Unlock()
 	if c.roleEdit == nil {
 		return c.roleEditNoticeLocked(errors.New("尚未打开角色成员编辑器，无法移除成员"))
+	}
+	if c.roleEdit.BuiltinTemplate {
+		return c.roleEditNoticeLocked(errors.New("内置角色模板编辑不修改成员，请使用“编辑成员”配置成员"))
 	}
 	if index < 0 || index >= len(c.roleEdit.Members) {
 		return c.roleEditNoticeLocked(fmt.Errorf("成员下标 %d 超出范围（当前 %d 个成员）", index, len(c.roleEdit.Members)))
@@ -259,6 +310,9 @@ func (c *M3Controller) SetRoleMemberField(index int, field, value string) error 
 	defer c.mu.Unlock()
 	if c.roleEdit == nil {
 		return c.roleEditNoticeLocked(errors.New("尚未打开角色成员编辑器，无法修改成员"))
+	}
+	if c.roleEdit.BuiltinTemplate {
+		return c.roleEditNoticeLocked(errors.New("内置角色模板编辑不修改成员，请使用“编辑成员”配置成员"))
 	}
 	if index < 0 || index >= len(c.roleEdit.Members) {
 		return c.roleEditNoticeLocked(fmt.Errorf("成员下标 %d 超出范围（当前 %d 个成员）", index, len(c.roleEdit.Members)))
@@ -310,6 +364,28 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	if c.roleEdit == nil {
 		return c.roleEditNoticeLocked(errors.New("尚未打开角色编辑器，无法修改角色字段"))
 	}
+	if c.roleEdit.BuiltinTemplate {
+		switch field {
+		case "name":
+			c.roleEdit.Name = value
+		case "prompt":
+			c.roleEdit.Prompt = value
+		case "enabled":
+			if value != "true" && value != "false" {
+				return c.roleEditNoticeLocked(fmt.Errorf("内置角色启用状态 %q 非法（仅支持精确的 true|false）", value))
+			}
+			c.roleEdit.Enabled = value == "true"
+		case "role", "roleID":
+			return c.roleEditNoticeLocked(errors.New("内置角色的角色 ID 不可更改；内置角色模板仅支持修改 name/prompt/enabled"))
+		case "sandbox":
+			return c.roleEditNoticeLocked(errors.New("内置角色 sandbox 由职责固定，不可在此表单编辑；仅支持修改 name/prompt/enabled"))
+		default:
+			return c.roleEditNoticeLocked(fmt.Errorf("未知角色字段 %q（内置角色模板仅支持 name/prompt/enabled）", field))
+		}
+		c.notice = ""
+		c.roleEdit.Dirty = true
+		return nil
+	}
 	if !c.roleEdit.Create && !c.roleEdit.Custom {
 		return c.roleEditNoticeLocked(errors.New("当前为内置角色成员编辑草稿，仅支持修改成员与保存范围"))
 	}
@@ -352,8 +428,10 @@ func encodeRoleMemberWire(members []RoleMemberDraft) (string, error) {
 	return string(raw), nil
 }
 
-// SaveRoleDraft 把当前草稿组为一条精确的 ui.Command{Kind:"set-role-members", Fields:{role,workspace,scope,members}}
-// 交给 M1 SendCommand（只写角色模板，不发 Engine 命令、不做本地投影更新）。
+// SaveRoleDraft 把当前草稿组为一条精确 ui.Command 交给 M1 SendCommand（只写角色模板，不发 Engine 命令、
+// 不做本地投影更新）：新建 → save-role-template（7 字段）；自定义编辑 → update-role-template（7 字段）；
+// 内置角色模板 → update-builtin-role-template（6 字段 role/workspace/scope/name/prompt/enabled）；
+// 内置成员 → set-role-members（role/workspace/scope/members）。
 // 成功清空草稿；命令失败保留草稿并让 M1 本地错误成为 View.Notice。当前后端不可编辑/无草稿时不发命令。
 func (c *M3Controller) SaveRoleDraft() error {
 	m1v := c.m1.View()
@@ -365,7 +443,8 @@ func (c *M3Controller) SaveRoleDraft() error {
 	}
 	draft := roleEditDraft{
 		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
-		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Custom: d.Custom, Dirty: d.Dirty,
+		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Custom: d.Custom,
+		BuiltinTemplate: d.BuiltinTemplate, Enabled: d.Enabled, Dirty: d.Dirty,
 	}
 	draft.Members = append([]RoleMemberDraft(nil), d.Members...)
 	c.mu.Unlock()
@@ -422,6 +501,27 @@ func (c *M3Controller) SaveRoleDraft() error {
 		if c.roleDelete != nil && c.roleDelete.RoleID == draft.RoleID &&
 			c.roleDelete.Scope == draft.Scope && c.roleDelete.Workspace == draft.Workspace {
 			c.roleDelete = nil
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	if draft.BuiltinTemplate {
+		if rt == nil || rt.Error != "" || !rt.MembersEditable || rt.CustomEditable {
+			return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端成功加载的内置 analyst/coder/reviewer 可编辑内置角色模板（LocalEngine 只读或角色已变化），未发送保存命令", draft.RoleID))
+		}
+		c.mu.Lock()
+		c.notice = ""
+		c.mu.Unlock()
+		cmd := Command{Kind: "update-builtin-role-template", Fields: map[string]string{
+			"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope,
+			"name": draft.Name, "prompt": draft.Prompt, "enabled": strconv.FormatBool(draft.Enabled),
+		}}
+		if err := c.m1.SendCommand(cmd); err != nil {
+			return err // 失败保留草稿；M1 已把真实错误写入 localNotice → View.Notice
+		}
+		c.mu.Lock()
+		if c.roleEdit == d {
+			c.roleEdit = nil
 		}
 		c.mu.Unlock()
 		return nil
@@ -496,7 +596,8 @@ func (c *M3Controller) roleEditViewLocked() *RoleEditView {
 	return &RoleEditView{
 		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
 		Workspace: d.Workspace, Scope: d.Scope,
-		Members: append([]RoleMemberDraft(nil), d.Members...), Create: d.Create, Custom: d.Custom, Dirty: d.Dirty,
+		Members: append([]RoleMemberDraft(nil), d.Members...), Create: d.Create, Custom: d.Custom,
+		BuiltinTemplate: d.BuiltinTemplate, Enabled: d.Enabled, Dirty: d.Dirty,
 	}
 }
 

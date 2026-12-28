@@ -45,8 +45,9 @@ var (
 	roleMemberLocalIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	roleCustomIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
-	roleTemplateEditFields   = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
-	roleTemplateDeleteFields = []string{"role", "workspace", "scope"}
+	roleTemplateEditFields    = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
+	roleTemplateDeleteFields  = []string{"role", "workspace", "scope"}
+	builtinTemplateEditFields = []string{"role", "workspace", "scope", "name", "prompt", "enabled"}
 )
 
 // roleMemberInput 是 Fields["members"] 的单成员 JSON 形态。
@@ -291,10 +292,18 @@ func (b *Backend) preflightRoleTemplate(all []roles.Template, next roles.Templat
 	if err != nil {
 		return fmt.Errorf("workbench: 角色成员保存预检失败（未写入模板）: %w", err)
 	}
-	if len(next.Decl.Members) == 0 {
+	// 内置默认模板没有显式 [[member]]，Compile/Freeze 会按角色 ID 归一出隐式默认成员；更新模板的
+	// 预检必须沿用同一默认成员，不能把“保留默认成员”误判为空成员列表。显式成员模板仍取首个成员。
+	var defaultMember agent.MemberID
+	for _, f := range frozen {
+		if f.RoleID == role {
+			defaultMember = f.Member
+			break
+		}
+	}
+	if defaultMember == "" {
 		return errors.New("workbench: 角色成员保存预检失败：成员列表为空")
 	}
-	defaultMember := agent.MemberID(role + "." + next.Decl.Members[0].ID)
 	bindings := buildSessionBindings(frozen, defaultMember, workspaceDir, "", "")
 	if _, err := b.boot.ResolveBindings(frozen, bindings, role, defaultMember, "", b.instances); err != nil {
 		return fmt.Errorf("workbench: 角色成员保存预检失败（未写入模板）: %w", err)
@@ -307,6 +316,24 @@ func (b *Backend) invalidateRoleCatalog() {
 	b.roleCacheMu.Lock()
 	b.roleCache = map[string]roleCatalogCacheEntry{}
 	b.roleCacheMu.Unlock()
+}
+
+// rejectUserScopeWorkspaceShadow 拒绝显式 user scope 但当前工作区已有同角色 workspace override 的保存：
+// 工作区层优先会永久遮蔽用户覆盖，用户会误以为保存已生效；明确提示改用 workspace 或先恢复工作区覆盖。
+// 供 set-role-members 与 update-builtin-role-template 共用，保持同一防护语义。
+func (b *Backend) rejectUserScopeWorkspaceShadow(role, scope, ws string) error {
+	if scope != "user" || ws == "" {
+		return nil
+	}
+	wsPath := workspaceRoleOverridePath(ws, role)
+	exists, err := roleOverrideExists(wsPath)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("workbench: 工作区覆盖优先：角色 %q 已有工作区覆盖（%s），用户级保存会被其遮蔽，拒绝保存；请选择 scope=workspace 或先恢复工作区覆盖", role, wsPath)
+	}
+	return nil
 }
 
 // setRoleMembers 实现 set-role-members：校验 → 同源预检 → 只写目标 scope 的角色模板 → 失效摘要缓存。
@@ -328,16 +355,8 @@ func (b *Backend) setRoleMembers(cmd ui.Command) error {
 	if err != nil {
 		return err
 	}
-	if scope == "user" && ws != "" {
-		// 显式 user 保存若被工作区覆盖永久遮蔽，用户会以为已生效；明确拒绝并指明清理路径。
-		wsPath := workspaceRoleOverridePath(ws, role)
-		exists, err := roleOverrideExists(wsPath)
-		if err != nil {
-			return err
-		}
-		if exists {
-			return fmt.Errorf("workbench: 工作区覆盖优先：角色 %q 已有工作区覆盖（%s），用户级保存会被其遮蔽，拒绝保存；请选择 scope=workspace 或先恢复工作区覆盖", role, wsPath)
-		}
+	if err := b.rejectUserScopeWorkspaceShadow(role, scope, ws); err != nil {
+		return err
 	}
 	all, err := roles.LoadAll(b.globalDir, ws)
 	if err != nil {
@@ -382,6 +401,78 @@ func (b *Backend) setRoleMembers(cmd ui.Command) error {
 	}
 	if err != nil {
 		return fmt.Errorf("workbench: 保存角色 %q 的成员失败（scope=%s）: %w", role, scope, err)
+	}
+	b.invalidateRoleCatalog()
+	return nil
+}
+
+// updateBuiltinRoleTemplate 实现 update-builtin-role-template：只编辑内置 analyst/coder/reviewer 的
+// Name/Prompt/启用停用（Enabled=false → Decl.Disabled=true），保留 Sandbox/Approval/Schema/Owns/
+// Members/Description/ID 等其余字段。scope 空=effective 按当前生效 base.Source（workspace→workspace，
+// 否则 user）；显式 user 遇到已有 workspace override 沿用 set-role-members 的遮蔽拒绝。
+// 流程与其它角色写命令一致：校验 → 同源整组预检 → 目标层原子写 → 失效摘要缓存；失败零副作用。
+func (b *Backend) updateBuiltinRoleTemplate(cmd ui.Command) error {
+	if err := checkRoleTemplateFields("update-builtin-role-template", cmd.Fields, builtinTemplateEditFields); err != nil {
+		return err
+	}
+	role := strings.TrimSpace(cmd.Fields["role"])
+	if err := validateBuiltinRoleID(role); err != nil {
+		return err
+	}
+	scope, err := normalizeRoleScope(cmd.Fields["scope"])
+	if err != nil {
+		return err
+	}
+	ws, err := b.checkedRoleWorkspace(cmd.Fields["workspace"], scope == "workspace")
+	if err != nil {
+		return err
+	}
+	name, prompt, err := parseRoleNamePromptFields(cmd.Fields)
+	if err != nil {
+		return err
+	}
+	enabledRaw := cmd.Fields["enabled"]
+	if enabledRaw != "true" && enabledRaw != "false" {
+		return fmt.Errorf("workbench: 内置角色 enabled 必须精确为 \"true\" 或 \"false\"，收到 %q", enabledRaw)
+	}
+	if err := b.rejectUserScopeWorkspaceShadow(role, scope, ws); err != nil {
+		return err
+	}
+
+	all, err := roles.LoadAll(b.globalDir, ws)
+	if err != nil {
+		return fmt.Errorf("workbench: 加载现有角色模板失败，拒绝更新内置角色 %q: %w", role, err)
+	}
+	base, found := findRoleTemplateByID(all, role)
+	if !found {
+		return fmt.Errorf("workbench: 内置角色 %q 未出现在角色模板列表中，拒绝更新", role)
+	}
+	if scope == "" {
+		// 空 scope=effective：有效覆盖来自工作区则写工作区，否则写用户级（无覆盖即 builtin → user）。
+		if base.Source == "workspace" {
+			scope = "workspace"
+		} else {
+			scope = "user"
+		}
+	}
+	if scope == "user" && b.globalDir == "" {
+		return errors.New(roleNoGlobalDirReason)
+	}
+
+	next := base
+	next.Decl.Name = name
+	next.Decl.Prompt = prompt
+	next.Decl.Disabled = enabledRaw == "false"
+	if err := b.preflightRoleTemplate(all, next, role, ws); err != nil {
+		return fmt.Errorf("workbench: 编辑内置角色 %q 模板预检失败（未写入模板）: %w", role, err)
+	}
+	if scope == "workspace" {
+		err = roles.SaveWorkspaceOverride(ws, next)
+	} else {
+		err = roles.SaveOverride(b.globalDir, next)
+	}
+	if err != nil {
+		return fmt.Errorf("workbench: 更新内置角色 %q 模板失败（scope=%s）: %w", role, scope, err)
 	}
 	b.invalidateRoleCatalog()
 	return nil
@@ -673,16 +764,26 @@ func normalizeExplicitRoleScope(raw string) (string, error) {
 	return scope, nil
 }
 
-// parseCustomRoleContentFields 提取并校验 name/prompt/sandbox/members，供 save/update 共用同一套规则，
-// 避免新建与编辑校验漂移。prompt 保留原文（只校验去空白后非空），name/sandbox 去首尾空白。
-func parseCustomRoleContentFields(fields map[string]string) (name, prompt, sandbox string, inputs []roleMemberInput, err error) {
+// parseRoleNamePromptFields 是自定义角色 save/update 与内置角色模板编辑共用的 name/prompt 校验：
+// name 去首尾空白非空有效 UTF-8 ≤200 runes；prompt 保留原文（仅校验去空白后非空）有效 UTF-8 ≤64KiB。
+func parseRoleNamePromptFields(fields map[string]string) (name, prompt string, err error) {
 	name = strings.TrimSpace(fields["name"])
 	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxCustomRoleNameRunes {
-		return "", "", "", nil, fmt.Errorf("workbench: 自定义角色名称必须为非空有效 UTF-8 文本且不超过 %d 个字符", maxCustomRoleNameRunes)
+		return "", "", fmt.Errorf("workbench: 角色名称必须为非空有效 UTF-8 文本且不超过 %d 个字符", maxCustomRoleNameRunes)
 	}
 	prompt = fields["prompt"]
 	if strings.TrimSpace(prompt) == "" || !utf8.ValidString(prompt) || len(prompt) > maxCustomRolePromptSize {
-		return "", "", "", nil, fmt.Errorf("workbench: 自定义角色 prompt 必须为非空有效 UTF-8 文本且不超过 %d 字节", maxCustomRolePromptSize)
+		return "", "", fmt.Errorf("workbench: 角色 prompt 必须为非空有效 UTF-8 文本且不超过 %d 字节", maxCustomRolePromptSize)
+	}
+	return name, prompt, nil
+}
+
+// parseCustomRoleContentFields 提取并校验 name/prompt/sandbox/members，供 save/update 共用同一套规则，
+// 避免新建与编辑校验漂移。name/prompt 规则与内置角色模板编辑共享 parseRoleNamePromptFields。
+func parseCustomRoleContentFields(fields map[string]string) (name, prompt, sandbox string, inputs []roleMemberInput, err error) {
+	name, prompt, err = parseRoleNamePromptFields(fields)
+	if err != nil {
+		return "", "", "", nil, err
 	}
 	sandbox = strings.TrimSpace(fields["sandbox"])
 	switch sandbox {

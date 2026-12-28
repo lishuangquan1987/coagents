@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"coagents/internal/agent"
@@ -44,6 +45,13 @@ func m3RoleCustomActions(rt RoleTemplateSummary) (canEdit, canDelete bool) {
 		return false, false
 	}
 	return true, true
+}
+
+// m3RoleBuiltinTemplateActions 判断角色是否可打开“编辑内置角色”模板表单：仅 engine 后端成功加载的
+// 内置 analyst/coder/reviewer（MembersEditable && !CustomEditable && Error==""）；LocalEngine/自定义/
+// 错误行均不可用。成员编辑/恢复默认仍由 m3RoleRowActions 保持旧语义。
+func m3RoleBuiltinTemplateActions(rt RoleTemplateSummary) bool {
+	return rt.Error == "" && rt.MembersEditable && !rt.CustomEditable
 }
 
 // m3RoleScopeText 只读展示自定义角色作用域；scope 本身不可在编辑表单中切换。
@@ -209,12 +217,13 @@ type m3RoleTeamSignals struct {
 	name    *ui.Signal[string]
 	prompt  *ui.Signal[string]
 	sandbox *ui.Signal[string]
+	enabled *ui.Signal[string]
 }
 
 func newM3RoleTeamSignals() *m3RoleTeamSignals {
 	return &m3RoleTeamSignals{
 		scope: ui.NewSignal("user"), roleID: ui.NewSignal(""), name: ui.NewSignal(""),
-		prompt: ui.NewSignal(""), sandbox: ui.NewSignal("read-only"),
+		prompt: ui.NewSignal(""), sandbox: ui.NewSignal("read-only"), enabled: ui.NewSignal("true"),
 	}
 }
 
@@ -235,9 +244,9 @@ func (s *m3RoleTeamSignals) retain(n int) {
 	}
 }
 
-// renderM3RoleTeams 在“会话规则与选择器”卡之后渲染内联角色团队卡：每角色展示名称/ID、来源、
-// sandbox、覆盖/停用标记、真实成员摘要（成员 → 实例 → 模型/跟随默认）与成员管理入口。
-// 仅 MembersEditable=true 的 engine 后端有「编辑成员」/「恢复默认」；LocalEngine 只读展示并说明原因。
+// renderM3RoleTeams 在群聊/卡片区之后渲染内联角色团队卡：每角色展示名称/ID、来源、sandbox、覆盖/
+// 停用标记、真实成员摘要与管理入口。engine 内置行有「编辑角色」（Name/Prompt/启停）、「编辑成员」/
+// 「恢复默认」；自定义行有「编辑角色/删除角色」；LocalEngine 只读展示并说明原因。
 func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	if sigs == nil {
 		sigs = newM3RoleTeamSignals()
@@ -245,7 +254,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
 	ant.Card("角色团队（多成员 / 多实例）", func() {
 		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
-			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑、删除；内置角色仍只编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
+			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑、删除；内置角色可编辑名称/Prompt/启用停用，仍可编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
 			if v.RoleCatalogEditable {
 				ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
 					if actions.OpenNewRoleEditor != nil {
@@ -253,7 +262,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 					}
 				}))
 			} else {
-				ant.Paragraph("当前后端只读（LocalEngine）：不显示新建/编辑/删除自定义角色入口；仅 engine 后端支持新建、编辑、删除自定义角色与配置内置成员。", ant.TextSecondary())
+				ant.Paragraph("当前后端只读（LocalEngine）：不显示自定义角色新建/编辑/删除或内置角色模板/成员编辑入口；仅 engine 后端支持这些角色模板配置。", ant.TextSecondary())
 			}
 			if v.RoleEdit != nil && v.RoleEdit.Create {
 				renderM3RoleEditor(v, *v.RoleEdit, actions, sigs)
@@ -315,6 +324,13 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 			})
 		} else if canEdit {
 			ui.Row().Style(style.Gap(6)).Children(func() {
+				if m3RoleBuiltinTemplateActions(rt) {
+					ant.Button("编辑角色", ant.OnClick(func() {
+						if actions.OpenBuiltinTemplateEditor != nil {
+							actions.OpenBuiltinTemplateEditor(rt.ID)
+						}
+					}))
+				}
 				ant.Button("编辑成员", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
 						actions.OpenRoleEditor(rt.ID)
@@ -329,7 +345,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 				}
 			})
 		} else if rt.Error == "" && !rt.CustomEditable {
-			ant.Paragraph("当前角色只读展示成员：当前后端/能力不可配置该角色（LocalEngine 只读）；仅 engine 后端支持新建、编辑、删除自定义角色与配置内置成员。", ant.TextSecondary())
+			ant.Paragraph("当前角色只读展示成员：当前后端/能力不可配置该角色（LocalEngine 只读）；仅 engine 后端支持自定义角色新建/编辑/删除与内置角色模板编辑/成员配置。", ant.TextSecondary())
 		}
 		if v.RoleDelete != nil && v.RoleDelete.RoleID == rt.ID {
 			renderM3RoleDeleteConfirm(*v.RoleDelete, actions)
@@ -381,6 +397,8 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 		title = "新建自定义角色"
 	} else if edit.Custom {
 		title = "编辑自定义角色"
+	} else if edit.BuiltinTemplate {
+		title = "编辑内置角色"
 	} else if edit.Name != "" && edit.Name != edit.RoleID {
 		title = "编辑成员 · " + edit.Name + "（" + edit.RoleID + "）"
 	}
@@ -441,86 +459,144 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 						}
 					}))
 				})
-			} else {
-				ant.Paragraph("只修改成员选择；保存时保留当前生效模板的 prompt/owns/sandbox/schema/approval 等其余字段。现有成员按原始 localId 显示。", ant.TextSecondary())
-			}
-			if len(edit.Members) == 0 {
-				ant.Paragraph("当前没有成员行：至少需要 1 个成员，空列表保存会被后端拒绝并保留草稿。", ant.TextWarning())
-			}
-			sigs.retain(len(edit.Members))
-			for i, m := range edit.Members {
-				idx := i
-				member := m
-				row := sigs.rows[i]
-				if row.localID.Peek() != member.LocalID {
-					row.localID.Set(member.LocalID)
+			} else if edit.BuiltinTemplate {
+				ant.Paragraph("只修改名称/Prompt/启用状态与保存范围；角色 ID/Sandbox 固定，成员由“编辑成员”配置。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
+				if sigs.roleID.Peek() != edit.RoleID {
+					sigs.roleID.Set(edit.RoleID)
 				}
-				if row.agent.Peek() != member.AgentID {
-					row.agent.Set(member.AgentID)
+				if sigs.name.Peek() != edit.Name {
+					sigs.name.Set(edit.Name)
 				}
-				if row.model.Peek() != member.Model {
-					row.model.Set(member.Model)
+				if sigs.prompt.Peek() != edit.Prompt {
+					sigs.prompt.Set(edit.Prompt)
 				}
-				modelItems := m3RoleModelOptions(v.DiscoveryInstances, member.AgentID, member.Model)
-				rowInstItems := instItems
-				rowModelItems := modelItems
-				localPlaceholder := "字母数字_-，最长 32"
-				if edit.Create || edit.Custom {
-					// 新建/编辑自定义角色表单允许新增多行；给每行选项加成员序号，既便于区分当前行，也让测试/无障碍标签唯一。
-					localPlaceholder = fmt.Sprintf("成员%d localId（字母数字_-，最长 32）", idx+1)
-					rowInstItems = make([]ant.SelectItem[string], len(instItems))
-					for j, it := range instItems {
-						it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
-						rowInstItems[j] = it
-					}
-					rowModelItems = make([]ant.SelectItem[string], len(modelItems))
-					for j, it := range modelItems {
-						it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
-						rowModelItems[j] = it
-					}
+				if sigs.sandbox.Peek() != edit.Sandbox {
+					sigs.sandbox.Set(edit.Sandbox)
 				}
-				ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
-					ant.Paragraph(fmt.Sprintf("#%d localId", idx+1), ant.TextSecondary())
-					ant.TextInput(row.localID, ant.Placeholder(localPlaceholder), ant.OnChange(func() {
-						if actions.SetRoleMemberField != nil {
-							actions.SetRoleMemberField(idx, "localId", row.localID.Peek())
-						}
-					}))
-					ant.Paragraph("实例", ant.TextSecondary())
-					if len(instItems) == 0 {
-						ant.Paragraph("无可用实例", ant.TextWarning())
-					} else {
-						ant.SelectOf(row.agent, rowInstItems, ant.Placeholder("选择可用实例"), ant.OnChange(func() {
-							if actions.SetRoleMemberField != nil {
-								actions.SetRoleMemberField(idx, "agent", row.agent.Peek())
-							}
-						}))
-					}
-					ant.Paragraph("模型", ant.TextSecondary())
-					ant.SelectOf(row.model, rowModelItems, ant.Placeholder("跟随实例默认"), ant.OnChange(func() {
-						if actions.SetRoleMemberField != nil {
-							actions.SetRoleMemberField(idx, "model", row.model.Peek())
-						}
-					}))
-					ant.Button("移除", ant.Size(ant.Small), ant.Danger(), ant.Disabled((edit.Create || edit.Custom) && len(edit.Members) <= 1), ant.OnClick(func() {
-						if actions.RemoveRoleMember != nil {
-							actions.RemoveRoleMember(idx)
+				ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					ant.Paragraph("角色 ID", ant.TextSecondary())
+					ant.Paragraph(edit.RoleID, ant.TextStrong())
+					ant.Paragraph("名称", ant.TextSecondary())
+					ant.TextInput(sigs.name, ant.Placeholder("角色名称"), ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("name", sigs.name.Peek())
 						}
 					}))
 				})
+				ui.Column().Style(style.Gap(2), style.Width(style.Fill)).Children(func() {
+					ant.Paragraph("Prompt", ant.TextSecondary())
+					ant.TextArea(sigs.prompt, ant.TextAreaRows(4), ant.Placeholder("该角色的提示词（必填）"), ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("prompt", sigs.prompt.Peek())
+						}
+					}))
+				})
+				ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					ant.Paragraph("Sandbox", ant.TextSecondary())
+					ant.Paragraph(m3RoleSandboxLabel(edit.Sandbox)+"（内置角色沙箱由职责固定，不可在此修改）", ant.TextSecondary())
+				})
+				ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					ant.Paragraph("启用状态", ant.TextSecondary())
+					wantEnabled := strconv.FormatBool(edit.Enabled)
+					if sigs.enabled.Peek() != wantEnabled {
+						sigs.enabled.Set(wantEnabled)
+					}
+					ant.SelectOf(sigs.enabled, []ant.SelectItem[string]{
+						{Label: "启用（新会话可选）", Value: "true"},
+						{Label: "停用（新会话不可选）", Value: "false"},
+					}, ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("enabled", sigs.enabled.Peek())
+						}
+					}))
+				})
+				ant.Paragraph("停用后新会话不再可选该角色；已冻结会话/旧 run 不受影响。可重新启用或恢复默认。", ant.TextSecondary())
+			} else {
+				ant.Paragraph("只修改成员选择；保存时保留当前生效模板的 prompt/owns/sandbox/schema/approval 等其余字段。现有成员按原始 localId 显示。", ant.TextSecondary())
 			}
-			if len(instItems) == 0 {
-				ant.Paragraph(m3RoleUnavailableInstancesText(v.DiscoveryInstances), ant.TextWarning())
+			if edit.BuiltinTemplate {
+				ant.Paragraph("成员由“编辑成员”配置；此内置角色模板编辑不修改成员/Sandbox/schema/approval。", ant.TextSecondary())
+			} else {
+				if len(edit.Members) == 0 {
+					ant.Paragraph("当前没有成员行：至少需要 1 个成员，空列表保存会被后端拒绝并保留草稿。", ant.TextWarning())
+				}
+				sigs.retain(len(edit.Members))
+				for i, m := range edit.Members {
+					idx := i
+					member := m
+					row := sigs.rows[i]
+					if row.localID.Peek() != member.LocalID {
+						row.localID.Set(member.LocalID)
+					}
+					if row.agent.Peek() != member.AgentID {
+						row.agent.Set(member.AgentID)
+					}
+					if row.model.Peek() != member.Model {
+						row.model.Set(member.Model)
+					}
+					modelItems := m3RoleModelOptions(v.DiscoveryInstances, member.AgentID, member.Model)
+					rowInstItems := instItems
+					rowModelItems := modelItems
+					localPlaceholder := "字母数字_-，最长 32"
+					if edit.Create || edit.Custom {
+						// 新建/编辑自定义角色表单允许新增多行；给每行选项加成员序号，既便于区分当前行，也让测试/无障碍标签唯一。
+						localPlaceholder = fmt.Sprintf("成员%d localId（字母数字_-，最长 32）", idx+1)
+						rowInstItems = make([]ant.SelectItem[string], len(instItems))
+						for j, it := range instItems {
+							it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
+							rowInstItems[j] = it
+						}
+						rowModelItems = make([]ant.SelectItem[string], len(modelItems))
+						for j, it := range modelItems {
+							it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
+							rowModelItems[j] = it
+						}
+					}
+					ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+						ant.Paragraph(fmt.Sprintf("#%d localId", idx+1), ant.TextSecondary())
+						ant.TextInput(row.localID, ant.Placeholder(localPlaceholder), ant.OnChange(func() {
+							if actions.SetRoleMemberField != nil {
+								actions.SetRoleMemberField(idx, "localId", row.localID.Peek())
+							}
+						}))
+						ant.Paragraph("实例", ant.TextSecondary())
+						if len(instItems) == 0 {
+							ant.Paragraph("无可用实例", ant.TextWarning())
+						} else {
+							ant.SelectOf(row.agent, rowInstItems, ant.Placeholder("选择可用实例"), ant.OnChange(func() {
+								if actions.SetRoleMemberField != nil {
+									actions.SetRoleMemberField(idx, "agent", row.agent.Peek())
+								}
+							}))
+						}
+						ant.Paragraph("模型", ant.TextSecondary())
+						ant.SelectOf(row.model, rowModelItems, ant.Placeholder("跟随实例默认"), ant.OnChange(func() {
+							if actions.SetRoleMemberField != nil {
+								actions.SetRoleMemberField(idx, "model", row.model.Peek())
+							}
+						}))
+						ant.Button("移除", ant.Size(ant.Small), ant.Danger(), ant.Disabled((edit.Create || edit.Custom) && len(edit.Members) <= 1), ant.OnClick(func() {
+							if actions.RemoveRoleMember != nil {
+								actions.RemoveRoleMember(idx)
+							}
+						}))
+					})
+				}
+				if len(instItems) == 0 {
+					ant.Paragraph(m3RoleUnavailableInstancesText(v.DiscoveryInstances), ant.TextWarning())
+				}
 			}
 			if sigs.scope.Peek() != edit.Scope {
 				sigs.scope.Set(edit.Scope)
 			}
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
-				ant.Button("添加成员", ant.OnClick(func() {
-					if actions.AddRoleMember != nil {
-						actions.AddRoleMember()
-					}
-				}))
+				if !edit.BuiltinTemplate {
+					ant.Button("添加成员", ant.OnClick(func() {
+						if actions.AddRoleMember != nil {
+							actions.AddRoleMember()
+						}
+					}))
+				}
 				ant.Paragraph("保存范围", ant.TextSecondary())
 				if edit.Custom {
 					ant.Paragraph(m3RoleScopeText(edit.Scope)+"（不可更改）", ant.TextStrong())
@@ -534,7 +610,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				saveLabel := "保存成员"
 				if edit.Create {
 					saveLabel = "创建角色"
-				} else if edit.Custom {
+				} else if edit.Custom || edit.BuiltinTemplate {
 					saveLabel = "保存修改"
 				}
 				ant.Button(saveLabel, ant.Primary(), ant.OnClick(func() {

@@ -75,11 +75,29 @@ func p46TesterAppend(t *testing.T, tt *myui.Tester, bump func(), label, suffix s
 	bump()
 }
 
+// p46TesterCustomFirstProjection 把自定义 security 排在 RoleTemplates 首位供 Tester 点击定位，同时保留
+// 全部 3 个内置角色用于同页渲染/后续“编辑成员”回归。Round47 起内置行也出现同名“编辑角色”按钮，
+// 而 Tester.Click 命中首个匹配；本测目标是自定义路径，故把目标角色放首位（按钮生成顺序不变）。
+func p46TesterCustomFirstProjection(t *testing.T) Projection {
+	t.Helper()
+	proj := p46UIProjection(true)
+	security := p46UIFindRole(t, proj.RoleTemplates, "security")
+	ordered := make([]RoleTemplateSummary, 0, len(proj.RoleTemplates))
+	ordered = append(ordered, security)
+	for _, rt := range proj.RoleTemplates {
+		if rt.ID != "security" {
+			ordered = append(ordered, rt)
+		}
+	}
+	proj.RoleTemplates = ordered
+	return proj
+}
+
 // TestP46RoleCustomTesterEditAndDelete 用 MyGo Tester 在 1584×1067 真实尺寸完成：滚动点击“编辑角色”→
 // 表单追加名称/Prompt 文本并选 sandbox→点击“保存修改”发精确 update；随后点击“删除角色”只开确认区、
 // 点“取消”零命令清空；再次请求并点“确认删除”发精确 delete、清空待确认并让角色行/选项消失。
 func TestP46RoleCustomTesterEditAndDelete(t *testing.T) {
-	eng := newM3RoleEditDeleteFake(p46UIProjection(true))
+	eng := newM3RoleEditDeleteFake(p46TesterCustomFirstProjection(t))
 	c := NewM3Controller(eng)
 	rev := myui.NewSignal(0)
 	tt := myui.NewTester(func() {
@@ -231,7 +249,7 @@ func reflectFieldsEqual(a, b map[string]string) bool {
 // TestP46CustomRoleNarrowWindowActionsReachable 在 1024×768 下验证自定义角色行“编辑角色/删除角色”
 // 及删除确认区仍可滚动到达；本测不保存/删除，只确认入口与待确认可达、零命令。
 func TestP46CustomRoleNarrowWindowActionsReachable(t *testing.T) {
-	eng := newM3RoleEditDeleteFake(p46UIProjection(true))
+	eng := newM3RoleEditDeleteFake(p46TesterCustomFirstProjection(t))
 	c := NewM3Controller(eng)
 	rev := myui.NewSignal(0)
 	tt := myui.NewTester(func() {
