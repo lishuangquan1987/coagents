@@ -526,6 +526,8 @@ type M3Actions struct {
 	// 返回 true 仅表示命令被接受；成功后由下一次 View 的真实投影更新角色行。
 	OpenRoleEditor     func(roleID string)
 	CloseRoleEditor    func()
+	OpenNewRoleEditor  func()
+	SetRoleDraftField  func(field, value string)
 	AddRoleMember      func()
 	RemoveRoleMember   func(index int)
 	SetRoleMemberField func(index int, field, value string)
@@ -668,6 +670,12 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.OpenRoleEditor == nil {
 		in.OpenRoleEditor = func(id string) { _ = c.OpenRoleEditor(id) }
+	}
+	if in.OpenNewRoleEditor == nil {
+		in.OpenNewRoleEditor = func() { _ = c.OpenNewRoleEditor() }
+	}
+	if in.SetRoleDraftField == nil {
+		in.SetRoleDraftField = func(field, value string) { _ = c.SetRoleDraftField(field, value) }
 	}
 	if in.CloseRoleEditor == nil {
 		in.CloseRoleEditor = c.CloseRoleEditor
@@ -836,13 +844,6 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					})
 				})
 
-				// 角色团队配置卡：展示每角色真实成员/来源/可用实例；仅 MembersEditable=true 的 engine 后端显示
-				// 编辑/恢复入口。编辑为 controller 本地草稿，保存只组 set-role-members 局部命令，不改冻结会话。
-				ui.Dynamic(func() {
-					v := snapshot()
-					renderM3RoleTeams(v, actions, roleSigs)
-				})
-
 				// 中部：窄窗整页 page 模式时群聊让位给整页详情；宽窗为群聊 + 右侧 drawer。
 				ui.DynamicOn(func() string {
 					v := snapshot()
@@ -872,6 +873,16 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							}
 						})
 					})
+				})
+
+				// 角色团队配置卡：展示每角色真实成员/来源/可用实例；仅 MembersEditable=true 的 engine 后端显示
+				// 编辑/恢复入口。编辑为 controller 本地草稿，保存只组 set-role-members 局部命令，不改冻结会话。
+				// 放在群聊/卡片区之后而非规则选择器之后：完整角色团队（3 个模板 + 新建入口 + 每行编辑/恢复）
+				// 会在 1584×1067 首屏把待确认合并的“确认合并（需确认）”推到固定 footer 下，破坏既有首击可达；
+				// 与“本机 Agent CLI”总览同理，配置类长内容让位于当前会话/卡片，滚动区仍可随时滚到。
+				ui.Dynamic(func() {
+					v := snapshot()
+					renderM3RoleTeams(v, actions, roleSigs)
 				})
 
 				// 本机 Agent CLI 全局只读总览：复用发现投影，展示全部实例（含不可用）与真实扫描状态；

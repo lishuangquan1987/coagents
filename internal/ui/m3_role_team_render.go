@@ -182,12 +182,19 @@ type m3RoleMemberSignals struct {
 // m3RoleTeamSignals 是角色成员编辑区的输入信号集合：按草稿下标复用，由 View.RoleEdit 单向回填；
 // 与 cardSigs 同理，ui.Dynamic 重跑时不能丢失用户正在输入的自由文本与选择。
 type m3RoleTeamSignals struct {
-	rows  []*m3RoleMemberSignals
-	scope *ui.Signal[string]
+	rows    []*m3RoleMemberSignals
+	scope   *ui.Signal[string]
+	roleID  *ui.Signal[string]
+	name    *ui.Signal[string]
+	prompt  *ui.Signal[string]
+	sandbox *ui.Signal[string]
 }
 
 func newM3RoleTeamSignals() *m3RoleTeamSignals {
-	return &m3RoleTeamSignals{scope: ui.NewSignal("user")}
+	return &m3RoleTeamSignals{
+		scope: ui.NewSignal("user"), roleID: ui.NewSignal(""), name: ui.NewSignal(""),
+		prompt: ui.NewSignal(""), sandbox: ui.NewSignal("read-only"),
+	}
 }
 
 // retain 把行信号数量对齐到当前草稿成员数：成员少时丢弃尾部，多时补新信号；值每次渲染从草稿同步。
@@ -217,6 +224,18 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	ant.Card("角色团队（多成员 / 多实例）", func() {
 		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
 			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
+			if v.RoleCatalogEditable {
+				ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
+					if actions.OpenNewRoleEditor != nil {
+						actions.OpenNewRoleEditor()
+					}
+				}))
+			} else {
+				ant.Paragraph("当前后端只读（LocalEngine）：不显示“新建自定义角色”入口；仅 engine 后端支持创建角色模板与配置成员。", ant.TextSecondary())
+			}
+			if v.RoleEdit != nil && v.RoleEdit.Create {
+				renderM3RoleEditor(v, *v.RoleEdit, actions, sigs)
+			}
 			if len(v.RoleTemplates) == 0 {
 				ant.Paragraph("当前没有可展示的角色模板。", ant.TextSecondary())
 				return
@@ -271,7 +290,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 		} else if !rt.MembersEditable {
 			ant.Paragraph("当前角色只读展示成员（P7a 仅内置 analyst/coder/reviewer 在 engine 后端可配置成员；LocalEngine 不支持编辑），不提供可保存的编辑/恢复入口。", ant.TextSecondary())
 		}
-		if v.RoleEdit != nil && v.RoleEdit.RoleID == rt.ID {
+		if v.RoleEdit != nil && !v.RoleEdit.Create && v.RoleEdit.RoleID == rt.ID {
 			renderM3RoleEditor(v, *v.RoleEdit, actions, sigs)
 		}
 	})
@@ -283,12 +302,63 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	instItems := m3RoleInstanceOptions(v.DiscoveryInstances)
 	title := "编辑成员 · " + edit.RoleID
-	if edit.Name != "" && edit.Name != edit.RoleID {
+	if edit.Create {
+		title = "新建自定义角色"
+	} else if edit.Name != "" && edit.Name != edit.RoleID {
 		title = "编辑成员 · " + edit.Name + "（" + edit.RoleID + "）"
 	}
 	ant.Card(title, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
-			ant.Paragraph("只修改成员选择；保存时保留当前生效模板的 prompt/owns/sandbox/schema/approval 等其余字段。现有成员按原始 localId 显示。", ant.TextSecondary())
+			if edit.Create {
+				ant.Paragraph("创建新的自定义角色（名称/Prompt/Sandbox/成员）；保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run，仅影响下一次新建会话。本切片仅支持新建，已有自定义角色的编辑/删除后续提供。", ant.TextSecondary())
+				if sigs.roleID.Peek() != edit.RoleID {
+					sigs.roleID.Set(edit.RoleID)
+				}
+				if sigs.name.Peek() != edit.Name {
+					sigs.name.Set(edit.Name)
+				}
+				if sigs.prompt.Peek() != edit.Prompt {
+					sigs.prompt.Set(edit.Prompt)
+				}
+				if sigs.sandbox.Peek() != edit.Sandbox {
+					sigs.sandbox.Set(edit.Sandbox)
+				}
+				ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					ant.Paragraph("角色 ID", ant.TextSecondary())
+					ant.TextInput(sigs.roleID, ant.Placeholder("小写 ID，如 security"), ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("role", sigs.roleID.Peek())
+						}
+					}))
+					ant.Paragraph("名称", ant.TextSecondary())
+					ant.TextInput(sigs.name, ant.Placeholder("角色名称"), ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("name", sigs.name.Peek())
+						}
+					}))
+				})
+				ui.Column().Style(style.Gap(2), style.Width(style.Fill)).Children(func() {
+					ant.Paragraph("Prompt", ant.TextSecondary())
+					ant.TextArea(sigs.prompt, ant.TextAreaRows(4), ant.Placeholder("该角色的提示词（必填）"), ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("prompt", sigs.prompt.Peek())
+						}
+					}))
+				})
+				ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					ant.Paragraph("Sandbox", ant.TextSecondary())
+					ant.SelectOf(sigs.sandbox, []ant.SelectItem[string]{
+						{Label: "只读（read-only）", Value: "read-only"},
+						{Label: "可写（workspace-write）", Value: "workspace-write"},
+					}, ant.Placeholder("选择 sandbox"), ant.OnChange(func() {
+						if actions.SetRoleDraftField != nil {
+							actions.SetRoleDraftField("sandbox", sigs.sandbox.Peek())
+						}
+					}))
+				})
+			} else {
+				ant.Paragraph("只修改成员选择；保存时保留当前生效模板的 prompt/owns/sandbox/schema/approval 等其余字段。现有成员按原始 localId 显示。", ant.TextSecondary())
+			}
 			if len(edit.Members) == 0 {
 				ant.Paragraph("当前没有成员行：至少需要 1 个成员，空列表保存会被后端拒绝并保留草稿。", ant.TextWarning())
 			}
@@ -307,9 +377,26 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 					row.model.Set(member.Model)
 				}
 				modelItems := m3RoleModelOptions(v.DiscoveryInstances, member.AgentID, member.Model)
+				rowInstItems := instItems
+				rowModelItems := modelItems
+				localPlaceholder := "字母数字_-，最长 32"
+				if edit.Create {
+					// 创建表单允许新增多行；给每行选项加成员序号，既便于区分当前行，也让测试/无障碍标签唯一。
+					localPlaceholder = fmt.Sprintf("成员%d localId（字母数字_-，最长 32）", idx+1)
+					rowInstItems = make([]ant.SelectItem[string], len(instItems))
+					for j, it := range instItems {
+						it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
+						rowInstItems[j] = it
+					}
+					rowModelItems = make([]ant.SelectItem[string], len(modelItems))
+					for j, it := range modelItems {
+						it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
+						rowModelItems[j] = it
+					}
+				}
 				ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 					ant.Paragraph(fmt.Sprintf("#%d localId", idx+1), ant.TextSecondary())
-					ant.TextInput(row.localID, ant.Placeholder("字母数字_-，最长 32"), ant.OnChange(func() {
+					ant.TextInput(row.localID, ant.Placeholder(localPlaceholder), ant.OnChange(func() {
 						if actions.SetRoleMemberField != nil {
 							actions.SetRoleMemberField(idx, "localId", row.localID.Peek())
 						}
@@ -318,19 +405,19 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 					if len(instItems) == 0 {
 						ant.Paragraph("无可用实例", ant.TextWarning())
 					} else {
-						ant.SelectOf(row.agent, instItems, ant.Placeholder("选择可用实例"), ant.OnChange(func() {
+						ant.SelectOf(row.agent, rowInstItems, ant.Placeholder("选择可用实例"), ant.OnChange(func() {
 							if actions.SetRoleMemberField != nil {
 								actions.SetRoleMemberField(idx, "agent", row.agent.Peek())
 							}
 						}))
 					}
 					ant.Paragraph("模型", ant.TextSecondary())
-					ant.SelectOf(row.model, modelItems, ant.Placeholder("跟随实例默认"), ant.OnChange(func() {
+					ant.SelectOf(row.model, rowModelItems, ant.Placeholder("跟随实例默认"), ant.OnChange(func() {
 						if actions.SetRoleMemberField != nil {
 							actions.SetRoleMemberField(idx, "model", row.model.Peek())
 						}
 					}))
-					ant.Button("移除", ant.Size(ant.Small), ant.Danger(), ant.OnClick(func() {
+					ant.Button("移除", ant.Size(ant.Small), ant.Danger(), ant.Disabled(edit.Create && len(edit.Members) <= 1), ant.OnClick(func() {
 						if actions.RemoveRoleMember != nil {
 							actions.RemoveRoleMember(idx)
 						}
@@ -355,7 +442,11 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 						actions.SetRoleDraftScope(sigs.scope.Peek())
 					}
 				}))
-				ant.Button("保存成员", ant.Primary(), ant.OnClick(func() {
+				saveLabel := "保存成员"
+				if edit.Create {
+					saveLabel = "创建角色"
+				}
+				ant.Button(saveLabel, ant.Primary(), ant.OnClick(func() {
 					if actions.SaveRoleDraft != nil {
 						_ = actions.SaveRoleDraft()
 					}

@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"coagents/internal/agent"
 	"coagents/internal/agent/discovery"
@@ -27,6 +29,9 @@ const (
 	maxRoleMembers = 32
 
 	roleNoGlobalDirReason = "workbench: 未配置全局角色目录（globalDir），不能读写用户级角色模板；请设置全局目录或选择 scope=workspace"
+
+	maxCustomRoleNameRunes  = 200
+	maxCustomRolePromptSize = 64 * 1024
 )
 
 var (
@@ -38,6 +43,7 @@ var (
 	// 成员局部 id 比 roles.ValidateTemplate 更严（跨平台分支/路径安全）：仅 ASCII 字母数字、_、-，
 	// 首字符须为字母或数字，长度 1–32；保留用户输入的大小写，唯一性按大小写不敏感判断。
 	roleMemberLocalIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+	roleCustomIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 )
 
 // roleMemberInput 是 Fields["members"] 的单成员 JSON 形态。
@@ -84,29 +90,48 @@ func roleOverrideExists(path string) (bool, error) {
 	}
 }
 
+// knownWorkspaceDirs 返回当前已知的全部工作区目录：显式/曾打开列表、本地草稿 Dir 与 Engine 投影会话 Dir。
+// 锁序：先取 Engine 投影（内部取 Engine 锁），再短暂持 b.mu 复制本地事实，不持 b.mu 调 Projection，
+// 避免锁反转。清理空值、去重并排序，供 roleWorkspaceOpen 与跨工作区角色冲突检查共用。
+func (b *Backend) knownWorkspaceDirs() []string {
+	ep := b.eng.Projection()
+	b.mu.Lock()
+	raw := append([]string(nil), b.workspaces...)
+	for _, d := range b.drafts {
+		if d != nil {
+			raw = append(raw, d.Dir)
+		}
+	}
+	b.mu.Unlock()
+	for _, s := range ep.Sessions {
+		raw = append(raw, s.Dir)
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, p := range raw {
+		clean := cleanOptionalDir(p)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // roleWorkspaceOpen 判断 ws 是否属于当前已打开/已恢复的工作区：本地打开列表 b.workspaces、本地草稿
 // （含已关闭草稿）的 Dir、以及当前 Engine 投影中任何会话（重启后由 loadFromDisk 恢复）的 Dir。P7a 的
 // -backend engine 重启不传 WithWorkspaces，b.workspaces 为空但活动会话仍带着真实 Dir（M3 View.Workspace
 // 与 RoleTemplates 也从该 Dir 加载），必须接受它作为「已打开工作区」；任意未知/未登记路径仍拒绝。
-// 先在 b.mu 外取 Engine 投影（Projection() 内部会取 Engine 锁），再短暂锁 b.mu 读本地状态，避免锁序反转。
+// 共用 knownWorkspaceDirs 的锁序（先 Engine Projection 后短暂 b.mu），避免锁反转。
 func (b *Backend) roleWorkspaceOpen(ws string) bool {
-	ep := b.eng.Projection()
-	b.mu.Lock()
-	opened := indexPath(b.workspaces, ws) >= 0
-	if !opened {
-		for _, d := range b.drafts {
-			if d != nil && cleanOptionalDir(d.Dir) == ws {
-				opened = true
-				break
-			}
-		}
+	target := cleanOptionalDir(ws)
+	if target == "" {
+		return false
 	}
-	b.mu.Unlock()
-	if opened {
-		return true
-	}
-	for _, s := range ep.Sessions {
-		if cleanOptionalDir(s.Dir) == ws {
+	for _, known := range b.knownWorkspaceDirs() {
+		if known == target {
 			return true
 		}
 	}
@@ -411,6 +436,157 @@ func (b *Backend) restoreRoleDefault(cmd ui.Command) error {
 		if err := roles.RestoreDefault(b.globalDir, role); err != nil {
 			return fmt.Errorf("workbench: 恢复角色 %q 的用户级默认失败: %w", role, err)
 		}
+	}
+	b.invalidateRoleCatalog()
+	return nil
+}
+
+// roleIDTakenByAnyLayer 在发起创建前同时检查生效模板列表和磁盘两侧角色目录，按大小写不敏感
+// 比较 ID，避免覆盖内置/已有角色或在 user/workspace 两层制造同 ID 遮蔽。只读、无副作用。
+func (b *Backend) roleIDTakenByAnyLayer(all []roles.Template, role, ws, scope string) (bool, error) {
+	if builtinRoleIDs[role] {
+		return true, nil
+	}
+	for _, t := range all {
+		if strings.EqualFold(t.Decl.ID, role) {
+			return true, nil
+		}
+	}
+	dirs := make([]string, 0, 2)
+	if b.globalDir != "" {
+		dirs = append(dirs, filepath.Join(b.globalDir, "roles"))
+	}
+	workspaces := make([]string, 0, 2)
+	if ws != "" {
+		workspaces = append(workspaces, ws)
+	}
+	if scope == "user" {
+		// 用户级角色在所有工作区生效；只要任一已知工作区（包括仅由本地草稿或恢复会话知道的目录）
+		// 已有同 ID 工作区角色，创建后就会在该工作区制造遮蔽，因此一并检查（只读，不改其它工作区）。
+		seen := make(map[string]bool, len(workspaces)+1)
+		for _, existing := range workspaces {
+			seen[existing] = true
+		}
+		for _, other := range b.knownWorkspaceDirs() {
+			if other != "" && !seen[other] {
+				seen[other] = true
+				workspaces = append(workspaces, other)
+			}
+		}
+	}
+	for _, other := range workspaces {
+		dirs = append(dirs, filepath.Join(other, ".coagents", "roles"))
+	}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("workbench: 检查角色目录 %s 失败: %w", dir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".toml") {
+				continue
+			}
+			id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+			if strings.EqualFold(id, role) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// saveRoleTemplate 实现 create-only 的 save-role-template：只创建 enabled 自定义角色，
+// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 仅允许
+// role/workspace/scope/name/prompt/sandbox/members；其他字段一律拒绝，不能借命令写 approval/schema/owns/disabled。
+// 所有校验与同源预检都在落盘前完成；失败零副作用（不写文件/不调 Engine/不失效或污染缓存）。
+func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
+	allowed := map[string]bool{
+		"role": true, "workspace": true, "scope": true, "name": true,
+		"prompt": true, "sandbox": true, "members": true,
+	}
+	var unknown []string
+	for k := range cmd.Fields {
+		if !allowed[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("workbench: save-role-template 含未知字段 %q（仅允许 role/workspace/scope/name/prompt/sandbox/members）", strings.Join(unknown, ","))
+	}
+
+	role := strings.TrimSpace(cmd.Fields["role"])
+	if !roleCustomIDPattern.MatchString(role) {
+		return fmt.Errorf("workbench: 自定义角色 ID %q 非法（须为小写字母开头，仅小写字母、数字、_、-，最长 32 字符）", role)
+	}
+	if builtinRoleIDs[role] {
+		return fmt.Errorf("workbench: 角色 ID %q 为内置角色保留名，save-role-template 不能创建/覆盖内置角色", role)
+	}
+	scope := strings.TrimSpace(cmd.Fields["scope"])
+	if scope != "user" && scope != "workspace" {
+		return fmt.Errorf("workbench: 新建角色 scope 必须为 user 或 workspace，收到 %q", cmd.Fields["scope"])
+	}
+	ws, err := b.checkedRoleWorkspace(cmd.Fields["workspace"], scope == "workspace")
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(cmd.Fields["name"])
+	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxCustomRoleNameRunes {
+		return fmt.Errorf("workbench: 自定义角色名称必须为非空有效 UTF-8 文本且不超过 %d 个字符", maxCustomRoleNameRunes)
+	}
+	prompt := cmd.Fields["prompt"]
+	if strings.TrimSpace(prompt) == "" || !utf8.ValidString(prompt) || len(prompt) > maxCustomRolePromptSize {
+		return fmt.Errorf("workbench: 自定义角色 prompt 必须为非空有效 UTF-8 文本且不超过 %d 字节", maxCustomRolePromptSize)
+	}
+	sandbox := strings.TrimSpace(cmd.Fields["sandbox"])
+	switch sandbox {
+	case "read-only", "workspace-write":
+	default:
+		return fmt.Errorf("workbench: 自定义角色 sandbox 仅支持 read-only 或 workspace-write，收到 %q", cmd.Fields["sandbox"])
+	}
+	inputs, err := parseRoleMembers(cmd.Fields["members"])
+	if err != nil {
+		return err
+	}
+	if scope == "user" && b.globalDir == "" {
+		return errors.New(roleNoGlobalDirReason)
+	}
+
+	all, err := roles.LoadAll(b.globalDir, ws)
+	if err != nil {
+		return fmt.Errorf("workbench: 加载现有角色模板失败，拒绝创建 %q: %w", role, err)
+	}
+	taken, err := b.roleIDTakenByAnyLayer(all, role, ws, scope)
+	if err != nil {
+		return err
+	}
+	if taken {
+		return fmt.Errorf("workbench: 角色 ID %q 已被内置角色或在 user/workspace 任一作用域占用，拒绝重复创建/跨层遮蔽", role)
+	}
+
+	next := roles.Template{Decl: agent.RoleDecl{
+		ID: role, Name: name, Sandbox: sandbox, Approval: "never", Schema: "none", Prompt: prompt,
+	}}
+	decls, err := b.validateRoleMembersForSave(role, next, inputs)
+	if err != nil {
+		return err
+	}
+	next.Decl.Members = decls
+	preflightAll := append(append([]roles.Template(nil), all...), next)
+	if err := b.preflightRoleTemplate(preflightAll, next, role, ws); err != nil {
+		return fmt.Errorf("workbench: 新建自定义角色 %q 预检失败（未写入模板）: %w", role, err)
+	}
+
+	if scope == "workspace" {
+		err = roles.SaveWorkspaceOverride(ws, next)
+	} else {
+		err = roles.SaveOverride(b.globalDir, next)
+	}
+	if err != nil {
+		return fmt.Errorf("workbench: 创建自定义角色 %q 失败（scope=%s）: %w", role, scope, err)
 	}
 	b.invalidateRoleCatalog()
 	return nil

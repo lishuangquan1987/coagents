@@ -335,7 +335,8 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 
 // Submit 实现 ui.M1Engine，把 P2 已接线的命令映射到真实 Engine（submit-input/start → session.start/
 // session.continue，cancel → step.cancel）或本地控制面（open-workspace/new-session/set-default-role/
-// set-model/set-driver/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板
+// set-model/set-driver/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
+// save-role-template 仅创建新的自定义角色模板；
 // 文件（不发送 Engine 命令、不改冻结会话/旧 run，见 roles_config.go）；其余命令（retry/rework/
 // set-rules/update-rules/rescan/skip-scan/add-manual/install-bridge/未知/空 Kind）返回包装
 // ErrCommandNotWired 的错误且不改任何状态。
@@ -345,7 +346,8 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 func (b *Backend) Submit(cmd ui.Command) error {
 	switch cmd.Kind {
 	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver",
-		"close-draft", "submit-input", "start", "cancel", "set-role-members", "restore-role-default":
+		"close-draft", "submit-input", "start", "cancel", "set-role-members", "restore-role-default",
+		"save-role-template":
 	default:
 		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
 	}
@@ -368,6 +370,8 @@ func (b *Backend) Submit(cmd ui.Command) error {
 		return b.setRoleMembers(cmd)
 	case "restore-role-default":
 		return b.restoreRoleDefault(cmd)
+	case "save-role-template":
+		return b.saveRoleTemplate(cmd)
 	}
 	return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine", ErrCommandNotWired, cmd.Kind)
 }
@@ -406,12 +410,13 @@ func (b *Backend) Projection() ui.Projection {
 	}
 
 	p := ui.Projection{
-		Workspaces:       workspaces,
-		RecentWorkspaces: recent,
-		ActiveSessionID:  active,
-		Sessions:         make([]ui.SessionProjection, 0, len(ids)+len(drafts)),
-		Discovery:        cloneDiscovery(b.discovery),
-		Notice:           warning,
+		Workspaces:          workspaces,
+		RecentWorkspaces:    recent,
+		ActiveSessionID:     active,
+		Sessions:            make([]ui.SessionProjection, 0, len(ids)+len(drafts)),
+		Discovery:           cloneDiscovery(b.discovery),
+		RoleCatalogEditable: true,
+		Notice:              warning,
 	}
 	for _, id := range ids {
 		p.Sessions = append(p.Sessions, mapSession(id, ep.Sessions[id], ep.Runs))

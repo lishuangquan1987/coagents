@@ -14,10 +14,10 @@ const p7UIWorkspace = `E:\repo`
 
 // p7UIProjection 构造 M3 角色团队测试投影：3 个角色（builtin/user/workspace 三种来源，含真实成员摘要）
 // 与 5 个发现实例（2 available 支持模型覆盖、1 available 不支持覆盖、pending-driver、broken）。
-// editable 控制 MembersEditable：true 模拟 workbench.Backend（engine 后端），false 模拟 LocalEngine。
+// editable 控制 MembersEditable/RoleCatalogEditable：true 模拟 workbench.Backend（engine 后端），false 模拟 LocalEngine。
 func p7UIProjection(editable bool) Projection {
 	return Projection{
-		ActiveSessionID: "s1",
+		ActiveSessionID: "s1", RoleCatalogEditable: editable,
 		Sessions: []SessionProjection{
 			{ID: "s1", Dir: p7UIWorkspace, Frozen: true, DefaultRole: "analyst"},
 			{ID: "s2", Dir: `E:\repo2`, Frozen: false, DefaultRole: "analyst"},

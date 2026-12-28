@@ -135,13 +135,14 @@ type RoleTemplateSummary struct {
 
 // Projection 是 UI 唯一读取的业务事实快照，全部由 Engine 提供。
 type Projection struct {
-	Workspaces       []string
-	RecentWorkspaces []string
-	ActiveSessionID  string
-	Sessions         []SessionProjection
-	Discovery        DiscoveryProjection
-	RoleTemplates    []RoleTemplateSummary
-	Notice           string
+	Workspaces          []string
+	RecentWorkspaces    []string
+	ActiveSessionID     string
+	Sessions            []SessionProjection
+	Discovery           DiscoveryProjection
+	RoleTemplates       []RoleTemplateSummary
+	RoleCatalogEditable bool // 仅真实 engine Backend 为 true：可调用 save-role-template 创建自定义角色；LocalEngine 恒 false
+	Notice              string
 }
 
 // M1Engine 是 UI 依赖的唯一业务入口；Task 11 的真实 Engine 与本地 M1 适配层均实现它。
@@ -228,6 +229,7 @@ type View struct {
 	Draft                 SessionDraft
 	Discovery             DiscoveryView
 	RoleTemplates         []RoleTemplateSummary
+	RoleCatalogEditable   bool
 	RoleOptions           []string
 	RoleRepairHint        string
 	Notice                string
@@ -364,11 +366,12 @@ func (c *Controller) View() View {
 
 	activeID := resolveActiveID(p, c.selectedID, c.selectedSet)
 	v := View{
-		Workspaces:       append([]string(nil), p.Workspaces...),
-		RecentWorkspaces: append([]string(nil), p.RecentWorkspaces...),
-		ActiveSessionID:  activeID,
-		RoleTemplates:    cloneRoleTemplateSummaries(p.RoleTemplates),
-		Folded:           map[string]bool{},
+		Workspaces:          append([]string(nil), p.Workspaces...),
+		RecentWorkspaces:    append([]string(nil), p.RecentWorkspaces...),
+		ActiveSessionID:     activeID,
+		RoleTemplates:       cloneRoleTemplateSummaries(p.RoleTemplates),
+		RoleCatalogEditable: p.RoleCatalogEditable,
+		Folded:              map[string]bool{},
 	}
 	if v.Workspaces == nil {
 		v.Workspaces = []string{}

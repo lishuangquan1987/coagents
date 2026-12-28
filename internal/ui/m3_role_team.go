@@ -21,10 +21,12 @@ type RoleMemberDraft struct {
 type RoleEditView struct {
 	RoleID    string
 	Name      string
+	Prompt    string
 	Sandbox   string
 	Workspace string
 	Scope     string // "user" | "workspace"
 	Members   []RoleMemberDraft
+	Create    bool
 	Dirty     bool
 }
 
@@ -32,10 +34,12 @@ type RoleEditView struct {
 type roleEditDraft struct {
 	RoleID    string
 	Name      string
+	Prompt    string
 	Sandbox   string
 	Workspace string
 	Scope     string
 	Members   []RoleMemberDraft
+	Create    bool
 	Dirty     bool
 }
 
@@ -150,6 +154,28 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	return nil
 }
 
+// OpenNewRoleEditor 打开“新建自定义角色”的本地草稿（不持久化、不发命令、不写文件）。
+// 仅 RoleCatalogEditable=true 的 engine 后端允许；LocalEngine 明确记录只读原因且不建草稿。
+// 初始为 1 个成员空行（默认选首个 available 实例）、Sandbox=read-only、Scope=user，
+// 名称/ID/Prompt 待用户填写；保存由 save-role-template 后端校验后落盘。
+func (c *M3Controller) OpenNewRoleEditor() error {
+	m1v := c.m1.View()
+	if !m1v.RoleCatalogEditable {
+		return c.recordNotice(errors.New("当前后端不可新建自定义角色：仅 engine 后端可配置角色模板，LocalEngine 只读；未发送任何命令"))
+	}
+	instances := c.eng.Projection().Discovery.Instances
+	draft := &roleEditDraft{
+		Create: true, Workspace: roleTeamWorkspace(m1v), Scope: "user", Sandbox: "read-only",
+		Members: []RoleMemberDraft{{AgentID: firstAvailableInstanceID(instances)}},
+	}
+	c.m1.clearLocalNotice()
+	c.mu.Lock()
+	c.roleEdit = draft
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
+
 // CloseRoleEditor 丢弃本地成员草稿（不发送命令、不改投影）；失败保存留下的 M1 提示按 M1 既有语义在下一次成功命令/切会话时清除。
 func (c *M3Controller) CloseRoleEditor() {
 	c.mu.Lock()
@@ -182,6 +208,9 @@ func (c *M3Controller) RemoveRoleMember(index int) error {
 	}
 	if index < 0 || index >= len(c.roleEdit.Members) {
 		return c.roleEditNoticeLocked(fmt.Errorf("成员下标 %d 超出范围（当前 %d 个成员）", index, len(c.roleEdit.Members)))
+	}
+	if c.roleEdit.Create && len(c.roleEdit.Members) <= 1 {
+		return c.roleEditNoticeLocked(errors.New("新建自定义角色至少需要 1 个成员，不能移除最后一行"))
 	}
 	c.roleEdit.Members = append(c.roleEdit.Members[:index], c.roleEdit.Members[index+1:]...)
 	c.roleEdit.Dirty = true
@@ -236,10 +265,50 @@ func (c *M3Controller) SetRoleDraftScope(scope string) error {
 }
 
 // roleMemberWire 是发往 Backend set-role-members 的 Fields["members"] JSON 元素精确形态。
+// SetRoleDraftField 修改“新建自定义角色”草稿的 role/name/prompt/sandbox 字段；只改本地草稿，
+// 不校验/不持久化（由 save-role-template 后端同源校验决定能否保存）。内置成员编辑草稿不允许改这些字段。
+func (c *M3Controller) SetRoleDraftField(field, value string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.roleEdit == nil {
+		return c.roleEditNoticeLocked(errors.New("尚未打开角色编辑器，无法修改角色字段"))
+	}
+	if !c.roleEdit.Create {
+		return c.roleEditNoticeLocked(errors.New("当前为内置角色成员编辑草稿，仅支持修改成员与保存范围"))
+	}
+	switch field {
+	case "role", "roleID":
+		c.roleEdit.RoleID = value
+	case "name":
+		c.roleEdit.Name = value
+	case "prompt":
+		c.roleEdit.Prompt = value
+	case "sandbox":
+		c.roleEdit.Sandbox = value
+	default:
+		return c.roleEditNoticeLocked(fmt.Errorf("未知角色字段 %q（仅支持 role/name/prompt/sandbox）", field))
+	}
+	c.notice = ""
+	c.roleEdit.Dirty = true
+	return nil
+}
+
 type roleMemberWire struct {
 	LocalID string `json:"localId"`
 	Agent   string `json:"agent"`
 	Model   string `json:"model"`
+}
+
+func encodeRoleMemberWire(members []RoleMemberDraft) (string, error) {
+	wire := make([]roleMemberWire, 0, len(members))
+	for _, m := range members {
+		wire = append(wire, roleMemberWire{LocalID: m.LocalID, Agent: m.AgentID, Model: m.Model})
+	}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // SaveRoleDraft 把当前草稿组为一条精确的 ui.Command{Kind:"set-role-members", Fields:{role,workspace,scope,members}}
@@ -253,19 +322,44 @@ func (c *M3Controller) SaveRoleDraft() error {
 		c.mu.Unlock()
 		return c.recordNotice(errors.New("尚未打开角色成员编辑器，无法保存"))
 	}
-	draft := roleEditDraft{RoleID: d.RoleID, Name: d.Name, Sandbox: d.Sandbox, Workspace: d.Workspace, Scope: d.Scope, Dirty: d.Dirty}
+	draft := roleEditDraft{
+		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
+		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Dirty: d.Dirty,
+	}
 	draft.Members = append([]RoleMemberDraft(nil), d.Members...)
 	c.mu.Unlock()
+
+	if draft.Create {
+		if !m1v.RoleCatalogEditable {
+			return c.recordNotice(errors.New("当前后端不可新建自定义角色：仅 engine 后端可配置角色模板，LocalEngine 只读；未发送保存命令"))
+		}
+		raw, err := encodeRoleMemberWire(draft.Members)
+		if err != nil {
+			return c.recordNotice(fmt.Errorf("编码角色成员草稿失败: %w", err))
+		}
+		c.mu.Lock()
+		c.notice = ""
+		c.mu.Unlock()
+		cmd := Command{Kind: "save-role-template", Fields: map[string]string{
+			"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope,
+			"name": draft.Name, "prompt": draft.Prompt, "sandbox": draft.Sandbox, "members": raw,
+		}}
+		if err := c.m1.SendCommand(cmd); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		if c.roleEdit == d {
+			c.roleEdit = nil
+		}
+		c.mu.Unlock()
+		return nil
+	}
 
 	rt := findRoleTemplateSummary(m1v.RoleTemplates, draft.RoleID)
 	if rt == nil || !rt.MembersEditable {
 		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端且仅内置 analyst/coder/reviewer 可配置成员（LocalEngine 只读），未发送保存命令", draft.RoleID))
 	}
-	wire := make([]roleMemberWire, 0, len(draft.Members))
-	for _, m := range draft.Members {
-		wire = append(wire, roleMemberWire{LocalID: m.LocalID, Agent: m.AgentID, Model: m.Model})
-	}
-	raw, err := json.Marshal(wire)
+	raw, err := encodeRoleMemberWire(draft.Members)
 	if err != nil {
 		return c.recordNotice(fmt.Errorf("编码角色成员草稿失败: %w", err))
 	}
@@ -274,7 +368,7 @@ func (c *M3Controller) SaveRoleDraft() error {
 	c.notice = ""
 	c.mu.Unlock()
 	cmd := Command{Kind: "set-role-members", Fields: map[string]string{
-		"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope, "members": string(raw),
+		"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope, "members": raw,
 	}}
 	if err := c.m1.SendCommand(cmd); err != nil {
 		return err // 失败保留草稿；M1 已把真实错误写入 localNotice → View.Notice
@@ -330,8 +424,8 @@ func (c *M3Controller) roleEditViewLocked() *RoleEditView {
 		return nil
 	}
 	return &RoleEditView{
-		RoleID: d.RoleID, Name: d.Name, Sandbox: d.Sandbox,
+		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
 		Workspace: d.Workspace, Scope: d.Scope,
-		Members: append([]RoleMemberDraft(nil), d.Members...), Dirty: d.Dirty,
+		Members: append([]RoleMemberDraft(nil), d.Members...), Create: d.Create, Dirty: d.Dirty,
 	}
 }

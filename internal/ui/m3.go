@@ -82,13 +82,14 @@ type M3View struct {
 	// DiscoveryScanning/DiscoverySkipped/DiscoveryStatus/DiscoveryError 是发现层只读状态（值拷贝自投影），
 	// 仅用于“本机 Agent CLI”总览展示扫描中/跳过/错误等真实状态；不新增扫描或探测能力。
 	// RoleEdit 是 controller 本地的角色成员编辑草稿（不持久化、不改投影）；无草稿时为 nil。
-	RoleTemplates      []RoleTemplateSummary
-	DiscoveryInstances []DriverInstance
-	DiscoveryScanning  bool
-	DiscoverySkipped   bool
-	DiscoveryStatus    string
-	DiscoveryError     string
-	RoleEdit           *RoleEditView
+	RoleTemplates       []RoleTemplateSummary
+	RoleCatalogEditable bool // 仅 engine 后端可新建自定义角色；LocalEngine 为 false
+	DiscoveryInstances  []DriverInstance
+	DiscoveryScanning   bool
+	DiscoverySkipped    bool
+	DiscoveryStatus     string
+	DiscoveryError      string
+	RoleEdit            *RoleEditView
 }
 
 // M3Controller 协调 M1 会话命令、群聊展示状态（折叠/草稿/排队）与成员详情导航。
@@ -1415,38 +1416,39 @@ func (c *M3Controller) View() M3View {
 	members := buildMemberBadges(append(append([]Message(nil), localMsgs...), engineMsgs...))
 
 	v := M3View{
-		Width:              width,
-		Layout:             layout,
-		Bubbles:            bubbles,
-		Members:            members,
-		Cards:              cards,
-		CardConfirm:        confirmView,
-		CardSubmitting:     submittingView,
-		Sessions:           append([]SessionView(nil), m1v.Sessions...),
-		WorkspaceGroups:    m3BuildWorkspaceGroups(m1v.Workspaces, m1v.Sessions, m1v.Workspace),
-		DetailOpen:         c.detailOpen,
-		DetailPresentation: mode,
-		Detail:             c.nav,
-		DetailView:         BuildDetailView(c.detailLive, c.detailClaims),
-		DetailTitle:        c.nav.Page.Title,
-		DefaultRole:        m1v.Draft.Role,
-		RoleOptions:        append([]string(nil), m1v.RoleOptions...),
-		DefaultInstanceID:  m1v.Draft.DriverID,
-		CanEditSelectors:   !m1v.RoleSelectorsReadOnly,
-		DraftInput:         m1v.Draft.Input,
-		ChatRunID:          c.chatRunID,
-		ActiveSessionID:    m1v.ActiveSessionID,
-		Workspace:          m1v.Workspace,
-		Running:            running,
-		QueuedInputs:       append([]QueuedInput(nil), c.inbox.Queued...),
-		InputPlaceholder:   layout.InputPlaceholder,
-		RoleTemplates:      cloneRoleTemplateSummaries(m1v.RoleTemplates),
-		DiscoveryInstances: cloneDriverInstances(p.Discovery.Instances),
-		DiscoveryScanning:  p.Discovery.Scanning,
-		DiscoverySkipped:   p.Discovery.Skipped,
-		DiscoveryStatus:    p.Discovery.Status,
-		DiscoveryError:     p.Discovery.Error,
-		RoleEdit:           c.roleEditViewLocked(),
+		Width:               width,
+		Layout:              layout,
+		Bubbles:             bubbles,
+		Members:             members,
+		Cards:               cards,
+		CardConfirm:         confirmView,
+		CardSubmitting:      submittingView,
+		Sessions:            append([]SessionView(nil), m1v.Sessions...),
+		WorkspaceGroups:     m3BuildWorkspaceGroups(m1v.Workspaces, m1v.Sessions, m1v.Workspace),
+		DetailOpen:          c.detailOpen,
+		DetailPresentation:  mode,
+		Detail:              c.nav,
+		DetailView:          BuildDetailView(c.detailLive, c.detailClaims),
+		DetailTitle:         c.nav.Page.Title,
+		DefaultRole:         m1v.Draft.Role,
+		RoleOptions:         append([]string(nil), m1v.RoleOptions...),
+		DefaultInstanceID:   m1v.Draft.DriverID,
+		CanEditSelectors:    !m1v.RoleSelectorsReadOnly,
+		DraftInput:          m1v.Draft.Input,
+		ChatRunID:           c.chatRunID,
+		ActiveSessionID:     m1v.ActiveSessionID,
+		Workspace:           m1v.Workspace,
+		Running:             running,
+		QueuedInputs:        append([]QueuedInput(nil), c.inbox.Queued...),
+		InputPlaceholder:    layout.InputPlaceholder,
+		RoleTemplates:       cloneRoleTemplateSummaries(m1v.RoleTemplates),
+		RoleCatalogEditable: m1v.RoleCatalogEditable,
+		DiscoveryInstances:  cloneDriverInstances(p.Discovery.Instances),
+		DiscoveryScanning:   p.Discovery.Scanning,
+		DiscoverySkipped:    p.Discovery.Skipped,
+		DiscoveryStatus:     p.Discovery.Status,
+		DiscoveryError:      p.Discovery.Error,
+		RoleEdit:            c.roleEditViewLocked(),
 	}
 	if v.ChatRunID == "" {
 		v.ChatRunID = c.inbox.RunID
