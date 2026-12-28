@@ -424,6 +424,9 @@ func TestP7AutoReviewGatePassRegistersManualPendingAndMergeCard(t *testing.T) {
 	if pkg.PendingDigest == "" || pkg.ReviewMember != "reviewer.r1" || len(pkg.LastIssues) != 0 {
 		t.Fatalf("pending digest/review member/last issues mismatch: %+v", pkg)
 	}
+	if len(pkg.ReviewMembers) != 1 || pkg.ReviewMembers[0] != "reviewer.r1" {
+		t.Fatalf("single-shard GateApproved must expose its reviewer through ReviewMembers too: %v", pkg.ReviewMembers)
+	}
 	if pkg.AutoReview != true || pkg.CodeVersion != 1 || pkg.ReworkRounds != 0 || len(pkg.ReviewShards) != 1 || pkg.ReviewShards[0].RequiredAC[1] != "AC-2" {
 		t.Fatalf("auto review state mismatch: %+v", pkg)
 	}
@@ -447,6 +450,9 @@ func TestP7AutoReviewGatePassRegistersManualPendingAndMergeCard(t *testing.T) {
 	if !rc.Review.Gate.Known || !rc.Review.Gate.Complete || !rc.Review.Gate.Approved || len(rc.Review.Gate.Shards) != 1 ||
 		rc.Review.Gate.Shards[0].ShardID != "WP-1-sh1" || rc.Review.Gate.Shards[0].State != string(ShardSlotValid) {
 		t.Fatalf("review card gate progress must be real complete/approved for 1 shard: %+v", rc.Review.Gate)
+	}
+	if len(rc.Review.ReviewMembers) != 1 || rc.Review.ReviewMembers[0] != "reviewer.r1" || rc.Review.ReviewMember != "reviewer.r1" {
+		t.Fatalf("single-shard review card must propagate ReviewMembers and legacy ReviewMember: %+v", rc.Review)
 	}
 	mc, ok := cardByKind(cards, CardKindMerge)
 	if !ok || mc.Status != PkgPassed || mc.Merge == nil {

@@ -497,6 +497,10 @@ type PackageState struct {
 	ApprovedSHA  string         `json:"approvedSha,omitempty"`
 	MergeCommit  string         `json:"mergeCommit,omitempty"`
 	ReviewMember agent.MemberID `json:"reviewMember,omitempty"`
+	// ReviewMembers 是当前已批准候选（GateApproved）的全部审阅成员：按 ReviewShards 槽位顺序、去重。
+	// 与既有单值 ReviewMember（保留最后提交/汇总语义，供 legacy 回退）并行；非 gate 批准的 legacy/单审
+	// 或人工路径为空。新 HEAD/人工打回使旧候选失效、或旧 ApprovedSHA 被新候选清除时一并清空。
+	ReviewMembers []agent.MemberID `json:"reviewMembers,omitempty"`
 	// ReviewCandidateSHA 是经 gated review.submit 从写者 worktree HEAD 真实核验后钉住的候选提交；
 	// 无论该次 review 是 pass/fail/缺片都保留，供只读卡片与人工复核按精确候选绑定；重启后仍有效。
 	ReviewCandidateSHA string        `json:"reviewCandidateSha,omitempty"`

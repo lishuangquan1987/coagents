@@ -2359,14 +2359,15 @@ func reviewGateFingerprint(candidate, auditBase, ruleDigest string, specs []Revi
 }
 
 // invalidateReviewCandidateForNewHead 在自动打回真实产出并落盘新候选提交后调用：
-// 旧候选的已收分片/审阅结论不能继续代表当前 HEAD，因此清掉 ReviewCandidateSHA、旧 blocker
-// 与 ReviewPassed，并丢弃该包的最后一个内存 ReviewGate（Known 随之为 false）。
+// 旧候选的已收分片/审阅结论不能继续代表当前 HEAD，因此清掉 ReviewCandidateSHA、ReviewMembers、
+// 旧 blocker 与 ReviewPassed，并丢弃该包的最后一个内存 ReviewGate（Known 随之为 false）。
 // 不删除 ApprovedSHA/MergeCommit 等 durable 审计/对账字段，也不改包/轮次状态机。
 func (e *Engine) invalidateReviewCandidateForNewHead(st *RunState, pkg *PackageState) {
 	if pkg == nil {
 		return
 	}
 	pkg.ReviewCandidateSHA = ""
+	pkg.ReviewMembers = nil
 	pkg.LastIssues = nil
 	pkg.ReviewPassed = false
 	// 旧候选的待验收摘要不再代表新 HEAD：清掉 Engine pending 绑定，旧 pending 文件/动作不可再授权合并。
@@ -2376,6 +2377,27 @@ func (e *Engine) invalidateReviewCandidateForNewHead(st *RunState, pkg *PackageS
 	if e.reviewGates != nil {
 		delete(e.reviewGates, reviewGateKey(st.ID, pkg.ID))
 	}
+}
+
+// orderedReviewMembers 按闸门 fragments 的槽位顺序（Decision 按 ReviewShards 顺序产出）收集去重的
+// 非空审阅成员；GateApproved 用它写入 PackageState.ReviewMembers 多值契约。空/重复成员不写入。
+func orderedReviewMembers(fragments []ReviewFragment) []agent.MemberID {
+	if len(fragments) == 0 {
+		return nil
+	}
+	out := make([]agent.MemberID, 0, len(fragments))
+	seen := make(map[agent.MemberID]bool, len(fragments))
+	for _, f := range fragments {
+		if f.Member == "" || seen[f.Member] {
+			continue
+		}
+		seen[f.Member] = true
+		out = append(out, f.Member)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // resolveReviewShardSpecs 把持久化的分片配置解析为绑定当前候选/审计基点/规则摘要的实际槽位规格。
@@ -2547,6 +2569,7 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.ApprovedSHA = ""
 		pkg.ReviewPassed = false
 		pkg.ReviewMember = ""
+		pkg.ReviewMembers = nil
 	}
 	if pkg.PendingCandidateSHA != "" && pkg.PendingCandidateSHA != cand {
 		// 已切换到新候选（且旧批准候选未已合入 mission）：旧 pending 摘要不得再挂在新候选/旧卡上，旧 digest 自然失效；
@@ -2650,6 +2673,7 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 		pkg.PendingRework = nil
 		pkg.RetryableRework = false
 		pkg.ReviewMember = reviewer
+		pkg.ReviewMembers = orderedReviewMembers(fragments)
 		pkg.ApprovedSHA = cand
 		// 本次真实收齐且 pass：不得继续保留同候选更早失败轮次的 issues（例如曾 blocker 后重收齐）。
 		pkg.LastIssues = nil

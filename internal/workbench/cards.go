@@ -257,14 +257,15 @@ func questionCardFromEngine(c engine.Card, q engine.QuestionCardData) *ui.Questi
 // Gate.Known=false 时的空 Shards 也照原样返回，绝不补计数或改写 Complete/Approved 等矛盾值。
 func reviewCardViewFromEngine(r engine.ReviewCardData) *ui.ReviewCardView {
 	return &ui.ReviewCardView{
-		ArtifactSHA:  r.ArtifactSHA,
-		ReviewMember: r.ReviewMember,
-		RuleDigest:   r.RuleDigest,
-		Verdict:      r.Verdict,
-		Summary:      r.Summary,
-		Issues:       cloneCardSlice(r.Issues),
-		ReviewPassed: r.ReviewPassed,
-		Gate:         gateProgressViewFromEngine(r.Gate),
+		ArtifactSHA:   r.ArtifactSHA,
+		ReviewMember:  r.ReviewMember,
+		ReviewMembers: cloneCardStrings(r.ReviewMembers),
+		RuleDigest:    r.RuleDigest,
+		Verdict:       r.Verdict,
+		Summary:       r.Summary,
+		Issues:        cloneCardSlice(r.Issues),
+		ReviewPassed:  r.ReviewPassed,
+		Gate:          gateProgressViewFromEngine(r.Gate),
 	}
 }
 

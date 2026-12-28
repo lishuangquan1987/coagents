@@ -1555,8 +1555,21 @@ func TestAutoMergeRecoversNewCandidateAfterFailedMerge(t *testing.T) {
 		if loaded.ApprovedSHA != cand1 || loaded.Status != PkgNeedsHuman || loaded.MergeCommit != "" {
 			t.Fatalf("重启后应恢复旧 ApprovedSHA 与 needs-human: %+v", loaded)
 		}
+		if len(loaded.ReviewMembers) != 1 || loaded.ReviewMembers[0] != "reviewer.main" {
+			t.Fatalf("旧批准候选的 ReviewMembers 应随批准持久化: %v", loaded.ReviewMembers)
+		}
 		meta2 := autoTestMeta(t, env, e2, env.runID, "reviewer.main", cand2, []string{"AC-1"}, []string{"src/a.txt"})
-		res2 := autoSubmitAllShards(t, env, e2, env.runID, "WP-1", "reviewer.main", cand2, specs, meta2, "rev-fix-dirty-ok")
+		// 新候选仅收齐首个分片时仍不完全批准：此时旧 ApprovedSHA 绑定必须解除，旧的批准审阅成员
+		// 也不得继续挂在新候选上（ReviewMembers 只能由新的 GateApproved 重新写入）。
+		first := autoSubmitShardRaw(t, e2, env.runID, "WP-1", specs[0].ShardID, "reviewer.main", cand2, passReviewJSON(), meta2, "rev-fix-dirty-ok-1")
+		if first.Status == PkgPublished {
+			t.Fatalf("仅收齐 %s 时不得发布新候选: %+v", specs[0].ShardID, first)
+		}
+		cleared := pkgFromProj(e2.Projection(), env.runID, "WP-1")
+		if cleared.ApprovedSHA != "" || cleared.ReviewPassed || cleared.ReviewMember != "" || cleared.ReviewMembers != nil {
+			t.Fatalf("新候选首个分片必须清除旧批准绑定与 ReviewMembers: %+v", cleared)
+		}
+		res2 := autoSubmitShardRaw(t, e2, env.runID, "WP-1", specs[1].ShardID, "reviewer.main", cand2, passReviewJSON(), meta2, "rev-fix-dirty-ok-2")
 		if !res2.Accepted || res2.Status != PkgPublished {
 			t.Fatalf("重启后 cand2 重新收齐分片应自动发布: %+v", res2)
 		}
@@ -1564,6 +1577,9 @@ func TestAutoMergeRecoversNewCandidateAfterFailedMerge(t *testing.T) {
 		stRun := e2.Projection().Runs[env.runID]
 		if pkg2.Status != PkgPublished || pkg2.ApprovedSHA != cand2 || pkg2.MergeCommit == "" || pkg2.AutoBlockedReason != "" {
 			t.Fatalf("cand2 发布状态错误: %+v", pkg2)
+		}
+		if len(pkg2.ReviewMembers) != 1 || pkg2.ReviewMembers[0] != "reviewer.main" {
+			t.Fatalf("新候选 GateApproved 后应重新写入本次审阅成员: %v", pkg2.ReviewMembers)
 		}
 		if stRun.NeedsHuman || stRun.Reason != "" {
 			t.Fatalf("发布成功应清理本包引起的 run needs-human: %+v", stRun)

@@ -793,7 +793,9 @@ func m3ReviewCardLines(c CardView) []string {
 	if r.ArtifactSHA != "" {
 		lines = append(lines, "ArtifactSHA："+r.ArtifactSHA)
 	}
-	if r.ReviewMember != "" {
+	if len(r.ReviewMembers) > 0 {
+		lines = append(lines, "审阅成员："+strings.Join(r.ReviewMembers, "、"))
+	} else if r.ReviewMember != "" {
 		lines = append(lines, "审阅成员："+r.ReviewMember)
 	}
 	if r.RuleDigest != "" {

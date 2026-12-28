@@ -41,12 +41,13 @@ func fullEngineCard() engine.Card {
 			AnswerReason:     "answer-reason",
 		},
 		Review: &engine.ReviewCardData{
-			PackageID:    "pkg-review-inner",
-			ArtifactSHA:  "artifact-sha",
-			ReviewMember: "reviewer.alpha",
-			RuleDigest:   "rule-digest",
-			Verdict:      "fail",
-			Summary:      "review-summary",
+			PackageID:     "pkg-review-inner",
+			ArtifactSHA:   "artifact-sha",
+			ReviewMember:  "reviewer.alpha",
+			ReviewMembers: []string{"reviewer.alpha", "reviewer.beta"},
+			RuleDigest:    "rule-digest",
+			Verdict:       "fail",
+			Summary:       "review-summary",
 			Issues: []agent.Issue{
 				{ID: "ISS-1", Severity: "blocker", File: "a.go", Line: 42, AC: "AC-1", Title: "缺少校验", Detail: "详情", Suggestion: "建议"},
 				{ID: "ISS-2", Severity: "minor", File: "b.go", Line: 7, AC: "AC-2", Title: "命名", Detail: "", Suggestion: ""},
@@ -140,11 +141,12 @@ func wantFullCardView() ui.CardView {
 			AnswerStepID:     "step-answer",
 		},
 		Review: &ui.ReviewCardView{
-			ArtifactSHA:  "artifact-sha",
-			ReviewMember: "reviewer.alpha",
-			RuleDigest:   "rule-digest",
-			Verdict:      "fail",
-			Summary:      "review-summary",
+			ArtifactSHA:   "artifact-sha",
+			ReviewMember:  "reviewer.alpha",
+			ReviewMembers: []string{"reviewer.alpha", "reviewer.beta"},
+			RuleDigest:    "rule-digest",
+			Verdict:       "fail",
+			Summary:       "review-summary",
 			Issues: []agent.Issue{
 				{ID: "ISS-1", Severity: "blocker", File: "a.go", Line: 42, AC: "AC-1", Title: "缺少校验", Detail: "详情", Suggestion: "建议"},
 				{ID: "ISS-2", Severity: "minor", File: "b.go", Line: 7, AC: "AC-2", Title: "命名", Detail: "", Suggestion: ""},
@@ -234,6 +236,7 @@ func TestCardViewFromEngineMapsAllFields(t *testing.T) {
 		t.Fatalf("QuestionCard 扩展字段未逐字段映射: got=%+v src=%+v", got.Question, src.Question)
 	}
 	if got.Review.ArtifactSHA != src.Review.ArtifactSHA || got.Review.ReviewMember != src.Review.ReviewMember ||
+		!reflect.DeepEqual(got.Review.ReviewMembers, src.Review.ReviewMembers) ||
 		got.Review.RuleDigest != src.Review.RuleDigest || got.Review.Verdict != src.Review.Verdict ||
 		got.Review.Summary != src.Review.Summary || got.Review.ReviewPassed != src.Review.ReviewPassed {
 		t.Fatalf("ReviewCardView 字段未逐字段映射: got=%+v src=%+v", got.Review, src.Review)
@@ -294,7 +297,8 @@ func TestCardViewFromEnginePreservesNilAndEmptySlices(t *testing.T) {
 			Answers:   map[string]string{},
 		},
 		Review: &engine.ReviewCardData{
-			Issues: []agent.Issue{},
+			ReviewMembers: []string{},
+			Issues:        []agent.Issue{},
 			Gate: engine.GateProgress{
 				MissingShards: []string{},
 				FailedShards:  []string{},
@@ -306,7 +310,7 @@ func TestCardViewFromEnginePreservesNilAndEmptySlices(t *testing.T) {
 		Actions: []engine.CardAction{},
 	}
 	got := cardViewFromEngine(empty)
-	if got.Actions == nil || got.Review.Issues == nil || got.Review.Gate.MissingShards == nil ||
+	if got.Actions == nil || got.Review.ReviewMembers == nil || got.Review.Issues == nil || got.Review.Gate.MissingShards == nil ||
 		got.Review.Gate.FailedShards == nil || got.Review.Gate.HumanShards == nil || got.Review.Gate.Shards == nil ||
 		got.Abandon.UnknownScopes == nil {
 		t.Fatalf("非 nil 空切片必须保持非 nil: %+v", got)
@@ -338,7 +342,7 @@ func TestCardViewFromEnginePreservesNilAndEmptySlices(t *testing.T) {
 	nilCard := engine.Card{ID: "card-nil", Kind: engine.CardKindReview, Question: &engine.QuestionCardData{}, Review: &engine.ReviewCardData{}, Abandon: &engine.AbandonCardData{}}
 	nv := cardViewFromEngine(nilCard)
 	if nv.Actions != nil || nv.Question.Questions != nil || nv.Question.Answers != nil ||
-		nv.Review.Issues != nil || nv.Review.Gate.MissingShards != nil || nv.Review.Gate.FailedShards != nil ||
+		nv.Review.ReviewMembers != nil || nv.Review.Issues != nil || nv.Review.Gate.MissingShards != nil || nv.Review.Gate.FailedShards != nil ||
 		nv.Review.Gate.HumanShards != nil || nv.Review.Gate.Shards != nil || nv.Abandon.UnknownScopes != nil {
 		t.Fatalf("nil 切片/映射必须保持 nil: %+v", nv)
 	}
@@ -362,6 +366,7 @@ func TestCardViewFromEngineDeepCopiesReferences(t *testing.T) {
 	got.Question.Answers["新增"] = "篡改"
 	got.Actions[0].Label = "篡改动作"
 	got.Actions[0].DisabledReason = "篡改动作原因"
+	got.Review.ReviewMembers[0] = "篡改审阅成员"
 	got.Review.Issues[0].Title = "篡改 issue"
 	got.Review.Gate.MissingShards[0] = "篡改缺片"
 	got.Review.Gate.FailedShards[0] = "篡改失败片"
@@ -372,7 +377,7 @@ func TestCardViewFromEngineDeepCopiesReferences(t *testing.T) {
 	got.DraftAnswers = map[string]string{"Q-1": "篡改草稿"}
 
 	if got.Question.Questions[0].Options[0] != "篡改选项" || got.Question.Answers["Q-1"] != "篡改答案" ||
-		got.Actions[0].Label != "篡改动作" || got.Review.Issues[0].Title != "篡改 issue" ||
+		got.Actions[0].Label != "篡改动作" || got.Review.ReviewMembers[0] != "篡改审阅成员" || got.Review.Issues[0].Title != "篡改 issue" ||
 		got.Review.Gate.Shards[0].RequiredAC[0] != "篡改 AC" || got.Abandon.UnknownScopes[0] != "篡改未知写域" {
 		t.Fatal("篡改未落在返回的 CardView 上，深拷贝测试无效")
 	}

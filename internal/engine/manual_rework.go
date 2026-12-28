@@ -239,12 +239,14 @@ func clearManualReworkPendingBindings(pkg *PackageState) {
 
 // invalidateReviewCandidateForManualRework 在人工打回真正派发续改步骤时清掉旧候选的全部审阅/待验收绑定：
 // 旧 PendingCandidate 文件已在受理时标记 Invalidated；这里清 Engine Pending*、ReviewCandidateSHA、ReviewPassed、
-// ApprovedSHA、LastIssues 与内存 ReviewGate。续改完成走 finishStep default → PkgAwaitingReview，只由真实新审阅决定。
+// ApprovedSHA、LastIssues、ReviewMembers 与内存 ReviewGate。续改完成走 finishStep default → PkgAwaitingReview，
+// 只由真实新审阅决定。
 func (e *Engine) invalidateReviewCandidateForManualRework(st *RunState, pkg *PackageState) {
 	if pkg == nil {
 		return
 	}
 	pkg.ReviewCandidateSHA = ""
+	pkg.ReviewMembers = nil
 	pkg.LastIssues = nil
 	pkg.ReviewPassed = false
 	pkg.ApprovedSHA = ""

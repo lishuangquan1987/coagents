@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -2277,6 +2278,14 @@ func TestP7PlanDispatchReviewAllCreatesFullACShardPerReviewer(t *testing.T) {
 		t.Fatalf("reviewAll must create exactly two full-AC shards for two available reviewers: %+v", pkg)
 	}
 	wantMembers := []agent.MemberID{"reviewer.r1", "reviewer.r2"}
+	if !reflect.DeepEqual(pkg.ReviewMembers, wantMembers) || pkg.ReviewMember != "reviewer.r2" {
+		t.Fatalf("reviewAll gate pass must record every approving reviewer in ReviewMembers (shard order) while preserving last-shard ReviewMember: members=%v single=%q", pkg.ReviewMembers, pkg.ReviewMember)
+	}
+	rcard, rok := cardByKind(fx.e.Projection().Cards, CardKindReview)
+	if !rok || rcard.Review == nil || rcard.Review.ReviewMember != "reviewer.r2" ||
+		!reflect.DeepEqual(rcard.Review.ReviewMembers, []string{"reviewer.r1", "reviewer.r2"}) {
+		t.Fatalf("review card must expose all approving ReviewMembers while preserving single ReviewMember: %+v", rcard.Review)
+	}
 	for i, sh := range pkg.ReviewShards {
 		if sh.ShardID != fmt.Sprintf("WP-1-sh%d", i+1) || sh.Member != wantMembers[i] ||
 			sh.RoleID != "reviewer" || sh.Sandbox != agent.SandboxPolicy("read-only") || sh.AllowReassign {
@@ -2393,6 +2402,9 @@ func TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards(t *tes
 	if pkg == nil || pkg.ReworkRounds != 1 || pkg.CodeVersion != 2 || pkg.Status != PkgPassed ||
 		!pkg.ReviewPassed || pkg.PendingDigest == "" || pkg.ApprovedSHA == "" || pkg.ReviewCandidateSHA != pkg.ApprovedSHA {
 		t.Fatalf("reviewAll rework final package state mismatch: %+v", pkg)
+	}
+	if !reflect.DeepEqual(pkg.ReviewMembers, []agent.MemberID{"reviewer.r1", "reviewer.r2"}) || pkg.ReviewMember != "reviewer.r2" {
+		t.Fatalf("rework second-round pass must expose both approving reviewers in ReviewMembers and keep last-shard ReviewMember: members=%v single=%q", pkg.ReviewMembers, pkg.ReviewMember)
 	}
 	reworkSteps := p7cStepsOf(rr, "WP-1", StepKindRework)
 	if len(reworkSteps) != 1 || reworkSteps[0].Status != StepDone {

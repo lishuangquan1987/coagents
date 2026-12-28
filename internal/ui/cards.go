@@ -293,14 +293,15 @@ type CardView struct {
 // ReviewCardView 是审阅结论卡的只读字段：artifact/member/规则摘要、结论、问题列表与分片闸门进度。
 // Gate.Known=false 时只表示本进程无法得知当前分片收齐情况，绝不能据此展示 0/N 或已收齐。
 type ReviewCardView struct {
-	ArtifactSHA  string
-	ReviewMember string
-	RuleDigest   string
-	Verdict      string
-	Summary      string
-	Issues       []agent.Issue
-	ReviewPassed bool
-	Gate         GateProgressView
+	ArtifactSHA   string
+	ReviewMember  string
+	ReviewMembers []string
+	RuleDigest    string
+	Verdict       string
+	Summary       string
+	Issues        []agent.Issue
+	ReviewPassed  bool
+	Gate          GateProgressView
 }
 
 // GateProgressView 是 ReviewGate 分片收齐进度的只读投影。
@@ -436,6 +437,7 @@ func cloneQuestionCard(q QuestionCard) QuestionCard {
 
 func cloneReviewCardView(r ReviewCardView) ReviewCardView {
 	out := r
+	out.ReviewMembers = cloneSlice(r.ReviewMembers)
 	out.Issues = cloneSlice(r.Issues)
 	out.Gate = cloneGateProgressView(r.Gate)
 	return out

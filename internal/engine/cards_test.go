@@ -1434,8 +1434,9 @@ func TestCardsProjectionCloneDeepCopiesCards(t *testing.T) {
 				Answers:   map[string]string{"Q-1": "A"},
 			},
 			Review: &ReviewCardData{
-				PackageID: "WP-1",
-				Issues:    []agent.Issue{{ID: "I-1", Title: "问题", Severity: "blocker"}},
+				PackageID:     "WP-1",
+				ReviewMembers: []string{"reviewer.r1", "reviewer.r2"},
+				Issues:        []agent.Issue{{ID: "I-1", Title: "问题", Severity: "blocker"}},
 				Gate: GateProgress{
 					Known: true, MissingShards: []string{"sh-2"}, FailedShards: []string{"sh-3"}, HumanShards: []string{"sh-4"},
 					Shards: []ShardProgress{{ShardID: "sh-1", RequiredAC: []string{"AC-1", "AC-2"}, State: string(ShardSlotValid)}},
@@ -1452,6 +1453,7 @@ func TestCardsProjectionCloneDeepCopiesCards(t *testing.T) {
 	c.Cards[0].Question.Questions[0].Options[0] = "MUTATED"
 	c.Cards[0].Question.Answers["Q-1"] = "MUTATED"
 	c.Cards[0].Review.Issues[0].Title = "MUTATED"
+	c.Cards[0].Review.ReviewMembers[0] = "MUTATED"
 	c.Cards[0].Review.Gate.Shards[0].RequiredAC[0] = "MUTATED"
 	c.Cards[0].Review.Gate.MissingShards[0] = "MUTATED"
 	c.Cards[0].Review.Gate.FailedShards = append(c.Cards[0].Review.Gate.FailedShards, "MUTATED")
@@ -1470,6 +1472,7 @@ func TestCardsProjectionCloneDeepCopiesCards(t *testing.T) {
 	card := fresh.Cards[0]
 	if len(fresh.Cards) != 1 || card.Question.Questions[0].Text != "t" || card.Question.Questions[0].Options[0] != "A" ||
 		card.Question.Answers["Q-1"] != "A" || card.Review.Issues[0].Title != "问题" ||
+		len(card.Review.ReviewMembers) != 2 || card.Review.ReviewMembers[0] != "reviewer.r1" || card.Review.ReviewMembers[1] != "reviewer.r2" ||
 		card.Review.Gate.Shards[0].RequiredAC[0] != "AC-1" || card.Review.Gate.Shards[0].RequiredAC[1] != "AC-2" ||
 		card.Review.Gate.MissingShards[0] != "sh-2" || len(card.Review.Gate.FailedShards) != 1 || card.Review.Gate.FailedShards[0] != "sh-3" ||
 		card.Review.Gate.HumanShards[0] != "sh-4" || len(card.Actions) != 1 || card.Actions[0].Action != "answer" ||

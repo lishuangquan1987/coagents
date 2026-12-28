@@ -122,15 +122,16 @@ type QuestionCardData struct {
 
 // ReviewCardData 是审阅结果卡：durable 结论字段与（仅本进程已知时的）真实分片进度。
 type ReviewCardData struct {
-	PackageID    string        `json:"packageId"`
-	ArtifactSHA  string        `json:"artifactSha"`
-	ReviewMember string        `json:"reviewMember,omitempty"`
-	RuleDigest   string        `json:"ruleDigest,omitempty"`
-	Verdict      string        `json:"verdict"`
-	Summary      string        `json:"summary,omitempty"`
-	Issues       []agent.Issue `json:"issues,omitempty"`
-	ReviewPassed bool          `json:"reviewPassed"`
-	Gate         GateProgress  `json:"gate"`
+	PackageID     string        `json:"packageId"`
+	ArtifactSHA   string        `json:"artifactSha"`
+	ReviewMember  string        `json:"reviewMember,omitempty"`
+	ReviewMembers []string      `json:"reviewMembers,omitempty"`
+	RuleDigest    string        `json:"ruleDigest,omitempty"`
+	Verdict       string        `json:"verdict"`
+	Summary       string        `json:"summary,omitempty"`
+	Issues        []agent.Issue `json:"issues,omitempty"`
+	ReviewPassed  bool          `json:"reviewPassed"`
+	Gate          GateProgress  `json:"gate"`
 }
 
 // GateProgress 是 ReviewGate 的只读进度投影；Known=false 时不得给出 0/N 或「已收齐」的假象。
@@ -524,6 +525,13 @@ func buildReviewCard(st *RunState, sess *SessionState, pkg *PackageState, gate G
 	if sess != nil {
 		ruleDigest = sess.RulesDigest
 	}
+	var reviewMembers []string
+	if len(pkg.ReviewMembers) > 0 {
+		reviewMembers = make([]string, len(pkg.ReviewMembers))
+		for i, m := range pkg.ReviewMembers {
+			reviewMembers[i] = string(m)
+		}
+	}
 	card := Card{
 		ID:        "card-review-" + st.ID + "-" + pkg.ID + "-" + cardSHAKey(artifact),
 		Kind:      CardKindReview,
@@ -535,15 +543,16 @@ func buildReviewCard(st *RunState, sess *SessionState, pkg *PackageState, gate G
 		Title:     "审阅结果",
 		Summary:   summary,
 		Review: &ReviewCardData{
-			PackageID:    pkg.ID,
-			ArtifactSHA:  artifact,
-			ReviewMember: string(pkg.ReviewMember),
-			RuleDigest:   ruleDigest,
-			Verdict:      verdict,
-			Summary:      summary,
-			Issues:       reviewIssuesForCard(pkg, gate),
-			ReviewPassed: pkg.ReviewPassed,
-			Gate:         gate,
+			PackageID:     pkg.ID,
+			ArtifactSHA:   artifact,
+			ReviewMember:  string(pkg.ReviewMember),
+			ReviewMembers: reviewMembers,
+			RuleDigest:    ruleDigest,
+			Verdict:       verdict,
+			Summary:       summary,
+			Issues:        reviewIssuesForCard(pkg, gate),
+			ReviewPassed:  pkg.ReviewPassed,
+			Gate:          gate,
 		},
 	}
 	if !gate.Known {
