@@ -847,6 +847,14 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					})
 				})
 
+				// 本机 Agent CLI 全局只读总览：复用发现投影，展示全部实例（含不可用）与真实扫描状态；
+				// 无按钮、无新命令。放在群聊/卡片区之后、固定 footer 之前的右侧滚动区：若放在规则/角色团队前，
+				// 空态卡也会把首屏合并确认入口挤出可视区；放到末段既不改变既有卡片首击，也可随时滚到查看。
+				ui.Dynamic(func() {
+					v := snapshot()
+					renderM3CLIInventory(v)
+				})
+
 			})
 
 			// 底部输入框：只有提交成功才清空输入框，失败保留草稿。

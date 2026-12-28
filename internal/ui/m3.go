@@ -76,10 +76,17 @@ type M3View struct {
 	InputPlaceholder   string
 	MemberScopedEvents string // 详情面板当前过滤的成员/事件范围说明
 	// RoleTemplates 是当前活动工作区的角色模板摘要（含成员、sandbox、可编辑/覆盖标记），深拷贝自 M1 视图。
-	// DiscoveryInstances 是发现层全部实例（含不可用实例的真实状态/原因），供角色成员编辑器只列 available 选项。
+	// DiscoveryInstances 是发现层全部实例（含不可用实例的真实状态/原因）；“本机 Agent CLI”总览展示全部，
+	// 角色成员编辑器只列 available 选项。
+	// DiscoveryScanning/DiscoverySkipped/DiscoveryStatus/DiscoveryError 是发现层只读状态（值拷贝自投影），
+	// 仅用于“本机 Agent CLI”总览展示扫描中/跳过/错误等真实状态；不新增扫描或探测能力。
 	// RoleEdit 是 controller 本地的角色成员编辑草稿（不持久化、不改投影）；无草稿时为 nil。
 	RoleTemplates      []RoleTemplateSummary
 	DiscoveryInstances []DriverInstance
+	DiscoveryScanning  bool
+	DiscoverySkipped   bool
+	DiscoveryStatus    string
+	DiscoveryError     string
 	RoleEdit           *RoleEditView
 }
 
@@ -1405,6 +1412,10 @@ func (c *M3Controller) View() M3View {
 		InputPlaceholder:   layout.InputPlaceholder,
 		RoleTemplates:      cloneRoleTemplateSummaries(m1v.RoleTemplates),
 		DiscoveryInstances: cloneDriverInstances(p.Discovery.Instances),
+		DiscoveryScanning:  p.Discovery.Scanning,
+		DiscoverySkipped:   p.Discovery.Skipped,
+		DiscoveryStatus:    p.Discovery.Status,
+		DiscoveryError:     p.Discovery.Error,
 		RoleEdit:           c.roleEditViewLocked(),
 	}
 	if v.ChatRunID == "" {
