@@ -27,6 +27,7 @@ type draftSession struct {
 	DefaultRole string
 	Model       string
 	DriverID    string
+	WorkMerge   string // 草稿级合并模式：manual（默认）或 auto（显式 opt-in）
 	Closed      bool
 }
 
@@ -345,6 +346,7 @@ func (b *Backend) openWorkspace(cmd ui.Command) error {
 	}
 	b.addDraftLocked(&draftSession{
 		ID: b.nextDraftIDLocked(ep), Dir: path, DefaultRole: role, Model: cmd.Model, DriverID: cmd.DriverID,
+		WorkMerge: "manual",
 	})
 	b.lastWarning = ""
 	return nil
@@ -353,6 +355,7 @@ func (b *Backend) openWorkspace(cmd ui.Command) error {
 // newSession 在 cmd.Workspace、当前活动草稿/Engine 会话的 Dir 或首个 Workspaces 上创建新草稿；
 // role/model/driver 以 cmd 显式值为先，缺省继承活动会话的选择（已关闭草稿只继承 Dir，不继承其
 // 选择器，避免把关闭的写角色草稿带进新会话），再无则用该 dir 的首个启用角色。
+// 合并模式不继承：新草稿始终 manual，auto 必须每个会话显式 opt-in。
 // 无可用 dir 时返回包装 ui.ErrNoSession 的错误，不创建草稿。
 func (b *Backend) newSession(cmd ui.Command) error {
 	explicitDir := cleanOptionalDir(cmd.Workspace)
@@ -416,13 +419,15 @@ func (b *Backend) newSession(cmd ui.Command) error {
 	defer b.mu.Unlock()
 	b.addDraftLocked(&draftSession{
 		ID: b.nextDraftIDLocked(ep), Dir: dir, DefaultRole: role, Model: model, DriverID: driverID,
+		WorkMerge: "manual",
 	})
 	b.lastWarning = ""
 	return nil
 }
 
-// setDraftField 实现 set-default-role/set-model/set-driver：target 为 Engine 冻结会话时返回
+// setDraftField 实现 set-default-role/set-model/set-driver/set-work-merge：target 为 Engine 冻结会话时返回
 // ui.ErrFrozenSession；target 为未关闭草稿时只改本地草稿字段（不调 Engine）；未知/已关闭草稿报错。
+// set-work-merge 先经 normalizeWorkMerge 严格归一（空→manual，仅 auto|manual，非法值不改任何状态）。
 func (b *Backend) setDraftField(cmd ui.Command) error {
 	ep := b.eng.Projection()
 	target := b.resolveTarget(ep, cmd.SessionID)
@@ -448,6 +453,12 @@ func (b *Backend) setDraftField(cmd ui.Command) error {
 		d.Model = cmd.Model
 	case "set-driver":
 		d.DriverID = cmd.DriverID
+	case "set-work-merge":
+		workMerge, err := normalizeWorkMerge(cmd.WorkMerge)
+		if err != nil {
+			return fmt.Errorf("workbench: %w", err)
+		}
+		d.WorkMerge = workMerge
 	}
 	b.lastWarning = ""
 	return nil
@@ -775,7 +786,8 @@ func runHasInFlightWork(run engine.RunState) bool {
 //   - target 是 Engine 冻结会话：当前 run 有在飞/排队步骤时拒绝（运行中不排队/不续聊）；默认成员须只读；
 //     payload {UserInput:原文, Prompt:原文, MemberID:默认成员} 经 session.continue 发起新 run（不传写计划）；
 //   - target 是未关闭本地草稿：按 roles.LoadAll+roles.Freeze 构建 session.start（首条输入原文 + 首步；
-//     cmd.WorkMerge 为空默认 manual，显式 auto 才允许审阅通过后自动合并入 mission，非法值直接拒绝），
+//     cmd.WorkMerge 为空时取草稿合并模式（未显式设置则默认 manual；auto 只能经 set-work-merge 显式
+//     opt-in），显式非空时按归一值覆盖（兼容 CLI run -work auto 直传与旧 P2 调用；非法值直接拒绝），
 //     成功后才移除草稿并把 active 指向 Engine 返回的会话 ID；失败（含写角色拒绝）草稿保留可改。
 //     唯一例外是 session.start 返回错误但 Engine 实际已保留冻结 needs-human 会话（首条输入 feed 写失败
 //     的约定降级结果）：此时本地草稿已被真实 Engine 会话取代，reconcileStartFailure 移除被遮蔽的陈旧草稿
@@ -815,6 +827,13 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	}
 	if snap.Closed {
 		return fmt.Errorf("workbench: 草稿 %s 已关闭，不能提交输入；请新建工作会话", target)
+	}
+	if cmd.WorkMerge == "" {
+		// 空 WorkMerge 不再悄悄按 manual 启动：沿用草稿经 set-work-merge 显式选择的模式。
+		workMerge, err = normalizeWorkMerge(snap.WorkMerge)
+		if err != nil {
+			return fmt.Errorf("workbench: %w", err)
+		}
 	}
 	role := strings.TrimSpace(cmd.Role)
 	if role == "" {

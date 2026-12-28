@@ -497,6 +497,7 @@ type M3Actions struct {
 	SelectRole            func(role string)
 	SelectModel           func(model string)
 	SelectDriver          func(instanceID string)
+	SelectWorkMerge       func(mode string)
 	ToggleFold            func(messageID string)
 	OpenMember            func(memberID string)
 	OpenBubble            func(messageID string)
@@ -611,6 +612,9 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.SelectDriver == nil {
 		in.SelectDriver = func(id string) { _ = c.SelectDefaultDriver(id) }
+	}
+	if in.SelectWorkMerge == nil {
+		in.SelectWorkMerge = func(m string) { _ = c.SetDefaultWorkMerge(m) }
 	}
 	if in.ToggleFold == nil {
 		in.ToggleFold = c.ToggleFold
@@ -741,6 +745,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	roleSig := ui.NewSignal(initial.DefaultRole)
 	modelSig := ui.NewSignal(initial.Model)
 	instanceSig := ui.NewSignal(initial.DefaultInstanceID)
+	workMergeSig := ui.NewSignal(initial.WorkMerge)
 	promptSig := ui.NewSignal(initial.DraftInput)
 	filterSig := ui.NewSignal("all")
 	// 卡片输入信号在整棵控件树生命周期内复用（不是每次 snapshot 新建），避免 ui.Dynamic
@@ -819,6 +824,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					if instanceSig.Peek() != v.DefaultInstanceID {
 						instanceSig.Set(v.DefaultInstanceID)
 					}
+					if workMergeSig.Peek() != v.WorkMerge {
+						workMergeSig.Set(v.WorkMerge)
+					}
 					roleOpts := append([]string(nil), v.RoleOptions...)
 					if len(roleOpts) == 0 {
 						roleOpts = []string{v.DefaultRole}
@@ -858,6 +866,23 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 								ant.Paragraph("仅本会话默认角色首成员；不改模板/旧会话。", ant.TextSecondary())
 							}
 						})
+						if v.WorkMerge != "" {
+							ui.Row().Style(style.Gap(10), style.Wrap(true), style.Align(style.Center)).Children(func() {
+								ant.Paragraph("合并模式", ant.TextSecondary())
+								ant.SelectOf(workMergeSig, m3WorkMergeItems(v.WorkMerge), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+									if actions.SelectWorkMerge != nil {
+										actions.SelectWorkMerge(workMergeSig.Peek())
+									}
+								}))
+							})
+							ant.Paragraph(m3WorkMergeManualHelp, ant.TextSecondary())
+							ant.Paragraph(m3WorkMergeAutoHelp, ant.TextSecondary())
+							if !v.CanEditSelectors {
+								ant.Paragraph(m3WorkMergeFrozenHelp, ant.TextSecondary())
+							} else {
+								ant.Paragraph(m3WorkMergeScopeHelp, ant.TextSecondary())
+							}
+						}
 					})
 				})
 

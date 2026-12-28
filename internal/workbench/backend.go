@@ -8,7 +8,7 @@
 //   - M3SessionDetail：兼容 P1a 的成员范围详情（合成 stepID 路由标记，读取该成员全部 step 事件）。
 //
 // P2 起新增本地控制面与命令映射：
-//   - 本地草稿（open-workspace/new-session 创建，set-default-role/model/driver 仅在未冻结时可改，
+//   - 本地草稿（open-workspace/new-session 创建，set-default-role/model/driver/work-merge 仅在未冻结时可改，
 //     close-draft 标记关闭）只保存在 Backend 内存，不写入 Engine store/runs；首次有效输入才按
 //     roles.LoadAll+roles.Freeze 构建 FrozenRules 并调用 Engine session.start 冻结会话与首个 step；
 //   - 已冻结、空闲且默认成员为只读的会话可经 session.continue 续聊（运行中不排队/不续聊）；
@@ -335,7 +335,7 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 
 // Submit 实现 ui.M1Engine，把 P2 已接线的命令映射到真实 Engine（submit-input/start → session.start/
 // session.continue，cancel → step.cancel）或本地控制面（open-workspace/new-session/set-default-role/
-// set-model/set-driver/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
+// set-model/set-driver/set-work-merge/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
 // save-role-template 仅创建新的自定义角色模板（9 字段、可选 schema/owns、默认 none/[] 且创建恒启用），update-role-template 仅编辑
 // 既有自定义角色模板（可选 enabled 启停、schema/owns 高级字段；approval 固定不改），delete-role-template 仅删除既有自定义角色模板，
 // update-builtin-role-template 仅编辑内置角色的 Name/Prompt/启用停用；
@@ -347,11 +347,11 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 // Reason、写角色/运行中/空输入等本地拒绝），不伪装成功、不本地追加消息或伪造 Engine 事实。
 func (b *Backend) Submit(cmd ui.Command) error {
 	switch cmd.Kind {
-	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver",
+	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver", "set-work-merge",
 		"close-draft", "submit-input", "start", "cancel", "set-role-members", "restore-role-default",
 		"save-role-template", "update-role-template", "delete-role-template", "update-builtin-role-template":
 	default:
-		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
+		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/set-work-merge/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
 	}
 	b.submitMu.Lock()
 	defer b.submitMu.Unlock()
@@ -360,7 +360,7 @@ func (b *Backend) Submit(cmd ui.Command) error {
 		return b.openWorkspace(cmd)
 	case "new-session":
 		return b.newSession(cmd)
-	case "set-default-role", "set-model", "set-driver":
+	case "set-default-role", "set-model", "set-driver", "set-work-merge":
 		return b.setDraftField(cmd)
 	case "close-draft":
 		return b.closeDraft(cmd)
@@ -434,9 +434,13 @@ func (b *Backend) Projection() ui.Projection {
 			// 同 ID 的 Engine 会话已是权威事实（上次启动已生效但草稿未及清理），不重复展示草稿。
 			continue
 		}
+		workMerge := d.WorkMerge
+		if workMerge == "" {
+			workMerge = "manual"
+		}
 		p.Sessions = append(p.Sessions, ui.SessionProjection{
 			ID: d.ID, Dir: d.Dir, Frozen: false, DefaultRole: d.DefaultRole,
-			Model: d.Model, DriverID: d.DriverID, DefaultInstanceID: d.DriverID, Closed: d.Closed,
+			Model: d.Model, DriverID: d.DriverID, DefaultInstanceID: d.DriverID, WorkMerge: workMerge, Closed: d.Closed,
 		})
 	}
 
@@ -768,6 +772,7 @@ func mapSession(id string, sess engine.SessionState, runs map[string]engine.RunS
 		Model:             model,
 		DriverID:          driverID,
 		DefaultInstanceID: defaultInstanceID,
+		WorkMerge:         sess.Merge,
 		FrozenSummary:     frozenSummary(sess),
 		BackendSessID:     backendSessID,
 		Closed:            sess.Closed,

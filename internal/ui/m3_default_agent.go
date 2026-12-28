@@ -82,11 +82,11 @@ func m3DefaultAgentCurrentUnavailableText(instances []DriverInstance, current st
 	return fmt.Sprintf("当前默认实例 %s 不可用（%s%s），启动前请改选可用实例；不会自动换入口。", current, inst.Status, reason)
 }
 
-// m3SessionSelectorSignature 是“会话规则与选择器”动态区的重绘签名：显式覆盖角色、模型、默认实例
-// 与发现实例状态/模型目录变化都要重建控件，避免下拉值与真实投影脱节。
+// m3SessionSelectorSignature 是“会话规则与选择器”动态区的重绘签名：显式覆盖角色、合并模式、模型、
+// 默认实例与发现实例状态/模型目录变化都要重建控件，避免下拉值与真实投影脱节。
 func m3SessionSelectorSignature(v M3View) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%t|%s|%s|%s|%s|%s", v.ActiveSessionID, v.CanEditSelectors, v.DefaultRole, v.Model, v.DriverID, v.DefaultInstanceID, strings.Join(v.RoleOptions, "\x01"))
+	fmt.Fprintf(&b, "%s|%t|%s|%s|%s|%s|%s|%s", v.ActiveSessionID, v.CanEditSelectors, v.WorkMerge, v.DefaultRole, v.Model, v.DriverID, v.DefaultInstanceID, strings.Join(v.RoleOptions, "\x01"))
 	for _, inst := range v.DiscoveryInstances {
 		fmt.Fprintf(&b, "\x00%s|%s|%s|%s|%t", inst.ID, inst.Label, inst.Status, inst.StatusReason, inst.Caps.ModelOverride)
 		for _, m := range inst.Models {
