@@ -423,7 +423,7 @@ func (b *Backend) Projection() ui.Projection {
 		}
 		p.Sessions = append(p.Sessions, ui.SessionProjection{
 			ID: d.ID, Dir: d.Dir, Frozen: false, DefaultRole: d.DefaultRole,
-			Model: d.Model, DriverID: d.DriverID, Closed: d.Closed,
+			Model: d.Model, DriverID: d.DriverID, DefaultInstanceID: d.DriverID, Closed: d.Closed,
 		})
 	}
 
@@ -743,16 +743,21 @@ func activeSessionID(ep engine.Projection, sortedIDs []string) string {
 
 func mapSession(id string, sess engine.SessionState, runs map[string]engine.RunState) ui.SessionProjection {
 	model, driverID, backendSessID := defaultMemberFacts(sess)
+	defaultInstanceID := ""
+	if member := defaultMemberID(sess); member != "" {
+		defaultInstanceID = sess.Bindings[member].AgentID
+	}
 	out := ui.SessionProjection{
-		ID:            id,
-		Dir:           sess.Dir,
-		Frozen:        sess.Frozen,
-		DefaultRole:   sess.DefaultRole,
-		Model:         model,
-		DriverID:      driverID,
-		FrozenSummary: frozenSummary(sess),
-		BackendSessID: backendSessID,
-		Closed:        sess.Closed,
+		ID:                id,
+		Dir:               sess.Dir,
+		Frozen:            sess.Frozen,
+		DefaultRole:       sess.DefaultRole,
+		Model:             model,
+		DriverID:          driverID,
+		DefaultInstanceID: defaultInstanceID,
+		FrozenSummary:     frozenSummary(sess),
+		BackendSessID:     backendSessID,
+		Closed:            sess.Closed,
 	}
 	if run, ok := sessionRun(sess, runs); ok {
 		out.Run = mapRun(run)

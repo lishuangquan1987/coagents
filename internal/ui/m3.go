@@ -63,6 +63,7 @@ type M3View struct {
 	RoleOptions        []string
 	Model              string
 	DriverID           string
+	DefaultInstanceID  string // 默认角色首成员的当前实例：冻结为解析结果，草稿为显式选择（空=跟随默认）
 	DraftInput         string
 	Notice             string
 	StopBanner         string
@@ -704,6 +705,34 @@ func (c *M3Controller) SetDefaultModel(model string) error { return c.m1.SetDraf
 
 // SetDefaultDriver 修改未冻结会话的驱动实例并提交 M1Engine.Submit；冻结后拒绝。
 func (c *M3Controller) SetDefaultDriver(driverID string) error { return c.m1.SetDraftDriver(driverID) }
+
+// SelectDefaultDriver 是 M3“默认 agent（实例）”下拉的入口：只走未冻结草稿命令 set-driver，
+// 并在切到无法承载当前 draft Model 的实例时先把模型清为跟随默认（set-model ""）。
+// 清除失败则不切换实例；实例切换失败则尽力恢复原模型，失败时返回合并错误并在 Notice 展示。
+// 冻结会话、无活动草稿/会话由本方法先返回错误（无活动会话不再沿用 M1 drafts[""] 的本地写入边界），
+// 持久化失败由 M1/Engine 拒绝；均不发后续命令、不改本地草稿。
+func (c *M3Controller) SelectDefaultDriver(driverID string) error {
+	m1v := c.m1.View()
+	if m1v.ActiveSession == nil || m1v.ActiveSessionID == "" {
+		return c.recordNotice(ErrNoSession)
+	}
+	oldModel := m1v.Draft.Model
+	instances := c.eng.Projection().Discovery.Instances
+	if oldModel != "" && strings.TrimSpace(driverID) != "" && !roleModelSelectableOnInstance(instances, driverID, oldModel) {
+		if err := c.m1.SetDraftModel(""); err != nil {
+			return err
+		}
+		if err := c.m1.SetDraftDriver(driverID); err != nil {
+			if rerr := c.m1.SetDraftModel(oldModel); rerr != nil {
+				return c.m1.recordError(errors.Join(err, fmt.Errorf("恢复原会话模型 %q 失败: %w", oldModel, rerr)))
+			}
+			// 回滚命令成功会清掉 M1 本地提示；这里保留原始失败，避免用户误以为切换成功。
+			return c.m1.recordError(err)
+		}
+		return nil
+	}
+	return c.m1.SetDraftDriver(driverID)
+}
 
 // ToggleFold 切换某条消息的本地折叠状态（按消息 ID 记忆）。
 func (c *M3Controller) ToggleFold(messageID string) {
@@ -1402,6 +1431,7 @@ func (c *M3Controller) View() M3View {
 		DetailTitle:        c.nav.Page.Title,
 		DefaultRole:        m1v.Draft.Role,
 		RoleOptions:        append([]string(nil), m1v.RoleOptions...),
+		DefaultInstanceID:  m1v.Draft.DriverID,
 		CanEditSelectors:   !m1v.RoleSelectorsReadOnly,
 		DraftInput:         m1v.Draft.Input,
 		ChatRunID:          c.chatRunID,
@@ -1454,6 +1484,11 @@ func (c *M3Controller) View() M3View {
 			v.DefaultRole = s.DefaultRole
 			v.Model = s.Model
 			v.DriverID = s.DriverID
+			if s.DefaultInstanceID != "" {
+				v.DefaultInstanceID = s.DefaultInstanceID
+			} else {
+				v.DefaultInstanceID = s.DriverID
+			}
 			v.CanEditSelectors = false
 		}
 		r := s.Run

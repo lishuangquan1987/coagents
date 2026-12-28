@@ -516,6 +516,68 @@ func buildSessionBindings(frozen []agent.FrozenRole, defaultMember agent.MemberI
 	return out
 }
 
+// hasExplicitDefaultSelection 报告草稿是否有显式的默认成员实例/模型选择。
+// 空白串不算显式选择，保持既有“留空即继承”的草稿语义。
+func hasExplicitDefaultSelection(model, driverID string) bool {
+	return strings.TrimSpace(model) != "" || strings.TrimSpace(driverID) != ""
+}
+
+// applyExplicitDefaultSelection 把会话草稿的显式实例/模型写入默认角色首个启用成员的
+// FrozenRole 副本：它只用于本会话启动，不改模板文件或其它成员，也不提前修改冻结会话。
+// 规则：显式实例覆盖模板 AgentID；显式模型强制作为该成员 pick；只显式实例时该成员改 follow
+// 所选实例默认（不沿用模板里可能属于旧实例的 pick）；实例与模型均空时原样返回。
+func applyExplicitDefaultSelection(frozen []agent.FrozenRole, defaultMember agent.MemberID, model, driverID string) []agent.FrozenRole {
+	explicitModel := strings.TrimSpace(model) != ""
+	explicitDriver := strings.TrimSpace(driverID) != ""
+	if !explicitModel && !explicitDriver {
+		return frozen
+	}
+	out := append([]agent.FrozenRole(nil), frozen...)
+	for i := range out {
+		if out[i].Member != defaultMember {
+			continue
+		}
+		if explicitDriver {
+			out[i].AgentID = driverID
+		}
+		if explicitModel {
+			instanceID := ""
+			if explicitDriver {
+				instanceID = driverID
+			} else {
+				instanceID = firstNonEmpty(out[i].AgentID, out[i].Model.InstanceID)
+			}
+			out[i].Model = agent.ModelChoice{Mode: "pick", InstanceID: instanceID, Selected: model}
+		} else {
+			out[i].Model = agent.ModelChoice{Mode: "follow", InstanceID: driverID}
+		}
+		break
+	}
+	return out
+}
+
+// syncResolvedDefaultSelection 在 ResolveBindings 成功后把解析归一后的默认成员实例/模型回写到
+// 本会话 FrozenRole 副本，保证 FrozenRules、Bindings 与 Engine snapshot 对显式选择给出一致事实。
+// 只应在 hasExplicitDefaultSelection 为真时调用；无显式选择的既有模板语义保持不动。
+func syncResolvedDefaultSelection(frozen []agent.FrozenRole, bindings []agent.SessionBinding, defaultMember agent.MemberID) []agent.FrozenRole {
+	out := append([]agent.FrozenRole(nil), frozen...)
+	for _, b := range bindings {
+		if b.Member != defaultMember {
+			continue
+		}
+		for i := range out {
+			if out[i].Member != defaultMember {
+				continue
+			}
+			out[i].AgentID = b.AgentID
+			out[i].Model = b.ModelChoice
+			return out
+		}
+		break
+	}
+	return out
+}
+
 // sessionBindingsOf 把已冻结会话的权威成员绑定 map 还原为 driverboot.ValidateBindings 需要的切片，
 // 不修改会话、不重新解析 selector：Member/AgentID/Driver/ModelChoice 原样保留，ModelObserved 只带回
 // MemberBinding 真正保存过的 EntryVersion（实例版本；Source/SentID 未被 Engine 持久化，留空不猜），
@@ -566,6 +628,10 @@ func firstNonEmpty(values ...string) string {
 // 成员的实例绑定，再用解析结果同时写 FrozenRules.Binding 与 payload.Bindings（AgentID/Driver/
 // ModelChoice/ModelObserved.EntryVersion 由 driverboot 归一）；失败直接返回错误，尚未调用 Engine、
 // 不落盘、不移除草稿。未注入 boot 时保持 P2 原样。
+// 会话级默认实例：注入 DriverBoot 时，草稿显式 DriverID/Model 只覆盖默认角色首个启用成员
+// 的本次会话副本（applyExplicitDefaultSelection），ResolveBindings 校验后回写 FrozenRules.Roles；
+// 其它成员、模板文件与已冻结会话不变。两项均空时沿用上面的既有路径；boot==nil 的 legacy P2
+// 路径不启用覆盖，保持原语义。
 func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerge, text string) (engine.StartSessionPayload, agent.MemberID, error) {
 	if dir == "" {
 		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 工作区目录为空，无法创建会话")
@@ -608,6 +674,11 @@ func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerg
 		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 默认角色 %q（成员 %s，sandbox=%q）不是只读角色：写角色需工作包/受信写计划，P2 尚未接线，未创建/冻结会话（草稿保留）", defaultRole, defaultFrozen.Member, defaultFrozen.Sandbox)
 	}
 	member := defaultFrozen.Member
+	// boot==nil 是既有 P2/嵌入夹具路径，不启用会话级默认实例覆盖；生产 OpenEngineApp 恒注入 boot。
+	explicitSelection := b.boot != nil && hasExplicitDefaultSelection(model, driverID)
+	if explicitSelection {
+		frozen = applyExplicitDefaultSelection(frozen, member, model, driverID)
+	}
 	bindings := buildSessionBindings(frozen, member, dir, model, driverID)
 	if b.boot != nil {
 		// 预检在调用 Engine 之前完成：失败不创建会话/run、不落盘、不移除草稿；所有启用模板（含 coder/
@@ -617,6 +688,9 @@ func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerg
 			return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 会话 %s 的成员绑定预检失败（未创建会话，草稿保留）: %w", target, err)
 		}
 		bindings = resolved
+		if explicitSelection {
+			frozen = syncResolvedDefaultSelection(frozen, bindings, member)
+		}
 	}
 	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: workMerge}
 	plan := agent.ActionPlan{

@@ -496,6 +496,7 @@ type M3Actions struct {
 	SelectSession         func(sessionID string)
 	SelectRole            func(role string)
 	SelectModel           func(model string)
+	SelectDriver          func(instanceID string)
 	ToggleFold            func(messageID string)
 	OpenMember            func(memberID string)
 	OpenBubble            func(messageID string)
@@ -600,6 +601,9 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.SelectModel == nil {
 		in.SelectModel = func(m string) { _ = c.SetDefaultModel(m) }
+	}
+	if in.SelectDriver == nil {
+		in.SelectDriver = func(id string) { _ = c.SelectDefaultDriver(id) }
 	}
 	if in.ToggleFold == nil {
 		in.ToggleFold = c.ToggleFold
@@ -711,6 +715,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	repoSig := ui.NewSignal(initial.Workspace)
 	roleSig := ui.NewSignal(initial.DefaultRole)
 	modelSig := ui.NewSignal(initial.Model)
+	instanceSig := ui.NewSignal(initial.DefaultInstanceID)
 	promptSig := ui.NewSignal(initial.DraftInput)
 	filterSig := ui.NewSignal("all")
 	// 卡片输入信号在整棵控件树生命周期内复用（不是每次 snapshot 新建），避免 ui.Dynamic
@@ -777,7 +782,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 				// 会话规则选择器：未冻结可编辑并提交命令，冻结后只读。
 				ui.DynamicOn(func() string {
 					v := snapshot()
-					return fmt.Sprintf("%s|%t|%s|%s|%s", v.ActiveSessionID, v.CanEditSelectors, v.DefaultRole, v.Model, strings.Join(v.RoleOptions, ","))
+					return m3SessionSelectorSignature(v)
 				}, func(string) {
 					v := snapshot()
 					if roleSig.Peek() != v.DefaultRole {
@@ -785,6 +790,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					}
 					if modelSig.Peek() != v.Model {
 						modelSig.Set(v.Model)
+					}
+					if instanceSig.Peek() != v.DefaultInstanceID {
+						instanceSig.Set(v.DefaultInstanceID)
 					}
 					roleOpts := append([]string(nil), v.RoleOptions...)
 					if len(roleOpts) == 0 {
@@ -804,7 +812,26 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 									actions.SelectModel(modelSig.Peek())
 								}
 							}))
-							ant.Tag(modelLabel(v.DriverID), ant.TagCyan())
+							ant.Paragraph("默认 agent（实例）", ant.TextSecondary())
+							ant.SelectOf(instanceSig, m3DefaultAgentInstanceOptions(v.DiscoveryInstances, v.DefaultInstanceID),
+								ant.Placeholder(m3DefaultAgentFollowLabel),
+								ant.Disabled(!v.CanEditSelectors || v.ActiveSessionID == "" || !m3DefaultAgentHasAvailable(v.DiscoveryInstances)),
+								ant.OnChange(func() {
+									if actions.SelectDriver != nil {
+										actions.SelectDriver(instanceSig.Peek())
+									}
+								}))
+							if !v.CanEditSelectors {
+								ant.Paragraph("只读；仅本会话默认角色首成员，不改模板/旧会话。", ant.TextSecondary())
+							} else if v.ActiveSessionID == "" {
+								ant.Paragraph("尚未打开工作区/活动草稿，默认 agent 暂不可选；请先打开工作区。", ant.TextSecondary())
+							} else if !m3DefaultAgentHasAvailable(v.DiscoveryInstances) {
+								ant.Paragraph(m3DefaultAgentUnavailableText(v.DiscoveryInstances), ant.TextWarning())
+							} else if msg := m3DefaultAgentCurrentUnavailableText(v.DiscoveryInstances, v.DefaultInstanceID); msg != "" {
+								ant.Paragraph(msg, ant.TextWarning())
+							} else {
+								ant.Paragraph("仅本会话默认角色首成员；不改模板/旧会话。", ant.TextSecondary())
+							}
 						})
 					})
 				})

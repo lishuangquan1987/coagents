@@ -323,7 +323,10 @@ func (e *LocalEngine) Submit(cmd Command) error {
 			s.proj.Model = cmd.Model
 		case "set-driver":
 			s.proj.DriverID = cmd.DriverID
+			s.proj.DefaultInstanceID = cmd.DriverID
 		}
+		// 草稿选择器命令除更新本地会话外，同步只读投影供 M3 的选择器/状态立即刷新。
+		e.writeSessionToListLocked(s)
 		return nil
 	case "close-draft":
 		e.mu.Lock()
@@ -397,7 +400,7 @@ func (e *LocalEngine) createSessionLocked(dir, role, model, driverID string) str
 		role = e.defaultRoleLocked()
 	}
 	s := &localSession{proj: SessionProjection{
-		ID: id, Dir: dir, DefaultRole: role, Model: model, DriverID: driverID,
+		ID: id, Dir: dir, DefaultRole: role, Model: model, DriverID: driverID, DefaultInstanceID: driverID,
 	}}
 	e.sessions[id] = s
 	e.proj.Sessions = append(e.proj.Sessions, s.proj)

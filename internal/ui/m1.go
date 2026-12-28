@@ -67,16 +67,17 @@ type RunProjection struct {
 
 // SessionProjection 是 Engine 返回的工作会话只读投影。
 type SessionProjection struct {
-	ID            string
-	Dir           string
-	Frozen        bool
-	DefaultRole   string
-	Model         string
-	DriverID      string
-	FrozenSummary string
-	BackendSessID string
-	Closed        bool
-	Run           *RunProjection
+	ID                string
+	Dir               string
+	Frozen            bool
+	DefaultRole       string
+	Model             string
+	DriverID          string
+	DefaultInstanceID string // 冻结会话默认成员已解析的实例 ID；草稿为显式默认实例（可空）
+	FrozenSummary     string
+	BackendSessID     string
+	Closed            bool
+	Run               *RunProjection
 }
 
 // DriverInstance 是发现层或 Engine 投影中的一个驱动实例。
@@ -180,18 +181,19 @@ type RunView struct {
 
 // SessionView 是面向控件的工作会话投影。
 type SessionView struct {
-	ID              string
-	Dir             string
-	Frozen          bool
-	Closed          bool
-	DefaultRole     string
-	Model           string
-	DriverID        string
-	FrozenSummary   string
-	SelectorsLocked bool
-	RoleReadOnly    bool
-	BackendSessID   string
-	Run             RunView
+	ID                string
+	Dir               string
+	Frozen            bool
+	Closed            bool
+	DefaultRole       string
+	Model             string
+	DriverID          string
+	DefaultInstanceID string // 默认成员实例 ID：冻结会话为解析结果，草稿为本次显式选择（可空=跟随默认）
+	FrozenSummary     string
+	SelectorsLocked   bool
+	RoleReadOnly      bool
+	BackendSessID     string
+	Run               RunView
 }
 
 // DriverView 是面向控件的驱动实例投影，显式给出可用性与修复入口。
@@ -466,17 +468,18 @@ func cloneRoleTemplateSummaries(in []RoleTemplateSummary) []RoleTemplateSummary 
 
 func buildSessionView(s SessionProjection, drivers []DriverInstance, localCancel bool) SessionView {
 	sv := SessionView{
-		ID:              s.ID,
-		Dir:             s.Dir,
-		Frozen:          s.Frozen,
-		Closed:          s.Closed,
-		DefaultRole:     s.DefaultRole,
-		Model:           s.Model,
-		DriverID:        s.DriverID,
-		FrozenSummary:   s.FrozenSummary,
-		SelectorsLocked: s.Frozen,
-		RoleReadOnly:    s.Frozen,
-		BackendSessID:   s.BackendSessID,
+		ID:                s.ID,
+		Dir:               s.Dir,
+		Frozen:            s.Frozen,
+		Closed:            s.Closed,
+		DefaultRole:       s.DefaultRole,
+		Model:             s.Model,
+		DriverID:          s.DriverID,
+		DefaultInstanceID: s.DefaultInstanceID,
+		FrozenSummary:     s.FrozenSummary,
+		SelectorsLocked:   s.Frozen,
+		RoleReadOnly:      s.Frozen,
+		BackendSessID:     s.BackendSessID,
 	}
 	rv := RunView{ContinueLabel: "新运行（无可靠上下文续跑）"}
 	if s.Run == nil {
