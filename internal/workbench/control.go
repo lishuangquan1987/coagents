@@ -924,6 +924,62 @@ func (b *Backend) continueSession(ep engine.Projection, target string, sess engi
 	return nil
 }
 
+// finishRun 实现 finish-run：仅用户显式请求结束当前 run，先取 fresh Engine 投影严格校验——
+// SessionID 必须明确指定（拒绝猜测；M3 总会传）、Fields["runId"] 必须非空且该 run 存在并属于该会话、
+// 必须是 sessionRun 选中的当前 run（防旧 run/切 run 竞态）、且 runFinishBlockedReason 为空；
+// 任一不满足返回真实原因、零 Engine.Submit/零状态变化/不写 lastWarning。通过后编码
+// FinishRunPayload 并提交 Engine CmdFinishRun（run.finish）；成功只依赖 Engine 投影刷新与持久化，
+// 不本地伪造 Finished、不写盘、不调 Runner；Engine 侧拒绝（如竞态新步骤排队）原样保留原因。
+func (b *Backend) finishRun(cmd ui.Command) error {
+	ep := b.eng.Projection()
+	target := strings.TrimSpace(cmd.SessionID)
+	if target == "" {
+		return errors.New("workbench: finish-run 必须明确指定 SessionID，拒绝猜测会话")
+	}
+	runID := strings.TrimSpace(cmd.Fields["runId"])
+	if runID == "" {
+		return fmt.Errorf("workbench: finish-run 缺少 runId（会话 %s），未提交 run.finish", target)
+	}
+	sess, ok := ep.Sessions[target]
+	if !ok {
+		return fmt.Errorf("workbench: 会话 %s 不存在，不能结束运行", target)
+	}
+	run, ok := ep.Runs[runID]
+	if !ok {
+		return fmt.Errorf("workbench: run %s 不存在（会话 %s），不能结束", runID, target)
+	}
+	if run.SessionID != target {
+		return fmt.Errorf("workbench: run %s 不属于会话 %s（实际属于 %s），拒绝结束其它会话的运行", runID, target, run.SessionID)
+	}
+	current, ok := sessionRun(sess, ep.Runs)
+	currentID := ""
+	if ok {
+		currentID = current.ID
+	}
+	if !ok || currentID != runID {
+		currentDesc := currentID
+		if currentDesc == "" {
+			currentDesc = "无"
+		}
+		return fmt.Errorf("workbench: run %s 不是会话 %s 的当前 run（当前为 %s），当前 run 已变化，拒绝结束", runID, target, currentDesc)
+	}
+	if blocked := runFinishBlockedReason(run); blocked != "" {
+		return fmt.Errorf("workbench: run %s 当前不可结束：%s，未提交 run.finish", runID, blocked)
+	}
+	payload, err := json.Marshal(engine.FinishRunPayload{RunID: runID})
+	if err != nil {
+		return fmt.Errorf("workbench: 编码 finish-run payload 失败: %w", err)
+	}
+	res, err := b.submitEngineCommand(engine.Command{
+		ID:        wbCommandID(engine.CmdFinishRun, target, ep.Version, payload),
+		SessionID: target,
+		RunID:     runID,
+		Kind:      engine.CmdFinishRun,
+		Payload:   payload,
+	})
+	return b.finishCommand("finish-run", res, err)
+}
+
 // cancelRun 实现 cancel：Fields["runId"] 指定 run；缺省取活动会话当前 run；若显式给 SessionID 则校验
 // run 属于该会话。只从当前 Engine 投影收集该 run 里 queued/running/cancelling 的真实步骤（按 StepOrder
 // 稳定顺序）并逐个提交 step.cancel；无在飞步骤直接报错且不改状态；任一失败用 errors.Join 汇总，

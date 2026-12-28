@@ -600,6 +600,35 @@ func pendingQuestionCount(run engine.RunState) int {
 	return n
 }
 
+// runFinishBlockedReason 是显式 finish-run（M3“完成本次运行”）的资格判定，只读、无副作用；返回空
+// 表示当前 run 可由用户显式请求结束，否则按固定顺序返回真实中文阻断原因（不改 CLI wait 循环）。
+// 口径与 Engine cmdFinishRun 的在飞步骤门禁一致，并保守阻断 pending questions / awaiting-merge /
+// 人工打回 / 取消未收口等尚未交付完成的 run；CanFinish 仅由此 helper 决定，绝不自动提交 run.finish。
+func runFinishBlockedReason(run engine.RunState) string {
+	if run.Finished || run.State == "finished" {
+		return "本次运行已完成（finished），不能重复结束"
+	}
+	if run.NeedsHuman || run.State == "needs-human" {
+		return "本次运行处于 needs-human（等待人工处理），不能结束"
+	}
+	if runHasInFlightSteps(run) {
+		return "仍有排队、运行中或取消中的步骤（queued/running/cancelling），不能结束本次运行"
+	}
+	if pendingQuestionCount(run) > 0 {
+		return "仍有待回答的问题（pending questions），暂不能结束本次运行"
+	}
+	if runAwaitsPackageMerge(run) {
+		return "仍有未发布的工作包待合并或验收（awaiting-merge），暂不能结束本次运行"
+	}
+	if run.PendingManualRework != nil {
+		return "仍有人工打回或续改待办（PendingManualRework），暂不能结束本次运行"
+	}
+	if st := runStatus(run); st == "cancelling" || st == "cancelled" {
+		return "当前运行取消尚未收口或已取消（" + st + "），不能结束本次运行"
+	}
+	return ""
+}
+
 // lastDoneFinal 按 StepOrder 取最后一个 Status==done 且 Final 非空步骤的 Final 原文；不合成、不裁剪。
 func lastDoneFinal(run engine.RunState) string {
 	final := ""

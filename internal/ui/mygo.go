@@ -964,6 +964,28 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							actions.SetDraftInput(promptSig.Peek())
 						}
 					}))
+					// 禁用原因放在按钮行上方：长原因可占满 footer 宽度并向上扩展，按钮行始终贴底；避免
+					// 1024×768 下多条多行原因把按钮行撑高后“发送/取消运行/完成本次运行”离底超过阈值。
+					ui.Dynamic(func() {
+						v := snapshot()
+						btn, ok := detailActionButton(v.Buttons, DetailActionCancel)
+						disabled := !ok || btn.Disabled
+						reason := btn.Reason
+						if !ok {
+							reason = "当前没有正在运行的任务，未发送取消"
+						}
+						if disabled && reason != "" {
+							ant.Paragraph("取消运行禁用："+reason, ant.TextSecondary())
+						}
+					})
+					ui.Dynamic(func() {
+						v := snapshot()
+						btn, ok := detailActionButton(v.Buttons, DetailActionFinish)
+						if !ok || !btn.Disabled || btn.Reason == "" {
+							return
+						}
+						ant.Paragraph("完成本次运行禁用："+btn.Reason, ant.TextSecondary())
+					})
 					ui.Row().Style(style.Gap(8)).Children(func() {
 						ant.Button("发送", ant.Primary(), ant.OnClick(func() {
 							text := promptSig.Peek()
@@ -982,10 +1004,6 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							v := snapshot()
 							btn, ok := detailActionButton(v.Buttons, DetailActionCancel)
 							disabled := !ok || btn.Disabled
-							reason := btn.Reason
-							if !ok {
-								reason = "当前没有正在运行的任务，未发送取消"
-							}
 							ant.Button("取消运行", ant.Danger(), ant.Disabled(disabled), ant.OnClick(func() {
 								if actions.RunAction != nil {
 									actions.RunAction(DetailActionCancel)
@@ -993,9 +1011,18 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 									actions.Cancel()
 								}
 							}))
-							if disabled && reason != "" {
-								ant.Paragraph("取消运行禁用："+reason, ant.TextSecondary())
+						})
+						ui.Dynamic(func() {
+							v := snapshot()
+							btn, ok := detailActionButton(v.Buttons, DetailActionFinish)
+							if !ok {
+								return
 							}
+							ant.Button("完成本次运行", ant.Disabled(btn.Disabled), ant.OnClick(func() {
+								if actions.RunAction != nil {
+									actions.RunAction(DetailActionFinish)
+								}
+							}))
 						})
 					})
 				})

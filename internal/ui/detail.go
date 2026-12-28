@@ -14,6 +14,7 @@ const (
 	DetailActionCancel     = "cancel"
 	DetailActionRetry      = "retry"
 	DetailActionRework     = "rework"
+	DetailActionFinish     = "finish"
 )
 
 // DetailLiveState 是引擎当前下发的目标成员/step 实时状态与停止事实投影。

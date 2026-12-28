@@ -12,8 +12,8 @@
 //     close-draft 标记关闭）只保存在 Backend 内存，不写入 Engine store/runs；首次有效输入才按
 //     roles.LoadAll+roles.Freeze 构建 FrozenRules 并调用 Engine session.start 冻结会话与首个 step；
 //   - 已冻结、空闲且默认成员为只读的会话可经 session.continue 续聊（运行中不排队/不续聊）；
-//   - cancel 把 run 内 queued/running/cancelling 步骤逐个映射为 step.cancel；其余写命令仍未接线，
-//     返回 ErrCommandNotWired；
+//   - cancel 把 run 内 queued/running/cancelling 步骤逐个映射为 step.cancel；finish-run 对当前可结束
+//     的 run 显式校验后提交 run.finish；其余写命令仍未接线，返回 ErrCommandNotWired；
 //   - RoleTemplates 来自 roles.LoadAll(globalDir, dir) 的真实磁盘加载（按 dir + 目录签名缓存）。
 //
 // P3c 起，注入 WithDriverBoot 时首条输入前由 driverboot.ResolveBindings 解析/校验全部启用成员的
@@ -334,8 +334,8 @@ func New(eng *engine.Engine, storeRoot string, opts ...Option) (*Backend, error)
 func (b *Backend) Engine() *engine.Engine { return b.eng }
 
 // Submit 实现 ui.M1Engine，把 P2 已接线的命令映射到真实 Engine（submit-input/start → session.start/
-// session.continue，cancel → step.cancel）或本地控制面（open-workspace/new-session/set-default-role/
-// set-model/set-driver/set-work-merge/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
+// session.continue，cancel → step.cancel，finish-run → run.finish）或本地控制面（open-workspace/new-session/
+// set-default-role/set-model/set-driver/set-work-merge/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
 // save-role-template 仅创建新的自定义角色模板（9 字段、可选 schema/owns、默认 none/[] 且创建恒启用），update-role-template 仅编辑
 // 既有自定义角色模板（可选 enabled 启停、schema/owns 高级字段；approval 固定不改），delete-role-template 仅删除既有自定义角色模板，
 // update-builtin-role-template 仅编辑内置角色的 Name/Prompt/启用停用；
@@ -348,10 +348,10 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 func (b *Backend) Submit(cmd ui.Command) error {
 	switch cmd.Kind {
 	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver", "set-work-merge",
-		"close-draft", "submit-input", "start", "cancel", "set-role-members", "restore-role-default",
+		"close-draft", "submit-input", "start", "cancel", "finish-run", "set-role-members", "restore-role-default",
 		"save-role-template", "update-role-template", "delete-role-template", "update-builtin-role-template":
 	default:
-		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/set-work-merge/close-draft/submit-input/start/cancel）", ErrCommandNotWired, cmd.Kind)
+		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/set-work-merge/close-draft/submit-input/start/cancel/finish-run）", ErrCommandNotWired, cmd.Kind)
 	}
 	b.submitMu.Lock()
 	defer b.submitMu.Unlock()
@@ -368,6 +368,8 @@ func (b *Backend) Submit(cmd ui.Command) error {
 		return b.submitInput(cmd)
 	case "cancel":
 		return b.cancelRun(cmd)
+	case "finish-run":
+		return b.finishRun(cmd)
 	case "set-role-members":
 		return b.setRoleMembers(cmd)
 	case "restore-role-default":
@@ -807,11 +809,15 @@ func sessionRun(sess engine.SessionState, runs map[string]engine.RunState) (engi
 //   - ExitCode/HasExitCode 零值：RunState 不记录统一退出码；
 //   - Model/Driver 留空：一个 run 可含多个成员/模型，不猜单值；SessionProjection 上已映射默认成员事实。
 //   - Err 取 run.Reason（真实引擎原因，空则空）。
+//   - CanFinish/FinishReason 由 runFinishBlockedReason 从真实 run 事实判定（仅 engine 后端填，LocalEngine 零值）。
 func mapRun(run engine.RunState) *ui.RunProjection {
+	blocked := runFinishBlockedReason(run)
 	return &ui.RunProjection{
-		RunID:  run.ID,
-		Status: runStatus(run),
-		Err:    run.Reason,
+		RunID:        run.ID,
+		Status:       runStatus(run),
+		Err:          run.Reason,
+		CanFinish:    blocked == "",
+		FinishReason: blocked,
 	}
 }
 

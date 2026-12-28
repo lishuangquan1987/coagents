@@ -885,8 +885,11 @@ func (c *M3Controller) RunAction(actionID string) error {
 	v := c.View()
 	btn, ok := detailActionButton(v.Buttons, actionID)
 	if !ok {
-		if actionID == DetailActionCancel {
+		switch actionID {
+		case DetailActionCancel:
 			return c.recordNotice(errors.New("当前没有正在运行的任务，未发送取消"))
+		case DetailActionFinish:
+			return c.recordNotice(errors.New("当前没有可结束的运行或引擎不提供完成能力，未发送完成命令"))
 		}
 		return c.recordNotice(fmt.Errorf("未知的运行页动作 %q", actionID))
 	}
@@ -896,6 +899,8 @@ func (c *M3Controller) RunAction(actionID string) error {
 	switch btn.ID {
 	case DetailActionCancel:
 		return c.cancelActiveRun(v)
+	case DetailActionFinish:
+		return c.finishActiveRun(v)
 	case DetailActionRetry, DetailActionRework:
 		return c.recordNotice(fmt.Errorf("当前引擎未提供可用的运行级%s能力，未发送命令", btn.Label))
 	default:
@@ -990,6 +995,52 @@ func (c *M3Controller) cancelActiveRun(v M3View) error {
 		return c.recordNotice(fmt.Errorf("run %s 当前状态为 %s（非运行中），未发送取消", runID, sess.Run.Status))
 	}
 	if err := c.m1.SendCommand(Command{Kind: "cancel", SessionID: sid, Fields: map[string]string{"runId": runID}}); err != nil {
+		return c.recordNotice(err)
+	}
+	c.recordNotice(nil)
+	return nil
+}
+
+// finishActiveRun 显式请求结束当前 run：重读最新投影与当前活动会话，校验旧 View 的 run 未变化、
+// 当前会话仍是 v.ActiveSessionID、当前 run 仍存在且 CanFinish；任一变化只记 Notice、零命令。
+// 通过后经 M1 发精确 finish-run{SessionID, Fields:runId}；不本地改 Status/Finished，等 Engine 刷新。
+func (c *M3Controller) finishActiveRun(v M3View) error {
+	sid := v.ActiveSessionID
+	if sid == "" {
+		return c.recordNotice(errors.New("当前没有可结束的运行，未发送完成命令"))
+	}
+	if freshActive := c.m1.View().ActiveSessionID; freshActive != sid {
+		return c.recordNotice(fmt.Errorf("活动会话已变化（旧 %s，当前 %s），未发送完成命令", sid, freshActive))
+	}
+	sess, ok := findSessionProjection(c.eng.Projection(), sid)
+	if !ok || sess.Run == nil || sess.Run.RunID == "" {
+		return c.recordNotice(errors.New("活动会话的运行已变化或不存在，未发送完成命令"))
+	}
+	runID := sess.Run.RunID
+	observed := ""
+	for _, s := range v.Sessions {
+		if s.ID == sid && s.Run.Present && s.Run.RunID != "" {
+			observed = s.Run.RunID
+			break
+		}
+	}
+	if observed == "" {
+		observed = v.ChatRunID
+	}
+	if observed == "" {
+		return c.recordNotice(errors.New("旧视图没有可结束的运行，未发送完成命令"))
+	}
+	if observed != runID {
+		return c.recordNotice(fmt.Errorf("当前 run 已变化（旧 %s，当前 %s），未发送完成命令", observed, runID))
+	}
+	if !sess.Run.CanFinish {
+		reason := strings.TrimSpace(sess.Run.FinishReason)
+		if reason == "" {
+			reason = "当前运行不可结束"
+		}
+		return c.recordNotice(fmt.Errorf("run %s 当前不可结束：%s，未发送完成命令", runID, reason))
+	}
+	if err := c.m1.SendCommand(Command{Kind: "finish-run", SessionID: sid, Fields: map[string]string{"runId": runID}}); err != nil {
 		return c.recordNotice(err)
 	}
 	c.recordNotice(nil)
@@ -1514,6 +1565,9 @@ func (c *M3Controller) View() M3View {
 				buildRunTakeoverButton(DetailActionRetry, "重试", r, stopProven),
 				buildRunTakeoverButton(DetailActionRework, "打回", r, stopProven),
 			}
+			if r.CanFinish || r.FinishReason != "" {
+				v.Buttons = append(v.Buttons, buildRunFinishButton(r))
+			}
 		}
 		if !stopProven && r.Present && r.Status == "interrupted" {
 			v.StopBanner = "上次运行在应用重启时中断，停止未证实，不会自动重跑"
@@ -1652,6 +1706,21 @@ func buildRunCancelButton(r RunView) ActionButton {
 	case r.Status != "running":
 		b.Disabled = true
 		b.Reason = fmt.Sprintf("当前运行状态为 %s（非正在运行），不能取消", r.Status)
+	}
+	return b
+}
+
+// buildRunFinishButton 构造“完成本次运行”按钮：仅当前 run 有显式 finish-run 资格时可用；
+// 否则禁用并保留真实 FinishReason（空则保守说明）。不用于 DetailView，RunAction 独立分派。
+func buildRunFinishButton(r RunView) ActionButton {
+	b := ActionButton{ID: DetailActionFinish, ActionID: DetailActionFinish, Kind: DetailActionFinish, Label: "完成本次运行"}
+	if r.CanFinish {
+		return b
+	}
+	b.Disabled = true
+	b.Reason = r.FinishReason
+	if b.Reason == "" {
+		b.Reason = "当前运行不可结束"
 	}
 	return b
 }

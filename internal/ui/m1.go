@@ -63,6 +63,10 @@ type RunProjection struct {
 	ToolsStopped      bool
 	EffectsStopped    bool
 	StopEvidence      string
+	// CanFinish/FinishReason 仅 engine 后端 workbench 按真实 run 事实填写（显式 finish-run 资格）；
+	// LocalEngine 保持零值 false/""，因此不会显示“完成本次运行”假入口。
+	CanFinish    bool
+	FinishReason string
 }
 
 // SessionProjection 是 Engine 返回的工作会话只读投影。
@@ -188,6 +192,10 @@ type RunView struct {
 	CancelStatusText string
 	StopProven       bool
 	AllowNewWriter   bool
+	// CanFinish/FinishReason 来自 RunProjection：仅 engine 后端可结束时 CanFinish=true，
+	// 否则 FinishReason 给出真实阻断原因；LocalEngine 两者零值。
+	CanFinish    bool
+	FinishReason string
 }
 
 // SessionView 是面向控件的工作会话投影。
@@ -520,6 +528,8 @@ func buildSessionView(s SessionProjection, drivers []DriverInstance, localCancel
 	// 停止必须同时有进程树回收、工具停止与外部副作用停止的事实；
 	// 输出关闭或退出码 0 都不是完整停止证明。
 	rv.StopProven = r.ProcessTreeReaped && r.ToolsStopped && r.EffectsStopped
+	rv.CanFinish = r.CanFinish
+	rv.FinishReason = r.FinishReason
 	rv.CancelRequested = localCancel || r.Status == "cancelling" || r.StopEvidence != ""
 	if rv.StopProven {
 		rv.CancelRequested = true
