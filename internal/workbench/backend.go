@@ -426,6 +426,7 @@ func (b *Backend) Projection() ui.Projection {
 		Sessions:            make([]ui.SessionProjection, 0, len(ids)+len(drafts)),
 		Discovery:           cloneDiscovery(b.discovery),
 		RoleCatalogEditable: true,
+		BackendKind:         "engine",
 		Notice:              warning,
 	}
 	for _, id := range ids {

@@ -85,7 +85,8 @@ type M3View struct {
 	// RoleEdit 是 controller 本地的角色编辑草稿（新建/内置成员/自定义角色全字段/Round47 内置角色模板字段，不持久化、不改投影）；无草稿时为 nil。
 	// RoleDelete 是 controller 本地“删除自定义角色”待确认快照；无待确认时为 nil。两者都不是投影事实。
 	RoleTemplates       []RoleTemplateSummary
-	RoleCatalogEditable bool // 仅 engine 后端可新建/编辑/删除自定义角色与编辑内置角色模板；LocalEngine 为 false
+	RoleCatalogEditable bool   // 仅 engine 后端可新建/编辑/删除自定义角色与编辑内置角色模板；LocalEngine 为 false
+	BackendKind         string // 从 M1 View 复制的只读后端类别；仅用于本地只读后端引导显示
 	DiscoveryInstances  []DriverInstance
 	DiscoveryScanning   bool
 	DiscoverySkipped    bool
@@ -836,6 +837,33 @@ func (c *M3Controller) ensureClipboard(write func(string) error) {
 	c.mu.Unlock()
 }
 
+// CopyEngineLaunchCommand 把当前本地只读后端引导展示的 engine 后端启动命令写入已注入剪贴板。
+// 重新读取最新 View：非 local 或不提供命令时明确拒绝且不触碰剪贴板；nil 写入器/写入失败保留原因；
+// 成功只设置本地 Notice，不改 m1 草稿/会话/投影，不 SendCommand，不改任何后端/run 状态或 prompt 复制记录。
+func (c *M3Controller) CopyEngineLaunchCommand() error {
+	v := c.View()
+	if v.BackendKind != "local" {
+		return c.recordNotice(errors.New("当前不是本地只读后端（LocalEngine），没有可复制的 engine 启动命令，未复制"))
+	}
+	cmd := m3EngineLaunchCommand(v)
+	if cmd == "" {
+		return c.recordNotice(errors.New("当前没有可复制的 engine 启动命令，未复制"))
+	}
+	c.mu.Lock()
+	write := c.clipboard
+	c.mu.Unlock()
+	if write == nil {
+		return c.recordNotice(errors.New("未配置剪贴板写入器，未复制 engine 启动命令"))
+	}
+	if err := write(cmd); err != nil {
+		return c.recordNotice(fmt.Errorf("写入剪贴板失败，未复制 engine 启动命令: %w", err))
+	}
+	c.mu.Lock()
+	c.notice = fmt.Sprintf("已复制 engine 启动命令（%d 字节）：请退出本窗口后在终端运行。", len(cmd))
+	c.mu.Unlock()
+	return nil
+}
+
 // CopiedPrompt 返回最近一次写入器真实成功接收的 prompt 原文；仅当该 run 是最近一次成功复制的 run 时 ok 为真。
 // 注意：这里记录的是交给注入写入器的原文。prompt 归档与驱动输入保持原字节；真实系统剪贴板遵循平台文本约定
 // （例如 Windows CF_UNICODETEXT 可能把行尾规范为 CRLF），因此本方法不等同于从 OS 剪贴板读回的字节。
@@ -1504,6 +1532,7 @@ func (c *M3Controller) View() M3View {
 		InputPlaceholder:    layout.InputPlaceholder,
 		RoleTemplates:       cloneRoleTemplateSummaries(m1v.RoleTemplates),
 		RoleCatalogEditable: m1v.RoleCatalogEditable,
+		BackendKind:         m1v.BackendKind,
 		DiscoveryInstances:  cloneDriverInstances(p.Discovery.Instances),
 		DiscoveryScanning:   p.Discovery.Scanning,
 		DiscoverySkipped:    p.Discovery.Skipped,

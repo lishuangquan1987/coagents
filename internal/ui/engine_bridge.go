@@ -1178,6 +1178,8 @@ func (e *LocalEngine) Projection() Projection {
 			p.Sessions[i].Run = &rc
 		}
 	}
+	// 仅返回副本带本地后端标记，不写回 e.proj；M3 据此显示本地只读引导，不参与任何功能开关。
+	p.BackendKind = "local"
 	return p
 }
 

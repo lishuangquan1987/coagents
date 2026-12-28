@@ -512,6 +512,9 @@ type M3Actions struct {
 	SetDraftInput         func(text string)
 	SubmitInput           func(text string) bool
 	Cancel                func()
+	// CopyEngineLaunch 仅在本地只读后端引导中点击“复制启动命令”时调用；默认装配写系统剪贴板，
+	// 不提交 Engine 命令、不切换后端、不改草稿/会话/投影。
+	CopyEngineLaunch func()
 	// 卡片交互回调：回答草稿/提交走 questions.answer；危险动作（approve/merge/abandon/rework）先进入
 	// 控制器内联确认区、二次确认后才发送 manual.approve/package.merge/stop.abandon/manual.rework；
 	// 取消确认/改原因/勾选复核不发命令（ReviewedDiff 仅 approve 必选）。
@@ -651,6 +654,12 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.RunAction == nil {
 		in.RunAction = func(actionID string) { _ = c.RunAction(actionID) }
+	}
+	if in.CopyEngineLaunch == nil {
+		in.CopyEngineLaunch = func() {
+			c.ensureClipboard(mygoClipboardWriter)
+			_ = c.CopyEngineLaunchCommand()
+		}
 	}
 	if in.SetDraftInput == nil {
 		in.SetDraftInput = c.SetDraftInput
@@ -792,6 +801,32 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 						} else {
 							ant.Tag("规则未冻结 · 可编辑", ant.TagSuccess())
 						}
+					})
+				})
+				// 本地只读后端全局引导：仅真实 LocalEngine 显示，位于右侧滚动区顶部（header 后、当前工作区/
+				// Notice 前）；只读说明 + engine 启动命令 + 可选复制按钮，不自动切换/不 relaunch/不改默认后端。
+				ui.Dynamic(func() {
+					v := snapshot()
+					if v.BackendKind != "local" {
+						return
+					}
+					cmd := m3EngineLaunchCommand(v)
+					ant.Card(m3LocalBackendTitle, func() {
+						ui.Column().Style(style.Gap(4), style.Width(style.Fill)).Children(func() {
+							ant.Paragraph(m3LocalBackendCapability)
+							ant.Paragraph(m3LocalBackendHowTo, ant.TextSecondary())
+							if cmd != "" {
+								ant.Paragraph("engine 后端启动命令：", ant.TextSecondary())
+								ant.Paragraph(cmd, ant.TextStrong())
+							}
+							if actions.CopyEngineLaunch != nil {
+								ant.Button(m3LocalBackendCopyLabel, ant.OnClick(func() {
+									if actions.CopyEngineLaunch != nil {
+										actions.CopyEngineLaunch()
+									}
+								}))
+							}
+						})
 					})
 				})
 				// 右侧聊天顶部只显示当前活动工作区；工作区打开与全部会话的展示/新建/切换都在左侧栏，

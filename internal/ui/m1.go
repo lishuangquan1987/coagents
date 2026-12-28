@@ -155,7 +155,10 @@ type Projection struct {
 	Discovery           DiscoveryProjection
 	RoleTemplates       []RoleTemplateSummary
 	RoleCatalogEditable bool // 仅真实 engine Backend 为 true：可调用 save-role-template 创建自定义角色；LocalEngine 恒 false
-	Notice              string
+	// BackendKind 只标记只读后端类别："local"=LocalEngine、"engine"=workbench.Backend、""=未知/旧/测试 fake；
+	// 仅用于 M3 的本地只读后端引导显示，不参与任何业务判断或命令路由。
+	BackendKind string
+	Notice      string
 }
 
 // M1Engine 是 UI 依赖的唯一业务入口；Task 11 的真实 Engine 与本地 M1 适配层均实现它。
@@ -249,6 +252,7 @@ type View struct {
 	Discovery             DiscoveryView
 	RoleTemplates         []RoleTemplateSummary
 	RoleCatalogEditable   bool
+	BackendKind           string // 从 Projection.BackendKind 复制的只读后端类别，仅用于引导显示
 	RoleOptions           []string
 	RoleRepairHint        string
 	Notice                string
@@ -390,6 +394,7 @@ func (c *Controller) View() View {
 		ActiveSessionID:     activeID,
 		RoleTemplates:       cloneRoleTemplateSummaries(p.RoleTemplates),
 		RoleCatalogEditable: p.RoleCatalogEditable,
+		BackendKind:         p.BackendKind,
 		Folded:              map[string]bool{},
 	}
 	if v.Workspaces == nil {
