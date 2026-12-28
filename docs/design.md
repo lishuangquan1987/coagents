@@ -1069,7 +1069,17 @@ runs/<run-id>/
 - **布局**：`renderM3Root` 外层为 Row：左侧 260px 固定宽 `renderM3WorkspaceSidebar`（“工作区”标题、Git 路径输入+打开工作区、可滚动工作区卡）；右侧保留原聊天 Column 及“顶部/中部 Grow(1) ScrollView + 固定底部发送面板”，只把原顶栏路径/全局新建会话与横向会话条迁入左栏，右侧增加“当前工作区”摘要。原 `renderM3Root(M3View{}, ...)` 空页、1584×1067 footer 贴底与合并确认可达的既有回归保持通过；另在 1024×768 验证侧栏、新建会话和发送按钮在窗口内。
 - **测试/验证**：新 `internal/ui/m3_workspace_sidebar_test.go`（314 行，5 新测）覆盖分组/孤儿/副本隔离、显式 Workspace 命令与 stale selected/失败保留非空旧聊天/详情/草稿/空目录、1584×1067 MyGo Tester 渲染+点击新建并刷新分组+点击已有会话仅本地切换、1024×768 可达性；最终定向（5 新+2 既有 root）PASS 1.035s，`internal/ui` 全量 PASS 23.207s（137 pass/0 fail），`cmd/coagents` PASS 1.486s（7 顶层），全包 `go test ./... -run '^$'` 编译 PASS，vet/build/gofmt/diff-check 通过（日志在 `round42-sidebar\`）。旧 `9143066` 仅测试 patch（15247B）编译失败（缺新 helper/字段/动作），基线非恒真；baseline worktree 已清理。未跑真实桌面 CUA；`m3.real-window` 等产品门仍阻塞。
 - **审核/补强**：task-98 首次独立只读审核通过（0C/0I，3 Minor）；3 Minor 均已处理：证据日志补齐（vet/build/定向日志在 `round42-sidebar\`）、文档限定 LocalEngine 既有校验口径、新增失败保留非空旧状态/旧选择/已有会话只本地切换断言；补强仅测试+文档，生产行为未变。提交前短复核 task-99 通过（0C/0I，无新阻塞；审核员独立复跑最终 7 测 PASS 0.396s，确认断言/文档/日志对齐）。见 HANDOFF §15.36。
-- **残余/后续**：本轮只完成导航壳。用户其余要求按后续切片做：①默认 M3 只读“本机 Agent CLI”总览（`DiscoveryInstances` 全状态/原因/版本/路径，空态与 engine 快照口径）；②自定义角色创建/编辑及 local 后端成员可编辑性；③会话未启动前默认 agent/实例选择（现仅 `DriverID` 标签、默认 agent 由默认角色首成员决定）与冻结/预检同源接线。已有角色团队成员编辑（engine 后端的三个内置角色）保持既有语义；真实模型 E2E、多厂商 reviewer、真实窗口、CLI-only auto/桌面等残余不变。详见 HANDOFF §15.36。
+- **残余/后续**：本轮只完成导航壳。用户其余要求按后续切片做：①默认 M3 只读“本机 Agent CLI”总览（Round43 已补上，见 §56）；②自定义角色创建/编辑及 local 后端成员可编辑性；③会话未启动前默认 agent/实例选择（现仅 `DriverID` 标签、默认 agent 由默认角色首成员决定）与冻结/预检同源接线。已有角色团队成员编辑（engine 后端的三个内置角色）保持既有语义；真实模型 E2E、多厂商 reviewer、真实窗口、CLI-only auto/桌面等残余不变。详见 HANDOFF §15.36。
+
+---
+
+## 56. Round 43：默认 M3 全局只读“本机 Agent CLI”总览
+
+- **目标/范围**：默认 M3 此前只在角色成员编辑器下拉显示 available 实例，看不到全局已登记 CLI/不可用实例；本轮新增全局只读总览卡，直接消费现有发现投影，不新增发现/探测/刷新能力，不改 engine/workbench/roles。
+- **视图契约**：`M3View` 新增 `DiscoveryScanning/DiscoverySkipped/DiscoveryStatus/DiscoveryError`（值拷贝自 `p.Discovery`，零值安全）；既有 `DiscoveryInstances` 深拷贝保留。总览卡（`renderM3CLIInventory`）显示已登记 N/可用 M（仅 `agent.AgentAvailable` 计可用）、发现状态（扫描中/跳过/状态原文/错误/无记录）、全部实例（Label→ID→“未命名实例”、实例 ID/厂商/驱动、版本/路径空“未提供”、中文状态标签与语义色、不可用原因；可用实例的 StatusReason 仅作说明）；0 实例空态明确当前投影口径、不伪造实例/可用性。无按钮/无动作/无新命令、不发 Submit、不触发探测/写缓存。
+- **位置/取舍**：卡片接入右侧滚动区末段（群聊/卡片区之后、固定 footer 之前）。初版放规则选择器后/角色团队前时，空态卡约 150px 会把首屏边缘的合并确认按钮推到固定 footer 下，导致既有 `TestM3RootMergeConfirmReachableInRealWindowSize` 滚动前首击失败（中间日志 `02-existing-root-intermediate-failed.log`）；为保留既有首击/合并可达行为，改放末段。**空聊天/空卡片时总览卡标题在 1584×1067 首屏可见，但完整 4 实例清单初始在首屏滚动区下方，需在右侧向下滚动才全部可见**（补强诊断时实测未滚动最后实例原因行 Y≈1132>1067；最终测试断言该行初始位于标题下方、滚动后进入视口且不越过 footer）；长聊天/卡片流同样需滚到末段查看（已知可发现性取舍，后续可再优化常驻入口）。
+- **验证**：新 `m3_cli_inventory_test.go`（307 行，4 测）覆盖 helper/汇总/回退、M3View 状态与实例透传/零值/零命令、View 实例副本隔离、异步扫描完成/实例更新后再次 View 读最新、经 rev 刷新空态→新实例、1584×1067 四状态根渲染+位置+标题首屏+滚动到末实例不越 footer+无操作入口、空态/错误态；主控最终定向 11 测 PASS 1.866s、`internal/ui` 全量 PASS 37.553s（141 pass/0 fail）、`cmd/coagents` exit0、vet/build/gofmt/diff-check 通过；旧 `324da0d` 仅测试 patch（15107B）编译失败（缺 helper，基线非恒真），baseline worktree 已清。实现方另报定向/全量/格式日志。未跑真实桌面 CUA/真实 CLI。
+- **审核/补强/残余**：task-102 首次独立只读审核通过（0C/0I，2 Minor）；2 Minor 已处理：①把“首屏可见”精确为标题首屏可见/完整清单需滚动，新增滚动后最后实例行进入视口且不越 footer 的断言；②补 View 实例隔离+异步状态迁移+rev 重渲染断言；补强仅测试+文档，生产行为未变。提交前短复核 task-103 通过（0C/0I，无新阻塞；独立复跑最终 11 测 PASS 0.393s、最终树 vet/build exit0）。总览位于滚动末段，长 feed 下不一眼可见；仅展示投影、无扫描/刷新/手动入口（engine 后端启动快照，LocalEngine 异步扫描状态透传）；默认 agent/实例选择、自定义角色创建/编辑/local 成员编辑仍待后续切片。详见 HANDOFF §15.37。
 
 ---
 
