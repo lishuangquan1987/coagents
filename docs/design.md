@@ -1061,4 +1061,16 @@ runs/<run-id>/
 
 ---
 
+## 55. Round 42：默认 M3 类 DSH 导航壳（左工作区/会话栏 + 右聊天；按工作区新建会话）
+
+- **范围/起点**：默认 `coagents`（M3）此前单列、横向会话条、`M3View` 无工作区列表，新建会话只能沿用当前/首个目录；用户最新要求为左工作区、右聊天，在工作区下开会话并继续支持未启动前改角色/agent、自定义角色、查看本机 CLI。本轮只做导航壳切片，**不**改 Engine/workbench/roles 的校验/冻结/角色状态机。
+- **视图契约**：`M3View.WorkspaceGroups []WorkspaceGroupView` 是只读派生：`{Path, Name, Active, Sessions}`。`m3BuildWorkspaceGroups(workspaces, sessions, activeDir)` 按 M1 `Workspaces` 顺序建组（空组也保留）；会话按 `Dir` 归组并保投影顺序；未登记在 Workspaces 的会话目录按首次出现追加；空 Dir 会话归入“未关联工作区”；`Active` 标记当前活动会话所在工作区。`Name` 取目录 basename（根/无 basename 回退完整路径）。任何会话不因目录未登记而在侧栏消失；返回分组持有会话值副本。
+- **命令/动作**：`Controller.NewSessionInWorkspace(dir)` 向 M1Engine 发送 `new-session` 且 `Workspace` 显式为该目录（空目录在 UI 边界返回 `ErrNoSession`，不发送命令）；成功清本地选择。原 `NewSession()` 解析当前/首个目录后复用同一路径。`M3Controller.NewSessionInWorkspace` 成功后复位会话级聊天/详情/runID 展示；失败保留当前会话并显示真实错误（包括保留非空旧聊天/详情/run 绑定/草稿）。`M3Actions.NewSessionInWorkspace` 由 `defaultM3Actions` 接线；侧栏每个工作区的“新建会话”调用它，已有会话按钮仍只调 `SelectSession`（纯本地导航、不 Submit）。目录合法性：Engine 后端既有 `validateWorkspaceDir` 校验显式目录；默认 LocalEngine 的 `new-session` 对显式目录不做再次存在/Git 校验（既有行为，正常分组来自已校验的 `OpenWorkspace`；失效 orphan 目录在 local 后端仍可能建草稿，统一错误语义另开后续）。
+- **布局**：`renderM3Root` 外层为 Row：左侧 260px 固定宽 `renderM3WorkspaceSidebar`（“工作区”标题、Git 路径输入+打开工作区、可滚动工作区卡）；右侧保留原聊天 Column 及“顶部/中部 Grow(1) ScrollView + 固定底部发送面板”，只把原顶栏路径/全局新建会话与横向会话条迁入左栏，右侧增加“当前工作区”摘要。原 `renderM3Root(M3View{}, ...)` 空页、1584×1067 footer 贴底与合并确认可达的既有回归保持通过；另在 1024×768 验证侧栏、新建会话和发送按钮在窗口内。
+- **测试/验证**：新 `internal/ui/m3_workspace_sidebar_test.go`（314 行，5 新测）覆盖分组/孤儿/副本隔离、显式 Workspace 命令与 stale selected/失败保留非空旧聊天/详情/草稿/空目录、1584×1067 MyGo Tester 渲染+点击新建并刷新分组+点击已有会话仅本地切换、1024×768 可达性；最终定向（5 新+2 既有 root）PASS 1.035s，`internal/ui` 全量 PASS 23.207s（137 pass/0 fail），`cmd/coagents` PASS 1.486s（7 顶层），全包 `go test ./... -run '^$'` 编译 PASS，vet/build/gofmt/diff-check 通过（日志在 `round42-sidebar\`）。旧 `9143066` 仅测试 patch（15247B）编译失败（缺新 helper/字段/动作），基线非恒真；baseline worktree 已清理。未跑真实桌面 CUA；`m3.real-window` 等产品门仍阻塞。
+- **审核/补强**：task-98 首次独立只读审核通过（0C/0I，3 Minor）；3 Minor 均已处理：证据日志补齐（vet/build/定向日志在 `round42-sidebar\`）、文档限定 LocalEngine 既有校验口径、新增失败保留非空旧状态/旧选择/已有会话只本地切换断言；补强仅测试+文档，生产行为未变。提交前短复核 task-99 通过（0C/0I，无新阻塞；审核员独立复跑最终 7 测 PASS 0.396s，确认断言/文档/日志对齐）。见 HANDOFF §15.36。
+- **残余/后续**：本轮只完成导航壳。用户其余要求按后续切片做：①默认 M3 只读“本机 Agent CLI”总览（`DiscoveryInstances` 全状态/原因/版本/路径，空态与 engine 快照口径）；②自定义角色创建/编辑及 local 后端成员可编辑性；③会话未启动前默认 agent/实例选择（现仅 `DriverID` 标签、默认 agent 由默认角色首成员决定）与冻结/预检同源接线。已有角色团队成员编辑（engine 后端的三个内置角色）保持既有语义；真实模型 E2E、多厂商 reviewer、真实窗口、CLI-only auto/桌面等残余不变。详见 HANDOFF §15.36。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
