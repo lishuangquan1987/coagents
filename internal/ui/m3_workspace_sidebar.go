@@ -72,19 +72,28 @@ func m3BuildWorkspaceGroups(workspaces []string, sessions []SessionView, activeD
 	return groups
 }
 
-// renderM3WorkspaceSidebar 渲染左侧固定宽度的工作区栏：顶部可输入 Git 目录并“打开工作区”，下方
+// renderM3WorkspaceSidebar 渲染左侧固定宽度的工作区栏：顶部可输入 Git 目录，按钮在同一行提供
+// “选择文件夹…”（原生目录选择器，选后填入并自动打开）与“打开工作区”（手输路径入口），下方
 // 可滚动地展示工作区分组与各自会话/新建会话入口。业务操作只经 M3Actions 回调到 Controller，
-// 不在此直接改投影或发送 Engine 命令。
+// 不在此直接改投影或发送 Engine 命令；选择后的路径仍由既有 OpenWorkspace 校验后才会打开。
 func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], snapshot func() M3View) {
 	ui.Column().Style(style.Width(260), style.Height(style.Fill), style.Gap(8)).Children(func() {
 		ant.Title("工作区", ant.H3)
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.TextInput(repoSig, ant.Placeholder("Git 工作区目录"))
-			ant.Button("打开工作区", ant.Primary(), ant.OnClick(func() {
-				if actions.OpenWorkspace != nil {
-					actions.OpenWorkspace(repoSig.Peek())
+			ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
+				if actions.ChooseWorkspaceFolder != nil {
+					ant.Button("选择文件夹…", ant.OnClick(func() {
+						path, ok := actions.ChooseWorkspaceFolder(repoSig.Peek())
+						applyPickedWorkspaceFolder(repoSig, actions, path, ok)
+					}))
 				}
-			}))
+				ant.Button("打开工作区", ant.Primary(), ant.OnClick(func() {
+					if actions.OpenWorkspace != nil {
+						actions.OpenWorkspace(repoSig.Peek())
+					}
+				}))
+			})
 		})
 		ant.Paragraph("打开工作区后自动创建未启动会话；点击工作区下的“新建会话”可在该工作区再开一个。", ant.TextSecondary())
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
@@ -102,6 +111,19 @@ func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], sna
 			})
 		})
 	})
+}
+
+// applyPickedWorkspaceFolder 应用原生文件夹选择结果：取消/失败（ok=false）立即返回，不改输入信号、
+// 不调用 OpenWorkspace、不清/不写 Notice；成功时先更新路径输入信号，再交给 OpenWorkspace 走既有真实
+// 校验/打开逻辑（不绕过校验直接改投影，也不自动 git init）。
+func applyPickedWorkspaceFolder(repoSig *ui.Signal[string], actions M3Actions, path string, ok bool) {
+	if !ok {
+		return
+	}
+	repoSig.Set(path)
+	if actions.OpenWorkspace != nil {
+		actions.OpenWorkspace(path)
+	}
 }
 
 // m3WorkspaceSidebarKey 生成侧栏重渲染依赖签名：覆盖活动工作区/会话、分组与会话 ID、生命周期与

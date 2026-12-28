@@ -490,7 +490,9 @@ func RunDesktopApp(title string, controller *Controller) error {
 
 // M3Actions 汇总 M3 群聊桌面视图的控件回调（供 RenderM3Desktop 纯渲染使用）。
 type M3Actions struct {
-	OpenWorkspace         func(path string)
+	OpenWorkspace func(path string)
+	// ChooseWorkspaceFolder 让用户从原生目录选择器选一个本机文件夹并返回路径；ok=false 表示取消/失败，不打开。
+	ChooseWorkspaceFolder func(current string) (path string, ok bool)
 	NewSession            func()
 	NewSessionInWorkspace func(workspace string)
 	SelectSession         func(sessionID string)
@@ -594,6 +596,11 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.OpenWorkspace == nil {
 		in.OpenWorkspace = func(p string) { _ = c.OpenWorkspace(p) }
+	}
+	if in.ChooseWorkspaceFolder == nil {
+		in.ChooseWorkspaceFolder = func(current string) (string, bool) {
+			return m3PickWorkspaceFolder(c, current, mygo.Dialog.Open)
+		}
 	}
 	if in.NewSession == nil {
 		in.NewSession = func() { _ = c.NewSession() }
