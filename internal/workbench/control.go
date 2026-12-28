@@ -212,9 +212,9 @@ func cloneRoleTemplateSummaries(in []ui.RoleTemplateSummary) []ui.RoleTemplateSu
 // 时保守返回一条 Enabled=false 的 Error 摘要供 UI 显示修复，错误结果按同一签名缓存，文件修复后重载。
 //
 // P7a 起摘要携带真实成员/sandbox/覆盖标记；MembersEditable 仅对内置 analyst/coder/reviewer 置 true
-// （P7a 的成员配置只支持内置三角色，自定义角色如 security 仍只读展示：MembersEditable=false，UI 不显示
-// 可保存编辑/恢复入口）；LocalEngine 全部保持零值 false。保存/恢复角色成员只写模板文件，由
-// roles_config.go 主动失效本缓存，下一次 Projection 重新 LoadAll。
+// （内置成员编辑/恢复路径）；CustomEditable 仅对非内置的 user/workspace 自定义角色置 true（Round46 起
+// UI 显示“编辑角色/删除角色”）。加载错误摘要两项都为 false；LocalEngine 全部保持零值 false。角色写命令
+// 只写模板文件，由 roles_config.go 主动失效本缓存，下一次 Projection 重新 LoadAll。
 func (b *Backend) roleCatalog(dir string) []ui.RoleTemplateSummary {
 	sig, sigOK := roleDirsSignature(b.globalDir, dir)
 	if sigOK {
@@ -242,8 +242,10 @@ func (b *Backend) roleCatalog(dir string) []ui.RoleTemplateSummary {
 			}
 			out = append(out, ui.RoleTemplateSummary{
 				ID: t.Decl.ID, Name: t.Decl.Name, Enabled: !t.Decl.Disabled, Source: t.Source,
-				Members: members, Sandbox: t.Decl.Sandbox,
-				MembersEditable: builtinRoleIDs[t.Decl.ID], Modified: t.Modified,
+				Members: members, Sandbox: t.Decl.Sandbox, Prompt: t.Decl.Prompt,
+				MembersEditable: builtinRoleIDs[t.Decl.ID],
+				CustomEditable:  !builtinRoleIDs[t.Decl.ID] && t.Source != "builtin",
+				Modified:        t.Modified,
 			})
 		}
 	}

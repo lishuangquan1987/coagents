@@ -120,7 +120,9 @@ type RoleMemberSummary struct {
 
 // RoleTemplateSummary 是角色模板在投影中的只读摘要。
 // P7a 起携带成员、sandbox 与可编辑标记：MembersEditable 只由 engine 后端（workbench.Backend）填 true；
-// LocalEngine 保持零值 false（UI 不显示可成功编辑/恢复的入口）。Modified 等价于存在覆盖（Source!=builtin）。
+// Round46 起 Prompt 携带模板原文，CustomEditable 仅对 engine 后端的 user/workspace 自定义角色置 true，
+// 内置角色仍走 MembersEditable 的成员编辑/恢复默认。LocalEngine/加载错误摘要保持零值 false（无假入口）。
+// Modified 等价于存在覆盖（Source!=builtin）。
 type RoleTemplateSummary struct {
 	ID              string
 	Name            string
@@ -129,7 +131,9 @@ type RoleTemplateSummary struct {
 	Error           string
 	Members         []RoleMemberSummary
 	Sandbox         string
+	Prompt          string
 	MembersEditable bool
+	CustomEditable  bool
 	Modified        bool
 }
 

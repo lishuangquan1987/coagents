@@ -27,6 +27,7 @@ type RoleEditView struct {
 	Scope     string // "user" | "workspace"
 	Members   []RoleMemberDraft
 	Create    bool
+	Custom    bool
 	Dirty     bool
 }
 
@@ -40,7 +41,17 @@ type roleEditDraft struct {
 	Scope     string
 	Members   []RoleMemberDraft
 	Create    bool
+	Custom    bool
 	Dirty     bool
+}
+
+// RoleDeleteView 是控制器本地“删除自定义角色”待确认快照（不是投影事实）：Request 只设置它、
+// 不发命令；Confirm 发送 delete-role-template，成功/取消/切换会话等清空；失败保留供重试。
+type RoleDeleteView struct {
+	RoleID    string
+	Name      string
+	Scope     string // "user" | "workspace"
+	Workspace string
 }
 
 // cloneDriverInstances 深拷贝发现实例切片（含 Missing/Models），M3View.DiscoveryInstances 不与投影共享底层数组。
@@ -120,8 +131,12 @@ func (c *M3Controller) roleEditNoticeLocked(err error) error {
 	return err
 }
 
-// OpenRoleEditor 从当前 M1 投影的角色摘要打开本地成员编辑草稿（不发送命令、不改投影/模板文件）。
-// 角色不存在或当前后端不可编辑（MembersEditable=false，如 LocalEngine）时记录提示并返回错误、不建草稿。
+// OpenRoleEditor 从当前 M1 投影的角色摘要打开本地编辑草稿（不发送命令、不改投影/模板文件）。
+//   - 内置角色（MembersEditable=true）：沿用既有成员编辑草稿（Custom=false，只改成员/保存范围）；
+//   - 自定义角色（CustomEditable=true 且来源 user|workspace）：Round46 全字段草稿（Custom=true，
+//     populate Name/Prompt/Sandbox/Scope/Workspace/Members，ID 与 scope 在草稿中不可改）；
+//   - 不存在/加载错误/local 等不可编辑后端：记录原因并返回错误、不建草稿、零命令。
+//
 // 初始 scope 按当前生效来源选择：Source=workspace → workspace，否则 user；Workspace 记录当前活动工作区。
 func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	roleID = strings.TrimSpace(roleID)
@@ -130,25 +145,40 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	if rt == nil {
 		return c.recordNotice(fmt.Errorf("未找到角色模板 %q，无法编辑成员", roleID))
 	}
-	if !rt.MembersEditable {
-		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端且仅内置 analyst/coder/reviewer 可配置成员（LocalEngine 只读），未发送任何命令", roleID))
+	if rt.Error != "" {
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：模板加载失败（%s），未发送任何命令", roleID, rt.Error))
 	}
-	scope := "user"
-	if rt.Source == "workspace" {
-		scope = "workspace"
-	}
-	draft := &roleEditDraft{
-		RoleID: rt.ID, Name: rt.Name, Sandbox: rt.Sandbox,
-		Workspace: roleTeamWorkspace(m1v), Scope: scope,
-		Members: make([]RoleMemberDraft, 0, len(rt.Members)),
-	}
+	members := make([]RoleMemberDraft, 0, len(rt.Members))
 	for _, m := range rt.Members {
-		draft.Members = append(draft.Members, RoleMemberDraft{LocalID: m.LocalID, AgentID: m.AgentID, Model: m.Model})
+		members = append(members, RoleMemberDraft{LocalID: m.LocalID, AgentID: m.AgentID, Model: m.Model})
+	}
+	var draft *roleEditDraft
+	switch {
+	case rt.CustomEditable && (rt.Source == "user" || rt.Source == "workspace"):
+		draft = &roleEditDraft{
+			RoleID: rt.ID, Name: rt.Name, Prompt: rt.Prompt, Sandbox: rt.Sandbox,
+			Workspace: roleTeamWorkspace(m1v), Scope: rt.Source, Members: members, Custom: true,
+		}
+	case rt.MembersEditable:
+		scope := "user"
+		if rt.Source == "workspace" {
+			scope = "workspace"
+		}
+		draft = &roleEditDraft{
+			RoleID: rt.ID, Name: rt.Name, Sandbox: rt.Sandbox,
+			Workspace: roleTeamWorkspace(m1v), Scope: scope, Members: members,
+		}
+	default:
+		if rt.CustomEditable {
+			return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：自定义角色来源 %q 不是 user/workspace（仅 engine 后端的自定义角色可编辑），未发送任何命令", roleID, rt.Source))
+		}
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端可编辑自定义角色或配置内置 analyst/coder/reviewer 成员（LocalEngine 只读），未发送任何命令", roleID))
 	}
 	// 打开编辑器是新的本地操作：清掉之前遗留的本地错误提示，使 Notice 反映本次操作。
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
 	c.roleEdit = draft
+	c.roleDelete = nil
 	c.notice = ""
 	c.mu.Unlock()
 	return nil
@@ -171,15 +201,18 @@ func (c *M3Controller) OpenNewRoleEditor() error {
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
 	c.roleEdit = draft
+	c.roleDelete = nil
 	c.notice = ""
 	c.mu.Unlock()
 	return nil
 }
 
-// CloseRoleEditor 丢弃本地成员草稿（不发送命令、不改投影）；失败保存留下的 M1 提示按 M1 既有语义在下一次成功命令/切会话时清除。
+// CloseRoleEditor 丢弃本地角色编辑草稿并清掉待确认删除快照（不发送命令、不改投影）；失败保存留下的 M1 提示按
+// M1 既有语义在下一次成功命令/切会话时清除。
 func (c *M3Controller) CloseRoleEditor() {
 	c.mu.Lock()
 	c.roleEdit = nil
+	c.roleDelete = nil
 	c.notice = ""
 	c.mu.Unlock()
 }
@@ -199,7 +232,8 @@ func (c *M3Controller) AddRoleMember() error {
 	return nil
 }
 
-// RemoveRoleMember 按当前草稿下标移除一个成员（允许暂时删到空列表；空列表保存由后端如实拒绝）。
+// RemoveRoleMember 按当前草稿下标移除一个成员。内置成员编辑允许暂时删到空列表（空列表保存由后端如实拒绝）；
+// 新建或编辑自定义角色（Create||Custom）不允许删最后一行，保证自定义模板始终至少保留 1 个成员。
 func (c *M3Controller) RemoveRoleMember(index int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -209,8 +243,8 @@ func (c *M3Controller) RemoveRoleMember(index int) error {
 	if index < 0 || index >= len(c.roleEdit.Members) {
 		return c.roleEditNoticeLocked(fmt.Errorf("成员下标 %d 超出范围（当前 %d 个成员）", index, len(c.roleEdit.Members)))
 	}
-	if c.roleEdit.Create && len(c.roleEdit.Members) <= 1 {
-		return c.roleEditNoticeLocked(errors.New("新建自定义角色至少需要 1 个成员，不能移除最后一行"))
+	if (c.roleEdit.Create || c.roleEdit.Custom) && len(c.roleEdit.Members) <= 1 {
+		return c.roleEditNoticeLocked(errors.New("自定义角色至少需要 1 个成员，不能移除最后一行"))
 	}
 	c.roleEdit.Members = append(c.roleEdit.Members[:index], c.roleEdit.Members[index+1:]...)
 	c.roleEdit.Dirty = true
@@ -256,6 +290,9 @@ func (c *M3Controller) SetRoleDraftScope(scope string) error {
 	if c.roleEdit == nil {
 		return c.roleEditNoticeLocked(errors.New("尚未打开角色成员编辑器，无法修改保存范围"))
 	}
+	if c.roleEdit.Custom {
+		return c.roleEditNoticeLocked(errors.New("自定义角色的作用域（scope）不可更改：ID/scope 固定，仅支持修改名称、Prompt、Sandbox 与成员"))
+	}
 	if scope != "user" && scope != "workspace" {
 		return c.roleEditNoticeLocked(fmt.Errorf("保存范围 %q 非法（仅支持 user|workspace）", scope))
 	}
@@ -264,17 +301,20 @@ func (c *M3Controller) SetRoleDraftScope(scope string) error {
 	return nil
 }
 
-// roleMemberWire 是发往 Backend set-role-members 的 Fields["members"] JSON 元素精确形态。
-// SetRoleDraftField 修改“新建自定义角色”草稿的 role/name/prompt/sandbox 字段；只改本地草稿，
-// 不校验/不持久化（由 save-role-template 后端同源校验决定能否保存）。内置成员编辑草稿不允许改这些字段。
+// SetRoleDraftField 修改新建自定义角色草稿的 role/name/prompt/sandbox，或编辑自定义角色草稿的
+// name/prompt/sandbox；只改本地草稿，不校验/不持久化（由后端同源校验决定能否保存）。
+// 编辑自定义角色草稿禁止改 role/roleID（ID 不可变）；内置成员编辑草稿旧拒绝文案不变。
 func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.roleEdit == nil {
 		return c.roleEditNoticeLocked(errors.New("尚未打开角色编辑器，无法修改角色字段"))
 	}
-	if !c.roleEdit.Create {
+	if !c.roleEdit.Create && !c.roleEdit.Custom {
 		return c.roleEditNoticeLocked(errors.New("当前为内置角色成员编辑草稿，仅支持修改成员与保存范围"))
+	}
+	if c.roleEdit.Custom && (field == "role" || field == "roleID") {
+		return c.roleEditNoticeLocked(errors.New("自定义角色的角色 ID 不可更改：ID/scope 固定，仅支持修改名称、Prompt、Sandbox 与成员"))
 	}
 	switch field {
 	case "role", "roleID":
@@ -293,6 +333,7 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	return nil
 }
 
+// roleMemberWire 是发往 Backend 的 Fields["members"] JSON 元素精确形态。
 type roleMemberWire struct {
 	LocalID string `json:"localId"`
 	Agent   string `json:"agent"`
@@ -324,7 +365,7 @@ func (c *M3Controller) SaveRoleDraft() error {
 	}
 	draft := roleEditDraft{
 		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
-		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Dirty: d.Dirty,
+		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Custom: d.Custom, Dirty: d.Dirty,
 	}
 	draft.Members = append([]RoleMemberDraft(nil), d.Members...)
 	c.mu.Unlock()
@@ -356,6 +397,35 @@ func (c *M3Controller) SaveRoleDraft() error {
 	}
 
 	rt := findRoleTemplateSummary(m1v.RoleTemplates, draft.RoleID)
+	if draft.Custom {
+		if rt == nil || rt.Error != "" || !rt.CustomEditable || rt.Source != draft.Scope {
+			return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端的自定义角色可更新，且目标来源/作用域须保持一致（LocalEngine 只读或角色已变化），未发送保存命令", draft.RoleID))
+		}
+		raw, err := encodeRoleMemberWire(draft.Members)
+		if err != nil {
+			return c.recordNotice(fmt.Errorf("编码角色成员草稿失败: %w", err))
+		}
+		c.mu.Lock()
+		c.notice = ""
+		c.mu.Unlock()
+		cmd := Command{Kind: "update-role-template", Fields: map[string]string{
+			"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope,
+			"name": draft.Name, "prompt": draft.Prompt, "sandbox": draft.Sandbox, "members": raw,
+		}}
+		if err := c.m1.SendCommand(cmd); err != nil {
+			return err // 失败保留草稿；M1 已把真实错误写入 localNotice → View.Notice
+		}
+		c.mu.Lock()
+		if c.roleEdit == d {
+			c.roleEdit = nil
+		}
+		if c.roleDelete != nil && c.roleDelete.RoleID == draft.RoleID &&
+			c.roleDelete.Scope == draft.Scope && c.roleDelete.Workspace == draft.Workspace {
+			c.roleDelete = nil
+		}
+		c.mu.Unlock()
+		return nil
+	}
 	if rt == nil || !rt.MembersEditable {
 		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可编辑：仅 engine 后端且仅内置 analyst/coder/reviewer 可配置成员（LocalEngine 只读），未发送保存命令", draft.RoleID))
 	}
@@ -426,6 +496,106 @@ func (c *M3Controller) roleEditViewLocked() *RoleEditView {
 	return &RoleEditView{
 		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
 		Workspace: d.Workspace, Scope: d.Scope,
-		Members: append([]RoleMemberDraft(nil), d.Members...), Create: d.Create, Dirty: d.Dirty,
+		Members: append([]RoleMemberDraft(nil), d.Members...), Create: d.Create, Custom: d.Custom, Dirty: d.Dirty,
 	}
+}
+
+// roleDeleteViewLocked 导出待确认删除快照的深拷贝；无待确认返回 nil。调用方须持有 c.mu。
+func (c *M3Controller) roleDeleteViewLocked() *RoleDeleteView {
+	d := c.roleDelete
+	if d == nil {
+		return nil
+	}
+	return &RoleDeleteView{RoleID: d.RoleID, Name: d.Name, Scope: d.Scope, Workspace: d.Workspace}
+}
+
+// RequestDeleteCustomRole 只设置“删除自定义角色”的本地待确认快照（零命令、零文件改动）。
+// 仅 engine 后端成功加载的 user/workspace 自定义角色可请求；内置/local/不存在/错误行拒绝并记录 Notice。
+func (c *M3Controller) RequestDeleteCustomRole(roleID string) error {
+	roleID = strings.TrimSpace(roleID)
+	m1v := c.m1.View()
+	rt := findRoleTemplateSummary(m1v.RoleTemplates, roleID)
+	if rt == nil {
+		return c.recordNotice(fmt.Errorf("未找到角色模板 %q，无法删除", roleID))
+	}
+	if rt.Error != "" {
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可删除：模板加载失败（%s），未发送任何命令", roleID, rt.Error))
+	}
+	if !rt.CustomEditable {
+		if rt.Source == "builtin" || rt.MembersEditable {
+			return c.recordNotice(fmt.Errorf("角色模板 %q 为内置角色或已由内置路径管理，不可删除；内置角色只可编辑成员或恢复默认，未发送任何命令", roleID))
+		}
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可删除：仅 engine 后端的自定义角色可删除（LocalEngine 只读），未发送任何命令", roleID))
+	}
+	if rt.Source != "user" && rt.Source != "workspace" {
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可删除：自定义角色来源 %q 不是 user/workspace，未发送任何命令", roleID, rt.Source))
+	}
+	workspace := roleTeamWorkspace(m1v)
+	if rt.Source == "workspace" && workspace == "" {
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可删除：无法确定它所属的已打开工作区，未发送任何命令", roleID))
+	}
+	snapshot := &RoleDeleteView{RoleID: rt.ID, Name: rt.Name, Scope: rt.Source, Workspace: workspace}
+	c.m1.clearLocalNotice()
+	c.mu.Lock()
+	c.roleDelete = snapshot
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
+
+// ConfirmDeleteCustomRole 发送精确 delete-role-template；发送前按最新投影复核角色仍可删除且来源/作用域
+// 与快照一致（local/内置/角色消失/来源变化拒绝且零命令）。成功清待确认并关闭匹配的编辑草稿；失败保留
+// 待确认与真实 Notice。删除只走模板命令，不触碰 builtin restore 或 Engine/冻结会话。
+func (c *M3Controller) ConfirmDeleteCustomRole() error {
+	m1v := c.m1.View()
+	c.mu.Lock()
+	snap := c.roleDelete
+	if snap == nil {
+		c.mu.Unlock()
+		return c.recordNotice(errors.New("当前没有待确认删除的自定义角色，未发送任何命令"))
+	}
+	snapshot := *snap
+	c.mu.Unlock()
+
+	rt := findRoleTemplateSummary(m1v.RoleTemplates, snapshot.RoleID)
+	switch {
+	case rt == nil || rt.Error != "":
+		return c.recordNotice(fmt.Errorf("待删除的角色模板 %q 已不存在或加载失败，未发送删除命令", snapshot.RoleID))
+	case !rt.CustomEditable:
+		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可删除：仅 engine 后端的自定义角色可删除（LocalEngine 只读），未发送删除命令", snapshot.RoleID))
+	case (rt.Source != "user" && rt.Source != "workspace") || rt.Source != snapshot.Scope:
+		return c.recordNotice(fmt.Errorf("待删除角色 %q 的生效来源/作用域已变化（原为 %s，当前 %s），未发送删除命令；请取消后重新选择", snapshot.RoleID, snapshot.Scope, rt.Source))
+	}
+	c.mu.Lock()
+	if c.roleDelete == nil || *c.roleDelete != snapshot {
+		c.mu.Unlock()
+		return c.recordNotice(errors.New("待确认删除状态已变化，未发送删除命令"))
+	}
+	c.notice = ""
+	c.mu.Unlock()
+	cmd := Command{Kind: "delete-role-template", Fields: map[string]string{
+		"role": snapshot.RoleID, "workspace": snapshot.Workspace, "scope": snapshot.Scope,
+	}}
+	if err := c.m1.SendCommand(cmd); err != nil {
+		return err // 失败保留待确认；M1 真实错误经 View.Notice 展示
+	}
+	c.mu.Lock()
+	if c.roleDelete != nil && *c.roleDelete == snapshot {
+		c.roleDelete = nil
+	}
+	if c.roleEdit != nil && !c.roleEdit.Create && c.roleEdit.RoleID == snapshot.RoleID &&
+		c.roleEdit.Scope == snapshot.Scope && c.roleEdit.Workspace == snapshot.Workspace {
+		c.roleEdit = nil
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// CancelDeleteCustomRole 只清除本地待确认删除快照（零命令、不改文件/草稿）并清掉本地提示。
+func (c *M3Controller) CancelDeleteCustomRole() {
+	c.m1.clearLocalNotice()
+	c.mu.Lock()
+	c.roleDelete = nil
+	c.notice = ""
+	c.mu.Unlock()
 }

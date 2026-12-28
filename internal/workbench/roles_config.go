@@ -44,6 +44,9 @@ var (
 	// 首字符须为字母或数字，长度 1–32；保留用户输入的大小写，唯一性按大小写不敏感判断。
 	roleMemberLocalIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	roleCustomIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+	roleTemplateEditFields   = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
+	roleTemplateDeleteFields = []string{"role", "workspace", "scope"}
 )
 
 // roleMemberInput 是 Fields["members"] 的单成员 JSON 形态。
@@ -199,8 +202,8 @@ func (b *Backend) roleInstanceByID(id string) (discovery.Instance, error) {
 }
 
 // validateRoleMembersForSave 按 §3.2 校验矩阵逐成员校验 localID/实例/状态/模型，并核对基于
-// 当前生效模板的只读/可写角色约束（不可经本 API 改 sandbox）。返回带显式 agent/model 的
-// MemberDecl 列表（顺序与提交一致，大小写保留）。
+// 当前生效模板的内置只读/可写角色约束（内置 sandbox 不可借保存成员绕过；自定义 sandbox 由调用方
+// 在预检前显式替换）。返回带显式 agent/model 的 MemberDecl 列表（顺序与提交一致，大小写保留）。
 func (b *Backend) validateRoleMembersForSave(role string, base roles.Template, inputs []roleMemberInput) ([]agent.MemberDecl, error) {
 	switch role {
 	case roles.BuiltinAnalyst, roles.BuiltinReviewer:
@@ -384,6 +387,137 @@ func (b *Backend) setRoleMembers(cmd ui.Command) error {
 	return nil
 }
 
+// updateRoleTemplate 实现 update-role-template：只编辑当前生效来源恰为目标 scope 的既有自定义模板。
+// 保留 ID/来源层/Approval/Schema/Owns/Disabled 等高级字段，只替换 Name/Prompt/Sandbox/Members；
+// 复用 create 的内容与成员校验、整组预检和原子写；失败发生在写目标文件/失效缓存前。
+func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
+	if err := checkRoleTemplateFields("update-role-template", cmd.Fields, roleTemplateEditFields); err != nil {
+		return err
+	}
+	role := strings.TrimSpace(cmd.Fields["role"])
+	if err := validateCustomRoleID(role); err != nil {
+		return err
+	}
+	scope, err := normalizeExplicitRoleScope(cmd.Fields["scope"])
+	if err != nil {
+		return err
+	}
+	ws, err := b.checkedRoleWorkspace(cmd.Fields["workspace"], scope == "workspace")
+	if err != nil {
+		return err
+	}
+	name, prompt, sandbox, inputs, err := parseCustomRoleContentFields(cmd.Fields)
+	if err != nil {
+		return err
+	}
+	if scope == "user" && b.globalDir == "" {
+		return errors.New(roleNoGlobalDirReason)
+	}
+
+	all, err := roles.LoadAll(b.globalDir, ws)
+	if err != nil {
+		return fmt.Errorf("workbench: 加载现有角色模板失败，拒绝更新 %q: %w", role, err)
+	}
+	base, found := findRoleTemplateByID(all, role)
+	if !found {
+		return fmt.Errorf("workbench: 目标层不存在自定义角色 %q（scope=%s），拒绝更新", role, scope)
+	}
+	if builtinRoleIDs[base.Decl.ID] || base.Source == "builtin" {
+		return roleScopeMismatchError(role, scope, "builtin")
+	}
+	if base.Source != scope {
+		return roleScopeMismatchError(role, scope, base.Source)
+	}
+	conflicts, err := b.roleIDOutsideTargetFiles(role, ws, scope)
+	if err != nil {
+		return err
+	}
+	if len(conflicts) > 0 {
+		return roleLayerConflictError("更新", role, conflicts)
+	}
+
+	next := base
+	next.Decl.Name = name
+	next.Decl.Prompt = prompt
+	next.Decl.Sandbox = sandbox
+	decls, err := b.validateRoleMembersForSave(role, base, inputs)
+	if err != nil {
+		return err
+	}
+	next.Decl.Members = decls
+	if err := b.preflightRoleTemplate(all, next, role, ws); err != nil {
+		return fmt.Errorf("workbench: 编辑自定义角色 %q 预检失败（未写入模板）: %w", role, err)
+	}
+
+	if scope == "workspace" {
+		err = roles.SaveWorkspaceOverride(ws, next)
+	} else {
+		err = roles.SaveOverride(b.globalDir, next)
+	}
+	if err != nil {
+		return fmt.Errorf("workbench: 更新自定义角色 %q 失败（scope=%s）: %w", role, scope, err)
+	}
+	b.invalidateRoleCatalog()
+	return nil
+}
+
+// deleteRoleTemplate 实现 delete-role-template：仅删除当前生效来源恰为目标 scope 的既有自定义模板文件。
+// 内置/不存在/错 scope/跨层或其它已知工作区同名冲突均拒绝；成功后只失效摘要缓存，下一次 Projection
+// 重新 LoadAll 使角色从 RoleTemplates/RoleOptions 消失。不调 Engine、不改 draft 或冻结会话/旧 run。
+func (b *Backend) deleteRoleTemplate(cmd ui.Command) error {
+	if err := checkRoleTemplateFields("delete-role-template", cmd.Fields, roleTemplateDeleteFields); err != nil {
+		return err
+	}
+	role := strings.TrimSpace(cmd.Fields["role"])
+	if err := validateCustomRoleID(role); err != nil {
+		return err
+	}
+	scope, err := normalizeExplicitRoleScope(cmd.Fields["scope"])
+	if err != nil {
+		return err
+	}
+	ws, err := b.checkedRoleWorkspace(cmd.Fields["workspace"], scope == "workspace")
+	if err != nil {
+		return err
+	}
+	if scope == "user" && b.globalDir == "" {
+		return errors.New(roleNoGlobalDirReason)
+	}
+
+	all, err := roles.LoadAll(b.globalDir, ws)
+	if err != nil {
+		return fmt.Errorf("workbench: 加载现有角色模板失败，拒绝删除 %q: %w", role, err)
+	}
+	base, found := findRoleTemplateByID(all, role)
+	if !found {
+		return fmt.Errorf("workbench: 目标层不存在自定义角色 %q（scope=%s），拒绝删除", role, scope)
+	}
+	if builtinRoleIDs[base.Decl.ID] || base.Source == "builtin" {
+		return roleScopeMismatchError(role, scope, "builtin")
+	}
+	if base.Source != scope {
+		return roleScopeMismatchError(role, scope, base.Source)
+	}
+	conflicts, err := b.roleIDOutsideTargetFiles(role, ws, scope)
+	if err != nil {
+		return err
+	}
+	if len(conflicts) > 0 {
+		return roleLayerConflictError("删除", role, conflicts)
+	}
+
+	if scope == "workspace" {
+		err = roles.RestoreWorkspaceDefault(ws, role)
+	} else {
+		err = roles.RestoreDefault(b.globalDir, role)
+	}
+	if err != nil {
+		return fmt.Errorf("workbench: 删除自定义角色 %q 失败（scope=%s）: %w", role, scope, err)
+	}
+	b.invalidateRoleCatalog()
+	return nil
+}
+
 // restoreRoleDefault 实现 restore-role-default：只删目标 scope 的覆盖文件，不触碰其它 scope；
 // 空 scope=effective 按「工作区覆盖存在 → 删工作区；否则用户覆盖存在 → 删用户；否则 builtin no-op」。
 // 删除后按 workspace>user>builtin 重新生效（可能露出用户覆盖），由下一次 Projection 真实反映。
@@ -498,56 +632,190 @@ func (b *Backend) roleIDTakenByAnyLayer(all []roles.Template, role, ws, scope st
 	return false, nil
 }
 
-// saveRoleTemplate 实现 create-only 的 save-role-template：只创建 enabled 自定义角色，
-// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 仅允许
-// role/workspace/scope/name/prompt/sandbox/members；其他字段一律拒绝，不能借命令写 approval/schema/owns/disabled。
-// 所有校验与同源预检都在落盘前完成；失败零副作用（不写文件/不调 Engine/不失效或污染缓存）。
-func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
-	allowed := map[string]bool{
-		"role": true, "workspace": true, "scope": true, "name": true,
-		"prompt": true, "sandbox": true, "members": true,
+// checkRoleTemplateFields 统一拒绝命令 Fields 的未知键：三个自定义角色写命令只接受各自白名单，
+// 不能借 update/delete 夹带 approval/schema/owns/disabled/ID 等字段绕过身份或高级字段保留规则。
+func checkRoleTemplateFields(command string, fields map[string]string, allowed []string) error {
+	allowedSet := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		allowedSet[k] = true
 	}
 	var unknown []string
-	for k := range cmd.Fields {
-		if !allowed[k] {
+	for k := range fields {
+		if !allowedSet[k] {
 			unknown = append(unknown, k)
 		}
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		return fmt.Errorf("workbench: save-role-template 含未知字段 %q（仅允许 role/workspace/scope/name/prompt/sandbox/members）", strings.Join(unknown, ","))
+		return fmt.Errorf("workbench: %s 含未知字段 %q（仅允许 %s）", command, strings.Join(unknown, ","), strings.Join(allowed, "/"))
 	}
+	return nil
+}
 
-	role := strings.TrimSpace(cmd.Fields["role"])
+// validateCustomRoleID 校验自定义角色 ID 正则并拒绝内置保留名。ID 是小写、路径安全段，避免角色命令
+// 写到用户/工作区角色目录之外，也不允许把内置 analyst/coder/reviewer 当自定义模板操作。
+func validateCustomRoleID(role string) error {
 	if !roleCustomIDPattern.MatchString(role) {
 		return fmt.Errorf("workbench: 自定义角色 ID %q 非法（须为小写字母开头，仅小写字母、数字、_、-，最长 32 字符）", role)
 	}
 	if builtinRoleIDs[role] {
-		return fmt.Errorf("workbench: 角色 ID %q 为内置角色保留名，save-role-template 不能创建/覆盖内置角色", role)
+		return fmt.Errorf("workbench: 角色 ID %q 为内置角色保留名，不能新建、编辑或删除内置角色（内置角色请走成员编辑/恢复默认）", role)
 	}
-	scope := strings.TrimSpace(cmd.Fields["scope"])
+	return nil
+}
+
+// normalizeExplicitRoleScope 供自定义角色写命令校验显式作用域；不接受空值/effective，也不做 scope 迁移。
+func normalizeExplicitRoleScope(raw string) (string, error) {
+	scope := strings.TrimSpace(raw)
 	if scope != "user" && scope != "workspace" {
-		return fmt.Errorf("workbench: 新建角色 scope 必须为 user 或 workspace，收到 %q", cmd.Fields["scope"])
+		return "", fmt.Errorf("workbench: 自定义角色 scope 必须显式指定 user 或 workspace（不支持空=effective），收到 %q", raw)
+	}
+	return scope, nil
+}
+
+// parseCustomRoleContentFields 提取并校验 name/prompt/sandbox/members，供 save/update 共用同一套规则，
+// 避免新建与编辑校验漂移。prompt 保留原文（只校验去空白后非空），name/sandbox 去首尾空白。
+func parseCustomRoleContentFields(fields map[string]string) (name, prompt, sandbox string, inputs []roleMemberInput, err error) {
+	name = strings.TrimSpace(fields["name"])
+	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxCustomRoleNameRunes {
+		return "", "", "", nil, fmt.Errorf("workbench: 自定义角色名称必须为非空有效 UTF-8 文本且不超过 %d 个字符", maxCustomRoleNameRunes)
+	}
+	prompt = fields["prompt"]
+	if strings.TrimSpace(prompt) == "" || !utf8.ValidString(prompt) || len(prompt) > maxCustomRolePromptSize {
+		return "", "", "", nil, fmt.Errorf("workbench: 自定义角色 prompt 必须为非空有效 UTF-8 文本且不超过 %d 字节", maxCustomRolePromptSize)
+	}
+	sandbox = strings.TrimSpace(fields["sandbox"])
+	switch sandbox {
+	case "read-only", "workspace-write":
+	default:
+		return "", "", "", nil, fmt.Errorf("workbench: 自定义角色 sandbox 仅支持 read-only 或 workspace-write，收到 %q", fields["sandbox"])
+	}
+	inputs, err = parseRoleMembers(fields["members"])
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	return name, prompt, sandbox, inputs, nil
+}
+
+// findRoleTemplateByID 在已解析的生效模板列表中定位 ID；调用方用 LoadAll 结果检查来源与高级字段。
+func findRoleTemplateByID(all []roles.Template, role string) (roles.Template, bool) {
+	for _, t := range all {
+		if t.Decl.ID == role {
+			return t, true
+		}
+	}
+	return roles.Template{}, false
+}
+
+// sameExistingRoleFile 区分“目标文件本身”和同名其它文件：Windows 路径大小写不敏感时 os.SameFile
+// 能识别为同一文件；大小写敏感平台上的两个独立文件仍会被当作冲突，不静默漏检。
+func sameExistingRoleFile(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	return aerr == nil && berr == nil && os.SameFile(ai, bi)
+}
+
+// roleIDOutsideTargetFiles 扫描可能遮蔽目标层的角色文件，返回除目标文件本身外所有同 ID（大小写不敏感）
+// 的 .toml 路径：
+//   - scope=user：用户级角色在所有工作区生效，检查 global 用户层 + 所有已知工作区（含恢复会话/本地草稿）
+//   - 显式目标 ws，拒绝 legacy user↔workspace 跨层/跨工作区遮蔽；
+//   - scope=workspace：工作区角色只对目标 ws 生效，其它工作区同名 workspace 角色互不影响，因此只检查
+//     global 用户层（防删除后露出 user 同 ID 或 user 覆盖遮蔽）与目标 ws 自身目录（排除目标文件）。
+//
+// update/delete 用它拒绝会改变生效来源或露出另一层角色的 legacy 遮蔽：不静默修改被遮蔽文件、不删其它层。
+func (b *Backend) roleIDOutsideTargetFiles(role, ws, scope string) ([]string, error) {
+	target := userRoleOverridePath(b.globalDir, role)
+	if scope == "workspace" {
+		target = workspaceRoleOverridePath(ws, role)
+	}
+	dirs := make([]string, 0, 2)
+	if b.globalDir != "" {
+		dirs = append(dirs, filepath.Join(b.globalDir, "roles"))
+	}
+	if scope == "user" {
+		workspaces := append([]string(nil), b.knownWorkspaceDirs()...)
+		if ws != "" {
+			workspaces = append(workspaces, ws)
+		}
+		seenWS := make(map[string]bool, len(workspaces))
+		for _, work := range workspaces {
+			clean := cleanOptionalDir(work)
+			if clean == "" || seenWS[clean] {
+				continue
+			}
+			seenWS[clean] = true
+			dirs = append(dirs, filepath.Join(clean, ".coagents", "roles"))
+		}
+	} else if ws != "" {
+		dirs = append(dirs, filepath.Join(cleanOptionalDir(ws), ".coagents", "roles"))
+	}
+	var conflicts []string
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("workbench: 检查角色目录 %s 失败: %w", dir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".toml") {
+				continue
+			}
+			id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+			if !strings.EqualFold(id, role) {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			if sameExistingRoleFile(path, target) {
+				continue
+			}
+			conflicts = append(conflicts, path)
+		}
+	}
+	sort.Strings(conflicts)
+	return conflicts, nil
+}
+
+// roleScopeMismatchError 说明 update/delete 目标层与当前生效来源不一致；不提供自动 scope 迁移或
+// 代删另一层文件，避免把遮蔽修复变成静默跨层改写。
+func roleScopeMismatchError(role, scope, actualSource string) error {
+	if actualSource == "builtin" {
+		return fmt.Errorf("workbench: 角色 %q 是内置角色（无自定义模板），不支持自定义角色编辑/删除，内置角色请走成员编辑或恢复默认", role)
+	}
+	return fmt.Errorf("workbench: 角色 %q 当前生效来源为 %s，不属于目标 scope=%s（该层不存在自定义模板或被另一层覆盖），拒绝操作；不支持 scope 迁移；若同 ID 存在跨层/跨工作区重复文件请手工清理后再试", role, actualSource, scope)
+}
+
+// roleLayerConflictError 把 legacy 同名文件列表拼成可操作的拒绝原因。
+func roleLayerConflictError(command, role string, conflicts []string) error {
+	return fmt.Errorf("workbench: 角色 ID %q 还存在于其它层或其它已知工作区（%s），存在 legacy 跨层遮蔽风险，拒绝%s；请手工清理重复文件后再试", role, strings.Join(conflicts, ", "), command)
+}
+
+// saveRoleTemplate 实现 create-only 的 save-role-template：只创建 enabled 自定义角色，
+// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 仅允许
+// role/workspace/scope/name/prompt/sandbox/members；其他字段一律拒绝，不能借命令写 approval/schema/owns/disabled。
+// 所有校验与同源预检都在落盘前完成；失败零副作用（不写文件/不调 Engine/不失效或污染缓存）。
+func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
+	if err := checkRoleTemplateFields("save-role-template", cmd.Fields, roleTemplateEditFields); err != nil {
+		return err
+	}
+
+	role := strings.TrimSpace(cmd.Fields["role"])
+	if err := validateCustomRoleID(role); err != nil {
+		return err
+	}
+	scope, err := normalizeExplicitRoleScope(cmd.Fields["scope"])
+	if err != nil {
+		return err
 	}
 	ws, err := b.checkedRoleWorkspace(cmd.Fields["workspace"], scope == "workspace")
 	if err != nil {
 		return err
 	}
-	name := strings.TrimSpace(cmd.Fields["name"])
-	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxCustomRoleNameRunes {
-		return fmt.Errorf("workbench: 自定义角色名称必须为非空有效 UTF-8 文本且不超过 %d 个字符", maxCustomRoleNameRunes)
-	}
-	prompt := cmd.Fields["prompt"]
-	if strings.TrimSpace(prompt) == "" || !utf8.ValidString(prompt) || len(prompt) > maxCustomRolePromptSize {
-		return fmt.Errorf("workbench: 自定义角色 prompt 必须为非空有效 UTF-8 文本且不超过 %d 字节", maxCustomRolePromptSize)
-	}
-	sandbox := strings.TrimSpace(cmd.Fields["sandbox"])
-	switch sandbox {
-	case "read-only", "workspace-write":
-	default:
-		return fmt.Errorf("workbench: 自定义角色 sandbox 仅支持 read-only 或 workspace-write，收到 %q", cmd.Fields["sandbox"])
-	}
-	inputs, err := parseRoleMembers(cmd.Fields["members"])
+	name, prompt, sandbox, inputs, err := parseCustomRoleContentFields(cmd.Fields)
 	if err != nil {
 		return err
 	}

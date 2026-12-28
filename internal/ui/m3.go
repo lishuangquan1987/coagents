@@ -81,15 +81,17 @@ type M3View struct {
 	// 角色成员编辑器只列 available 选项。
 	// DiscoveryScanning/DiscoverySkipped/DiscoveryStatus/DiscoveryError 是发现层只读状态（值拷贝自投影），
 	// 仅用于“本机 Agent CLI”总览展示扫描中/跳过/错误等真实状态；不新增扫描或探测能力。
-	// RoleEdit 是 controller 本地的角色成员编辑草稿（不持久化、不改投影）；无草稿时为 nil。
+	// RoleEdit 是 controller 本地的角色编辑草稿（新建/内置成员/自定义角色全字段，不持久化、不改投影）；无草稿时为 nil。
+	// RoleDelete 是 controller 本地“删除自定义角色”待确认快照；无待确认时为 nil。两者都不是投影事实。
 	RoleTemplates       []RoleTemplateSummary
-	RoleCatalogEditable bool // 仅 engine 后端可新建自定义角色；LocalEngine 为 false
+	RoleCatalogEditable bool // 仅 engine 后端可新建/编辑/删除自定义角色；LocalEngine 为 false
 	DiscoveryInstances  []DriverInstance
 	DiscoveryScanning   bool
 	DiscoverySkipped    bool
 	DiscoveryStatus     string
 	DiscoveryError      string
 	RoleEdit            *RoleEditView
+	RoleDelete          *RoleDeleteView
 }
 
 // M3Controller 协调 M1 会话命令、群聊展示状态（折叠/草稿/排队）与成员详情导航。
@@ -132,9 +134,11 @@ type M3Controller struct {
 	cardSubmitting *m3CardSubmitting
 	// sessionEpoch 在 resetSessionViewLocked 时递增；切换会话前启动的异步确认完成后据此不把结果写回新会话。
 	sessionEpoch uint64
-	// roleEdit 是角色成员编辑器的本地草稿（P7a）；仅由角色编辑方法修改，保存/恢复/取消/切换会话时清空。
+	// roleEdit 是角色编辑器的本地草稿（P7a 内置成员；Round45 新建；Round46 自定义全字段）；仅由角色编辑方法修改，保存/恢复/取消/切换会话时清空。
 	// 它不是投影事实，保存成功后不本地改 RoleTemplates，下一次 View 读真实投影。
 	roleEdit *roleEditDraft
+	// roleDelete 是删除自定义角色的本地待确认快照；Request 只设置，Confirm 成功后清，失败保留；取消/切换会话/Close 清。
+	roleDelete *RoleDeleteView
 }
 
 // NewM3Controller 创建绑定 M1Engine 的 M3 桌面控制器。
@@ -1031,6 +1035,7 @@ func (c *M3Controller) resetSessionViewLocked() {
 	c.cardDrafts = nil
 	c.pendingConfirm = nil
 	c.roleEdit = nil
+	c.roleDelete = nil
 	c.sessionEpoch++
 	c.cardSubmitting = nil
 	mode := detailModeForWidth(c.width)
@@ -1449,6 +1454,7 @@ func (c *M3Controller) View() M3View {
 		DiscoveryStatus:     p.Discovery.Status,
 		DiscoveryError:      p.Discovery.Error,
 		RoleEdit:            c.roleEditViewLocked(),
+		RoleDelete:          c.roleDeleteViewLocked(),
 	}
 	if v.ChatRunID == "" {
 		v.ChatRunID = c.inbox.RunID

@@ -521,19 +521,23 @@ type M3Actions struct {
 	SetReviewedDiff   func(v bool)
 	ConfirmCardAction func(cardID, action string) bool
 	CancelCardConfirm func()
-	// 角色团队成员配置回调（P7a）：只把用户意图交给 M3Controller 本地草稿或 Backend 局部模板命令
-	// （set-role-members/restore-role-default），不改冻结会话规则、不发 Engine 命令。SaveRoleDraft
-	// 返回 true 仅表示命令被接受；成功后由下一次 View 的真实投影更新角色行。
-	OpenRoleEditor     func(roleID string)
-	CloseRoleEditor    func()
-	OpenNewRoleEditor  func()
-	SetRoleDraftField  func(field, value string)
-	AddRoleMember      func()
-	RemoveRoleMember   func(index int)
-	SetRoleMemberField func(index int, field, value string)
-	SetRoleDraftScope  func(scope string)
-	SaveRoleDraft      func() bool
-	RestoreRoleDefault func(roleID, scope string)
+	// 角色团队成员配置回调（P7a/Round46）：只把用户意图交给 M3Controller 本地草稿/待确认快照或
+	// Backend 局部模板命令（set-role-members/restore-role-default/save-role-template/
+	// update-role-template/delete-role-template），不改冻结会话规则、不发 Engine 命令。
+	// SaveRoleDraft 返回 true 仅表示命令被接受；成功后由下一次 View 的真实投影更新角色行。
+	OpenRoleEditor          func(roleID string)
+	CloseRoleEditor         func()
+	OpenNewRoleEditor       func()
+	SetRoleDraftField       func(field, value string)
+	AddRoleMember           func()
+	RemoveRoleMember        func(index int)
+	SetRoleMemberField      func(index int, field, value string)
+	SetRoleDraftScope       func(scope string)
+	SaveRoleDraft           func() bool
+	RestoreRoleDefault      func(roleID, scope string)
+	RequestDeleteCustomRole func(roleID string)
+	ConfirmDeleteCustomRole func()
+	CancelDeleteCustomRole  func()
 }
 
 // RenderM3Desktop 用 mygo-antdesign v2 控件把 M3View 渲染为保留模式控件树。
@@ -697,6 +701,15 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.RestoreRoleDefault == nil {
 		in.RestoreRoleDefault = func(roleID, scope string) { _ = c.RestoreRoleDefault(roleID, scope) }
+	}
+	if in.RequestDeleteCustomRole == nil {
+		in.RequestDeleteCustomRole = func(roleID string) { _ = c.RequestDeleteCustomRole(roleID) }
+	}
+	if in.ConfirmDeleteCustomRole == nil {
+		in.ConfirmDeleteCustomRole = func() { _ = c.ConfirmDeleteCustomRole() }
+	}
+	if in.CancelDeleteCustomRole == nil {
+		in.CancelDeleteCustomRole = c.CancelDeleteCustomRole
 	}
 	return in
 }
