@@ -228,7 +228,7 @@ func TestP48CustomRoleDisableReenableScopesAndRestart(t *testing.T) {
 
 // TestP48CustomRoleEnabledRejectsInvalidAndSaveStaysCreateOnly 覆盖 update-role-template 的 enabled
 // 非法值（空/大小写/1/yes/带空格）全部在写前拒绝且零文件/Projection/Engine/Fake 副作用；save-role-template
-// 白名单仍固定 7 字段、不接受 enabled（真/假值均拒绝），合法创建仍恒启用。
+// save 白名单为 9 字段（schema/owns 可选），仍不接受 enabled（真/假值均拒绝），合法创建仍恒启用。
 func TestP48CustomRoleEnabledRejectsInvalidAndSaveStaysCreateOnly(t *testing.T) {
 	env := p45NewEnv(t)
 	ws := env.f.repo

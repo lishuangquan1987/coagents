@@ -197,10 +197,10 @@ func TestP49CustomRoleAdvancedTester1024(t *testing.T) {
 	}
 }
 
-// TestP49CreateAndBuiltinHideAdvancedControls 用 1584×1067 Tester 验证新建自定义角色与内置模板编辑
-// 都不显示高级编辑控件（输出 Schema/审批策略/产出白名单）；Create 仍显示旧表单/保存范围，内置模板仍
-// 显示启用状态与只读 Sandbox。
-func TestP49CreateAndBuiltinHideAdvancedControls(t *testing.T) {
+// TestP49CreateShowsAdvancedBuiltinHidesAdvanced 用 1584×1067 Tester 验证 Round50 后新建自定义角色
+// 显示高级编辑控件（输出 Schema/只读审批策略/产出白名单，默认 none/never/[]）但仍不显示启用状态；
+// 内置模板编辑仍隐藏高级区，保留启用状态与只读 Sandbox。
+func TestP49CreateShowsAdvancedBuiltinHidesAdvanced(t *testing.T) {
 	t.Run("create", func(t *testing.T) {
 		eng := &m3RoleCreateFake{m3FakeEngine: &m3FakeEngine{proj: p7UIProjection(true)}}
 		c := NewM3Controller(eng)
@@ -213,12 +213,17 @@ func TestP49CreateAndBuiltinHideAdvancedControls(t *testing.T) {
 		}, 1584, 1067)
 		defer tt.Close()
 		tt.Frame()
-		if !tt.HasText("新建自定义角色") || !tt.HasText("保存范围") || !tt.HasText("创建角色") {
-			t.Fatalf("新建自定义角色表单应继续显示旧字段/入口；texts=%v", tt.Texts())
+		for _, want := range []string{
+			"新建自定义角色", "保存范围", "创建角色", "输出 Schema", "审批策略",
+			"当前 Approval：never", "固定/不可编辑", "产出白名单（owns）", "无（none）",
+		} {
+			if !tt.HasText(want) {
+				t.Fatalf("新建自定义角色表单应显示 %q；texts=%v", want, tt.Texts())
+			}
 		}
-		for _, unwanted := range []string{"输出 Schema", "审批策略", "产出白名单（owns）", "无（none）", "启用状态"} {
+		for _, unwanted := range []string{"启用状态", "启用（新会话可选）", "停用（新会话不可选）"} {
 			if tt.HasText(unwanted) {
-				t.Fatalf("新建自定义角色表单不应显示高级/启停控件文案 %q；texts=%v", unwanted, tt.Texts())
+				t.Fatalf("新建自定义角色表单仍不应显示启停控件文案 %q；texts=%v", unwanted, tt.Texts())
 			}
 		}
 	})

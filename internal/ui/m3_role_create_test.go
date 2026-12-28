@@ -28,6 +28,16 @@ func (f *m3RoleCreateFake) Submit(cmd Command) error {
 		return err
 	}
 	role := strings.TrimSpace(cmd.Fields["role"])
+	schema := strings.TrimSpace(cmd.Fields["schema"])
+	if schema == "" {
+		schema = "none"
+	}
+	owns := []string{}
+	if raw, ok := cmd.Fields["owns"]; ok && strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &owns); err != nil {
+			return err
+		}
+	}
 	summaries := make([]RoleMemberSummary, 0, len(members))
 	for _, m := range members {
 		summaries = append(summaries, RoleMemberSummary{
@@ -38,7 +48,8 @@ func (f *m3RoleCreateFake) Submit(cmd Command) error {
 	}
 	f.proj.RoleTemplates = append(f.proj.RoleTemplates, RoleTemplateSummary{
 		ID: role, Name: cmd.Fields["name"], Enabled: true, Source: cmd.Fields["scope"],
-		Members: summaries, Sandbox: cmd.Fields["sandbox"], Modified: true,
+		Members: summaries, Sandbox: cmd.Fields["sandbox"], Prompt: cmd.Fields["prompt"], Modified: true,
+		Approval: "never", Schema: schema, Owns: owns, CustomEditable: true,
 	})
 	return nil
 }
@@ -114,6 +125,7 @@ func TestM3RoleCreateControllerLifecycle(t *testing.T) {
 	e := v.RoleEdit
 	if e == nil || !e.Create || e.RoleID != "" || e.Name != "" || e.Prompt != "" || e.Dirty ||
 		e.Scope != "user" || e.Sandbox != "read-only" || e.Workspace != p7UIWorkspace ||
+		e.Approval != "never" || e.Schema != "none" || len(e.Owns) != 0 || e.OwnsText != "" ||
 		len(e.Members) != 1 || e.Members[0] != (RoleMemberDraft{AgentID: "dsh-a"}) {
 		t.Fatalf("新建角色初始草稿不符：%+v", e)
 	}
@@ -181,6 +193,7 @@ func TestM3RoleCreateControllerLifecycle(t *testing.T) {
 		"role": "security", "workspace": p7UIWorkspace, "scope": "user", "name": "安全审阅",
 		"prompt": "你是安全审阅者。\n保留 \"引号\" 与 '''。", "sandbox": "workspace-write",
 		"members": `[{"localId":"lead","agent":"dsh-a","model":"model-b"},{"localId":"helper","agent":"dsh-b","model":"model-c"}]`,
+		"schema":  "none", "owns": "[]",
 	}
 	if !reflect.DeepEqual(cmd.Fields, wantFields) {
 		t.Fatalf("save-role-template 契约不符：got=%+v want=%+v", cmd.Fields, wantFields)
@@ -194,7 +207,8 @@ func TestM3RoleCreateControllerLifecycle(t *testing.T) {
 	}
 	rt := findRoleTemplateSummary(v.RoleTemplates, "security")
 	if rt == nil || rt.Name != "安全审阅" || rt.Source != "user" || !rt.Modified || rt.Sandbox != "workspace-write" ||
-		len(rt.Members) != 2 || rt.Members[0].AgentID != "dsh-a" || rt.Members[1].Model != "model-c" {
+		len(rt.Members) != 2 || rt.Members[0].AgentID != "dsh-a" || rt.Members[1].Model != "model-c" ||
+		rt.Approval != "never" || rt.Schema != "none" || len(rt.Owns) != 0 {
 		t.Fatalf("保存后角色团队投影未刷新：%+v", rt)
 	}
 
@@ -356,8 +370,10 @@ func TestM3RoleCreateTesterClickAndSave(t *testing.T) {
 		t.Fatalf("Tester 点击创建应只发一条 save-role-template：%+v", eng.cmds)
 	}
 	fields := eng.cmds[0].Fields
-	if fields["role"] != "security" || fields["name"] != "安全审阅" || fields["prompt"] != "你是安全审阅者。只报告，不修改。" ||
-		fields["sandbox"] != "read-only" || fields["scope"] != "user" || fields["workspace"] != p7UIWorkspace {
+	if len(fields) != 9 || fields["role"] != "security" || fields["name"] != "安全审阅" ||
+		fields["prompt"] != "你是安全审阅者。只报告，不修改。" ||
+		fields["sandbox"] != "read-only" || fields["scope"] != "user" || fields["workspace"] != p7UIWorkspace ||
+		fields["schema"] != "none" || fields["owns"] != "[]" {
 		t.Fatalf("Tester 表单字段未正确进入创建命令：%+v", fields)
 	}
 	var members []roleMemberWire

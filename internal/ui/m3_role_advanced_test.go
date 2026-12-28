@@ -371,19 +371,23 @@ func TestP49CustomRoleAdvancedControllerSaveClearDisabledFailure(t *testing.T) {
 	}
 }
 
-// TestP49CreateBuiltinMemberRejectAdvancedFields 覆盖 Create 不显示且拒绝 schema/owns（approval 只读、
-// enabled 仍拒绝），BuiltinTemplate 仍只支持 name/prompt/enabled、拒绝 schema/owns/approval，旧内置
-// 成员编辑草稿仍只允许成员/保存范围；拒绝均保留原值、Notice、零命令。
+// TestP49CreateBuiltinMemberRejectAdvancedFields 覆盖 Round50 后 Create 已允许 schema/owns（默认 none/[]、
+// approval 只读 never、enabled 仍拒绝），而 BuiltinTemplate 仍只支持 name/prompt/enabled、拒绝
+// schema/owns/approval，旧内置成员编辑草稿仍只允许成员/保存范围；拒绝均保留原值、Notice、零命令。
 func TestP49CreateBuiltinMemberRejectAdvancedFields(t *testing.T) {
-	// Create：默认 none/空，拒绝高级字段且不落 Dirty。
+	// Create：默认 Approval=never/Schema=none/Owns=[]；非法 schema/approval/enabled 仍拒绝，
+	// 合法 schema/owns 现已允许且只改本地草稿。
 	engCreate := &m3RoleCreateFake{m3FakeEngine: &m3FakeEngine{proj: p7UIProjection(true)}}
 	cCreate := NewM3Controller(engCreate)
 	if err := cCreate.OpenNewRoleEditor(); err != nil {
 		t.Fatalf("OpenNewRoleEditor: %v", err)
 	}
+	if e := cCreate.View().RoleEdit; e == nil || !e.Create || e.Approval != "never" || e.Schema != "none" ||
+		len(e.Owns) != 0 || e.OwnsText != "" {
+		t.Fatalf("Create 初始高级默认应为 Approval=never/Schema=none/Owns=[]/OwnsText=\"\"：%+v", e)
+	}
 	for _, tc := range []struct{ field, value, want string }{
-		{"schema", "review", "仅编辑已有自定义角色"},
-		{"owns", `["outbox/report.md"]`, "仅编辑已有自定义角色"},
+		{"schema", "unknown", "非法"},
 		{"approval", "never", "只读固定"},
 		{"enabled", "false", "始终启用"},
 	} {
@@ -392,7 +396,7 @@ func TestP49CreateBuiltinMemberRejectAdvancedFields(t *testing.T) {
 			t.Fatalf("Create 设置 %s=%q 应拒绝并含 %q：%v", tc.field, tc.value, tc.want, err)
 		}
 		e := cCreate.View().RoleEdit
-		if e == nil || !e.Create || e.Enabled || e.Schema != "" || e.Approval != "" || len(e.Owns) != 0 || e.Dirty {
+		if e == nil || !e.Create || e.Enabled || e.Schema != "none" || e.Approval != "never" || len(e.Owns) != 0 || e.Dirty {
 			t.Fatalf("Create 被拒 %s=%q 后必须保留默认状态且不置 Dirty：%+v", tc.field, tc.value, e)
 		}
 		if notice := cCreate.View().Notice; !strings.Contains(notice, tc.want) {
@@ -401,6 +405,19 @@ func TestP49CreateBuiltinMemberRejectAdvancedFields(t *testing.T) {
 	}
 	if len(engCreate.cmds) != 0 {
 		t.Fatalf("Create 高级字段被拒不得发命令：%+v", engCreate.cmds)
+	}
+	if err := cCreate.SetRoleDraftField("schema", "verdict"); err != nil {
+		t.Fatalf("Create 合法 schema=verdict 应允许：%v", err)
+	}
+	if err := cCreate.SetRoleDraftField("owns", "outbox/report.md, outbox/verdict.json"); err != nil {
+		t.Fatalf("Create 合法 owns 应允许：%v", err)
+	}
+	if e := cCreate.View().RoleEdit; e == nil || e.Schema != "verdict" || len(e.Owns) != 2 ||
+		e.OwnsText != "outbox/report.md, outbox/verdict.json" || !e.Dirty {
+		t.Fatalf("Create 合法 schema/owns 应写入草稿：%+v", e)
+	}
+	if len(engCreate.cmds) != 0 {
+		t.Fatalf("Create 本地 schema/owns 输入不得发命令：%+v", engCreate.cmds)
 	}
 
 	// BuiltinTemplate：仍只允许 name/prompt/enabled，拒绝 schema/owns/approval。

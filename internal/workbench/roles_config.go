@@ -46,7 +46,7 @@ var (
 	roleMemberLocalIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	roleCustomIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
-	roleTemplateCreateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
+	roleTemplateCreateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members", "schema", "owns"}
 	roleTemplateUpdateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members", "enabled", "schema", "owns"}
 	roleTemplateDeleteFields  = []string{"role", "workspace", "scope"}
 	builtinTemplateEditFields = []string{"role", "workspace", "scope", "name", "prompt", "enabled"}
@@ -752,7 +752,7 @@ func (b *Backend) roleIDTakenByAnyLayer(all []roles.Template, role, ws, scope st
 }
 
 // checkRoleTemplateFields 统一拒绝命令 Fields 的未知键：自定义角色 create/update/delete 只接受各自
-// 白名单（create 固定 7 字段，不接受 enabled/schema/owns；update 10 字段，enabled/schema/owns 可选），
+// 白名单（create 9 字段，schema/owns 可选、不接受 enabled；update 10 字段，enabled/schema/owns 可选），
 // 不能夹带 approval/description/disabled/ID 等字段绕过身份或高级字段保留规则。
 func checkRoleTemplateFields(command string, fields map[string]string, allowed []string) error {
 	allowedSet := make(map[string]bool, len(allowed))
@@ -973,9 +973,9 @@ func roleLayerConflictError(command, role string, conflicts []string) error {
 }
 
 // saveRoleTemplate 实现 create-only 的 save-role-template：只创建 enabled 自定义角色，
-// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 固定为
-// role/workspace/scope/name/prompt/sandbox/members；不接受 enabled（创建恒启用），
-// 其他字段一律拒绝，不能借命令写 approval/schema/owns/disabled。
+// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 为 9 个：
+// role/workspace/scope/name/prompt/sandbox/members 加可选 schema/owns；缺省 schema=none、
+// owns=[]，approval 恒 never。不接受 enabled（创建恒启用）及 approval/description/disabled 等。
 // 所有校验与同源预检都在落盘前完成；失败零副作用（不写文件/不调 Engine/不失效或污染缓存）。
 func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
 	if err := checkRoleTemplateFields("save-role-template", cmd.Fields, roleTemplateCreateFields); err != nil {
@@ -998,6 +998,17 @@ func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
 	if err != nil {
 		return err
 	}
+	schemaValue, hasSchema, err := parseCustomRoleSchemaField(cmd.Fields)
+	if err != nil {
+		return fmt.Errorf("workbench: 新建自定义角色 %q 的 schema 校验失败（未写入模板）: %w", role, err)
+	}
+	if !hasSchema {
+		schemaValue = "none"
+	}
+	owns, _, err := parseCustomRoleOwnsField(cmd.Fields)
+	if err != nil {
+		return fmt.Errorf("workbench: 新建自定义角色 %q 的 owns 校验失败（未写入模板）: %w", role, err)
+	}
 	if scope == "user" && b.globalDir == "" {
 		return errors.New(roleNoGlobalDirReason)
 	}
@@ -1015,13 +1026,17 @@ func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
 	}
 
 	next := roles.Template{Decl: agent.RoleDecl{
-		ID: role, Name: name, Sandbox: sandbox, Approval: "never", Schema: "none", Prompt: prompt,
+		ID: role, Name: name, Sandbox: sandbox, Approval: "never", Schema: schemaValue, Prompt: prompt,
+		Owns: append([]string(nil), owns...),
 	}}
 	decls, err := b.validateRoleMembersForSave(role, next, inputs)
 	if err != nil {
 		return err
 	}
 	next.Decl.Members = decls
+	if err := roles.ValidateTemplate(next); err != nil {
+		return fmt.Errorf("workbench: 新建自定义角色 %q 高级字段校验失败（未写入模板）: %w", role, err)
+	}
 	preflightAll := append(append([]roles.Template(nil), all...), next)
 	if err := b.preflightRoleTemplate(preflightAll, next, role, ws); err != nil {
 		return fmt.Errorf("workbench: 新建自定义角色 %q 预检失败（未写入模板）: %w", role, err)

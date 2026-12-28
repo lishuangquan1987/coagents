@@ -423,9 +423,9 @@ func m3RoleSchemaItems() []ant.SelectItem[string] {
 	}
 }
 
-// renderM3RoleAdvancedFields 仅渲染在既有自定义角色编辑器中：输出 Schema 可编辑、审批策略只读固定、
-// 产出白名单（owns）自由输入；三者共用 m3RoleTeamSignals，由 View.RoleEdit 单向回填。Create/内置模板
-// 不调用本函数，保持默认 none/never/[] 或旧布局。
+// renderM3RoleAdvancedFields 渲染在新建自定义角色与既有自定义角色编辑器中：输出 Schema 可编辑、
+// 审批策略只读固定（Create 为 never）、产出白名单（owns）自由输入；三者共用 m3RoleTeamSignals，由
+// View.RoleEdit 单向回填。内置模板/内置成员不调用本函数，保持旧布局/文案。
 func renderM3RoleAdvancedFields(edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
 		ant.Paragraph("输出 Schema", ant.TextSecondary())
@@ -465,11 +465,11 @@ func renderM3RoleAdvancedFields(edit RoleEditView, actions M3Actions, sigs *m3Ro
 	ant.Paragraph("高级字段只写该自定义角色模板，仅影响之后新建/冻结的会话；不将自定义角色变成 analyst/coder/reviewer 工作流角色，也不改动已冻结会话/旧 run。", ant.TextSecondary())
 }
 
-// renderM3RoleEditor 渲染当前角色的内联编辑区：新建/编辑自定义角色显示名称/Prompt/Sandbox/成员
-// （编辑已有自定义角色另有启用/停用、输出 Schema、只读审批策略与 owns 白名单；ID/作用域只读不可改；
-// 新建 ID 可填且恒启用、无高级字段）；内置角色保持既有成员编辑，内置模板编辑显示名称/Prompt/启用停用
-// （Sandbox 只读、无成员区/无高级编辑）。每成员一行 localId / 可用实例 / 模型 / 移除；下方添加成员、
-// 保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
+// renderM3RoleEditor 渲染当前角色的内联编辑区：新建/编辑自定义角色显示名称/Prompt/Sandbox/成员/
+// 输出 Schema/只读审批策略/owns 白名单（编辑已有自定义角色另有启用/停用；ID/作用域只读不可改；
+// 新建 ID 可填、恒启用且 approval 固定 never，schema/owns 可在创建时选填默认 none/[]）；内置角色保持
+// 既有成员编辑，内置模板编辑显示名称/Prompt/启用停用（Sandbox 只读、无成员区/无高级编辑）。每成员一行
+// localId / 可用实例 / 模型 / 移除；下方添加成员、保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
 func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	instItems := m3RoleInstanceOptions(v.DiscoveryInstances)
 	title := "编辑成员 · " + edit.RoleID
@@ -486,7 +486,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			if edit.Create || edit.Custom {
 				if edit.Create {
-					ant.Paragraph("创建新的自定义角色（名称/Prompt/Sandbox/成员）；保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run，仅影响下一次新建会话；创建后可在角色行继续编辑或删除。", ant.TextSecondary())
+					ant.Paragraph("创建新的自定义角色（名称/Prompt/Sandbox/成员；schema/owns 可选，默认 none/[]；approval 固定只读 never）；保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run，仅影响下一次新建会话；创建后可在角色行继续编辑或删除。", ant.TextSecondary())
 				} else {
 					ant.Paragraph("只修改名称/Prompt/Sandbox/启用状态、成员与高级字段（schema/owns）；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
 				}
@@ -541,6 +541,8 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				})
 				if edit.Custom {
 					renderM3RoleEnabledControl(edit, actions, sigs, "可重新启用。")
+				}
+				if edit.Custom || edit.Create {
 					renderM3RoleAdvancedFields(edit, actions, sigs)
 				}
 			} else if edit.BuiltinTemplate {

@@ -378,7 +378,7 @@ func TestP49CustomRoleAdvancedFixturePreservesApprovalAndDescription(t *testing.
 // TestP49CustomRoleAdvancedInvalidMatrixAndCreateOnly 覆盖 update 显式 schema/owns 的全部非法输入：
 // schema 空/大小写/前后空格/未知；owns 非 JSON/null/对象/字符串/尾随垃圾/数字/null 元素/非 outbox/
 // 越界/点段/.git/空元素/未闭合/超上限；均报错且包含位置说明与未写入，文件/Projection/Engine/Fake 零变化。
-// save 仍拒绝 schema/owns/enabled；update 带 approval（即使 "never"）仍按未知字段拒绝。
+// save 仍拒绝 enabled（schema/owns 已在 Round50 开放给新建，见 P50）；update 带 approval（即使 "never"）仍按未知字段拒绝。
 func TestP49CustomRoleAdvancedInvalidMatrixAndCreateOnly(t *testing.T) {
 	env := p45NewEnv(t)
 	ws := env.f.repo
@@ -471,8 +471,6 @@ func TestP49CustomRoleAdvancedInvalidMatrixAndCreateOnly(t *testing.T) {
 	})
 
 	for _, tc := range []struct{ key, value string }{
-		{key: "schema", value: "review"},
-		{key: "owns", value: `["outbox/report.md"]`},
 		{key: "enabled", value: "false"},
 	} {
 		t.Run("save_rejects_"+tc.key, func(t *testing.T) {

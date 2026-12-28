@@ -145,9 +145,9 @@ func TestP45SaveRoleTemplateRejectsInvalidMatrix(t *testing.T) {
 			f["approval"] = "always"
 			return f
 		}, want: "未知字段"},
-		{name: "unknown command field schema", build: func() map[string]string {
-			f := newFields("unknown-field-schema")
-			f["schema"] = "review"
+		{name: "unknown command field description", build: func() map[string]string {
+			f := newFields("unknown-field-description")
+			f["description"] = "不应借 save 设置的描述"
 			return f
 		}, want: "未知字段"},
 	}
