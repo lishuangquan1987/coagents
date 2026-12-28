@@ -268,3 +268,71 @@ func TestP50CreateAdvancedFailureRetainsDraftAndEmptyOwns(t *testing.T) {
 		}
 	})
 }
+
+// TestP51CreateAdvancedDraftResetsAfterCloseOrSwitch 覆盖 Round50 可选建议：Create 设 schema verdict+
+// owns raw 后 Close 或切会话清除草稿，再次 Open 必须是全新默认（Approval never/Schema none/Owns=[]/
+// OwnsText=""/Dirty=false），不能保留上次高级输入或脏标记，且全程零命令。
+func TestP51CreateAdvancedDraftResetsAfterCloseOrSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clear func(t *testing.T, c *M3Controller, eng *m3RoleCreateFake)
+	}{
+		{
+			name: "CloseRoleEditor",
+			clear: func(t *testing.T, c *M3Controller, _ *m3RoleCreateFake) {
+				c.CloseRoleEditor()
+			},
+		},
+		{
+			name: "SelectSession",
+			clear: func(t *testing.T, c *M3Controller, _ *m3RoleCreateFake) {
+				if err := c.SelectSession("s2"); err != nil {
+					t.Fatalf("SelectSession(s2): %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &m3RoleCreateFake{m3FakeEngine: &m3FakeEngine{proj: m3RoleCreateProjection(true)}}
+			c := NewM3Controller(eng)
+			if err := c.OpenNewRoleEditor(); err != nil {
+				t.Fatalf("首次 OpenNewRoleEditor: %v", err)
+			}
+			if err := c.SetRoleDraftField("role", "temporary"); err != nil {
+				t.Fatalf("Set role: %v", err)
+			}
+			if err := c.SetRoleDraftField("name", "临时高级草稿"); err != nil {
+				t.Fatalf("Set name: %v", err)
+			}
+			if err := c.SetRoleDraftField("schema", "verdict"); err != nil {
+				t.Fatalf("Set schema verdict: %v", err)
+			}
+			const rawOwns = "outbox/report.md, outbox/verdict.json"
+			if err := c.SetRoleDraftField("owns", rawOwns); err != nil {
+				t.Fatalf("Set owns: %v", err)
+			}
+			if e := c.View().RoleEdit; e == nil || !e.Create || !e.Dirty || e.Schema != "verdict" ||
+				len(e.Owns) != 2 || e.OwnsText != rawOwns || e.Name != "临时高级草稿" {
+				t.Fatalf("清除前 Create 高级草稿状态不符：%+v", e)
+			}
+			if len(eng.cmds) != 0 {
+				t.Fatalf("仅设置 Create 本地高级草稿不得发命令：cmds=%+v", eng.cmds)
+			}
+			tc.clear(t, c, eng)
+			if e := c.View().RoleEdit; e != nil {
+				t.Fatalf("%s 后旧 Create 草稿应清除：%+v", tc.name, e)
+			}
+			if err := c.OpenNewRoleEditor(); err != nil {
+				t.Fatalf("%s 后重新 OpenNewRoleEditor: %v", tc.name, err)
+			}
+			e := c.View().RoleEdit
+			if e == nil || !e.Create || e.Approval != "never" || e.Schema != "none" ||
+				len(e.Owns) != 0 || e.OwnsText != "" || e.Dirty || e.RoleID != "" || e.Name != "" || e.Prompt != "" {
+				t.Fatalf("%s 后重新打开 Create 应为 fresh 默认（never/none/[]/\"\"/Dirty=false）：%+v", tc.name, e)
+			}
+			if len(eng.cmds) != 0 {
+				t.Fatalf("%s 后重新打开 Create 仍不得发命令：cmds=%+v", tc.name, eng.cmds)
+			}
+		})
+	}
+}

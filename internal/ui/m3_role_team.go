@@ -203,7 +203,8 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 
 // OpenBuiltinTemplateEditor 打开“编辑内置角色”独立全字段草稿（零命令）：仅 engine 后端成功加载的内置
 // analyst/coder/reviewer（MembersEditable && !CustomEditable && Error==""）可用。populate Name/Prompt/
-// Enabled/Sandbox/Scope/Workspace/Members；LocalEngine/自定义/错误/不存在拒绝并记录 Notice。
+// Enabled/Sandbox/Scope/Workspace/Members 以及只读高级字段 Approval/Schema/Owns/OwnsText
+// （缺省摘要分别归一 never/none/空）；LocalEngine/自定义/错误/不存在拒绝并记录 Notice。
 func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
 	roleID = strings.TrimSpace(roleID)
 	m1v := c.m1.View()
@@ -230,6 +231,8 @@ func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
 	}
 	draft := &roleEditDraft{
 		RoleID: rt.ID, Name: rt.Name, Prompt: rt.Prompt, Sandbox: rt.Sandbox, Enabled: rt.Enabled,
+		Approval: normalizeRoleApproval(rt.Approval), Schema: normalizeRoleSchema(rt.Schema),
+		Owns: append([]string(nil), rt.Owns...), OwnsText: strings.Join(rt.Owns, "\n"),
 		Workspace: roleTeamWorkspace(m1v), Scope: scope, Members: members, BuiltinTemplate: true,
 	}
 	c.m1.clearLocalNotice()
@@ -373,7 +376,8 @@ func (c *M3Controller) SetRoleDraftScope(scope string) error {
 // 草稿的 name/prompt/sandbox/enabled/schema/owns；只改本地草稿，不校验/不持久化（由后端同源校验决定
 // 能否保存）。新建草稿恒启用且默认 approval=never/schema=none/owns=[]，不接受 enabled；新建与编辑
 // 均禁止改 approval（只读固定）；编辑自定义角色草稿禁止改 role/roleID（ID 不可变）；owns 路径合法性
-// 留给后端保存拒绝。内置成员编辑草稿旧拒绝文案不变；BuiltinTemplate 支持 name/prompt/enabled。
+// 留给后端保存拒绝。内置成员编辑草稿旧拒绝文案不变；BuiltinTemplate 支持 name/prompt/enabled，
+// schema/approval/owns 仅由职责固定、只读展示，setter 明确拒绝。
 func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -395,6 +399,8 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 			return c.roleEditNoticeLocked(errors.New("内置角色的角色 ID 不可更改；内置角色模板仅支持修改 name/prompt/enabled"))
 		case "sandbox":
 			return c.roleEditNoticeLocked(errors.New("内置角色 sandbox 由职责固定，不可在此表单编辑；仅支持修改 name/prompt/enabled"))
+		case "approval", "schema", "owns":
+			return c.roleEditNoticeLocked(fmt.Errorf("内置角色高级字段 %s 由职责固定，只读展示，不可编辑（不在此表单编辑；仅支持 name/prompt/enabled）", field))
 		default:
 			return c.roleEditNoticeLocked(fmt.Errorf("未知角色字段 %q（内置角色模板仅支持 name/prompt/enabled）", field))
 		}

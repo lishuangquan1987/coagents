@@ -425,7 +425,7 @@ func m3RoleSchemaItems() []ant.SelectItem[string] {
 
 // renderM3RoleAdvancedFields 渲染在新建自定义角色与既有自定义角色编辑器中：输出 Schema 可编辑、
 // 审批策略只读固定（Create 为 never）、产出白名单（owns）自由输入；三者共用 m3RoleTeamSignals，由
-// View.RoleEdit 单向回填。内置模板/内置成员不调用本函数，保持旧布局/文案。
+// View.RoleEdit 单向回填。内置模板/内置成员不调用本函数；内置模板使用下面的只读 helper，不创建输入控件。
 func renderM3RoleAdvancedFields(edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
 		ant.Paragraph("输出 Schema", ant.TextSecondary())
@@ -465,11 +465,40 @@ func renderM3RoleAdvancedFields(edit RoleEditView, actions M3Actions, sigs *m3Ro
 	ant.Paragraph("高级字段只写该自定义角色模板，仅影响之后新建/冻结的会话；不将自定义角色变成 analyst/coder/reviewer 工作流角色，也不改动已冻结会话/旧 run。", ant.TextSecondary())
 }
 
+// m3RoleSchemaDisplay 把 schema 值映射为与可编辑 Select 相同的中文标签；未知值原样展示。
+func m3RoleSchemaDisplay(raw string) string {
+	raw = normalizeRoleSchema(raw)
+	for _, item := range m3RoleSchemaItems() {
+		if item.Value == raw {
+			return item.Label
+		}
+	}
+	return raw
+}
+
+// m3RoleOwnsDisplay 用中文顿号连接内置角色只读 owns；空列表明确显示“无（空）”。
+func m3RoleOwnsDisplay(owns []string) string {
+	if len(owns) == 0 {
+		return "无（空）"
+	}
+	return strings.Join(owns, "、")
+}
+
+// renderM3RoleBuiltinAdvancedReadOnly 只读展示内置角色由职责固定的 schema/approval/owns 真值：
+// 仅 Paragraph，不读取/写入编辑信号，不渲染 Select/TextArea；保存仍由 6 字段命令保留原值。
+func renderM3RoleBuiltinAdvancedReadOnly(edit RoleEditView) {
+	ant.Paragraph("高级字段（只读）", ant.TextStrong())
+	ant.Paragraph("Schema（只读）："+m3RoleSchemaDisplay(edit.Schema), ant.TextSecondary())
+	ant.Paragraph("Approval（只读）："+normalizeRoleApproval(edit.Approval)+"（固定，不可编辑；ask 当前会被启动预检拒绝）", ant.TextSecondary())
+	ant.Paragraph("owns（只读）："+m3RoleOwnsDisplay(edit.Owns), ant.TextSecondary())
+	ant.Paragraph("内置角色的 schema/approval/owns 由职责固定，只读展示，不在此表单编辑；保存保留原值。", ant.TextSecondary())
+}
+
 // renderM3RoleEditor 渲染当前角色的内联编辑区：新建/编辑自定义角色显示名称/Prompt/Sandbox/成员/
 // 输出 Schema/只读审批策略/owns 白名单（编辑已有自定义角色另有启用/停用；ID/作用域只读不可改；
 // 新建 ID 可填、恒启用且 approval 固定 never，schema/owns 可在创建时选填默认 none/[]）；内置角色保持
-// 既有成员编辑，内置模板编辑显示名称/Prompt/启用停用（Sandbox 只读、无成员区/无高级编辑）。每成员一行
-// localId / 可用实例 / 模型 / 移除；下方添加成员、保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
+// 既有成员编辑，内置模板编辑显示名称/Prompt/启用停用（Sandbox 只读、无成员区、高级字段只读展示不可编辑）。
+// 每成员一行 localId / 可用实例 / 模型 / 移除；下方添加成员、保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
 func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	instItems := m3RoleInstanceOptions(v.DiscoveryInstances)
 	title := "编辑成员 · " + edit.RoleID
@@ -581,6 +610,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 					ant.Paragraph("Sandbox", ant.TextSecondary())
 					ant.Paragraph(m3RoleSandboxLabel(edit.Sandbox)+"（内置角色沙箱由职责固定，不可在此修改）", ant.TextSecondary())
 				})
+				renderM3RoleBuiltinAdvancedReadOnly(edit)
 				renderM3RoleEnabledControl(edit, actions, sigs, "可重新启用或恢复默认。")
 			} else {
 				ant.Paragraph("只修改成员选择；保存时保留当前生效模板的 prompt/owns/sandbox/schema/approval 等其余字段。现有成员按原始 localId 显示。", ant.TextSecondary())

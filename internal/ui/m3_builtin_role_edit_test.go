@@ -60,8 +60,9 @@ func (f *m3BuiltinRoleEditFake) Submit(cmd Command) error {
 	return nil
 }
 
-// p47UIProjection 在 p7UIProjection 真形内置角色摘要上补上真实 Prompt，供 Round47 内置模板编辑器测试；
-// editable=false 保持 LocalEngine 零能力（无按钮/拒绝编辑）。
+// p47UIProjection 在 p7UIProjection 真形内置角色摘要上补上真实 Prompt 与由职责固定的高级字段真值
+// （Round51：analyst none/4 owns、coder none/report、reviewer review/review.json，Approval 均 never），
+// 供 Round47/Round51 内置模板编辑器与只读展示测试；editable=false 保持 LocalEngine 零能力（无按钮/拒绝编辑）。
 func p47UIProjection(editable bool) Projection {
 	p := p7UIProjection(editable)
 	prompts := map[string]string{
@@ -69,9 +70,22 @@ func p47UIProjection(editable bool) Projection {
 		"coder":    "内置代码编写者 prompt。",
 		"reviewer": "内置审阅者 prompt。",
 	}
+	advanced := map[string]struct {
+		schema string
+		owns   []string
+	}{
+		"analyst":  {schema: "none", owns: []string{"outbox/spec.md", "outbox/plan.json", "outbox/questions.json", "outbox/verdict.json"}},
+		"coder":    {schema: "none", owns: []string{"outbox/report.md"}},
+		"reviewer": {schema: "review", owns: []string{"outbox/review.json"}},
+	}
 	for i := range p.RoleTemplates {
 		if prompt, ok := prompts[p.RoleTemplates[i].ID]; ok {
 			p.RoleTemplates[i].Prompt = prompt
+		}
+		if adv, ok := advanced[p.RoleTemplates[i].ID]; ok {
+			p.RoleTemplates[i].Approval = "never"
+			p.RoleTemplates[i].Schema = adv.schema
+			p.RoleTemplates[i].Owns = append([]string(nil), adv.owns...)
 		}
 	}
 	return p

@@ -420,22 +420,32 @@ func TestP49CreateBuiltinMemberRejectAdvancedFields(t *testing.T) {
 		t.Fatalf("Create 本地 schema/owns 输入不得发命令：%+v", engCreate.cmds)
 	}
 
-	// BuiltinTemplate：仍只允许 name/prompt/enabled，拒绝 schema/owns/approval。
-	engBuiltin := newM3BuiltinRoleEditFake(p7UIProjection(true))
+	// BuiltinTemplate：Round51 起只读 populate 高级真值（coder none/never/[outbox/report.md]），
+	// 仍只允许 name/prompt/enabled；schema/owns/approval setter 均按只读/职责固定/不可编辑拒绝，
+	// 保留原值+Notice+零命令+不 Dirty。
+	engBuiltin := newM3BuiltinRoleEditFake(p47UIProjection(true))
 	cBuiltin := NewM3Controller(engBuiltin)
 	if err := cBuiltin.OpenBuiltinTemplateEditor("coder"); err != nil {
 		t.Fatalf("OpenBuiltinTemplateEditor(coder): %v", err)
+	}
+	builtinOwns := []string{"outbox/report.md"}
+	if e := cBuiltin.View().RoleEdit; e == nil || !e.BuiltinTemplate || e.Approval != "never" ||
+		e.Schema != "none" || !reflect.DeepEqual(e.Owns, builtinOwns) || e.OwnsText != "outbox/report.md" {
+		t.Fatalf("BuiltinTemplate 应只读 populate coder 高级真值：%+v", e)
 	}
 	for _, tc := range []struct{ field, value string }{
 		{"schema", "review"}, {"owns", `["outbox/report.md"]`}, {"approval", "never"},
 	} {
 		err := cBuiltin.SetRoleDraftField(tc.field, tc.value)
-		if err == nil || !strings.Contains(err.Error(), "未知角色字段") || !strings.Contains(err.Error(), "内置角色模板") {
-			t.Fatalf("BuiltinTemplate 设置 %s 应拒绝并说明仅支持旧字段：%v", tc.field, err)
+		if err == nil || !strings.Contains(err.Error(), "只读") || !strings.Contains(err.Error(), "职责固定") ||
+			!strings.Contains(err.Error(), "不可编辑") || !strings.Contains(err.Error(), tc.field) {
+			t.Fatalf("BuiltinTemplate 设置 %s 应按只读/职责固定/不可编辑拒绝：%v", tc.field, err)
 		}
 		e := cBuiltin.View().RoleEdit
-		if e == nil || !e.BuiltinTemplate || e.Custom || e.Schema != "" || e.Approval != "" || len(e.Owns) != 0 || e.Dirty {
-			t.Fatalf("BuiltinTemplate 被拒 %s 后必须保留原草稿：%+v", tc.field, e)
+		if e == nil || !e.BuiltinTemplate || e.Custom || e.Schema != "none" || e.Approval != "never" ||
+			!reflect.DeepEqual(e.Owns, builtinOwns) || e.OwnsText != "outbox/report.md" || e.Dirty ||
+			cBuiltin.View().Notice == "" {
+			t.Fatalf("BuiltinTemplate 被拒 %s 后必须保留原草稿+Notice：%+v", tc.field, e)
 		}
 	}
 	if len(engBuiltin.submitAttempts) != 0 || len(engBuiltin.cmds) != 0 {

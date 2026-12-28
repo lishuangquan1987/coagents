@@ -197,10 +197,11 @@ func TestP49CustomRoleAdvancedTester1024(t *testing.T) {
 	}
 }
 
-// TestP49CreateShowsAdvancedBuiltinHidesAdvanced 用 1584×1067 Tester 验证 Round50 后新建自定义角色
-// 显示高级编辑控件（输出 Schema/只读审批策略/产出白名单，默认 none/never/[]）但仍不显示启用状态；
-// 内置模板编辑仍隐藏高级区，保留启用状态与只读 Sandbox。
-func TestP49CreateShowsAdvancedBuiltinHidesAdvanced(t *testing.T) {
+// TestP51CreateShowsEditableAdvancedBuiltinShowsReadOnlyAdvanced 用 1584×1067 Tester 验证 Create 仍
+// 显示可编辑高级区（默认 none/never/[]）且不显示启用状态；内置模板编辑自 Round51 起只读显示
+// schema/approval/owns 真值（高级字段（只读）标题/值/说明），不出现可编辑高级控件标签或 placeholder，
+// 仍保留启用状态与只读 Sandbox。
+func TestP51CreateShowsEditableAdvancedBuiltinShowsReadOnlyAdvanced(t *testing.T) {
 	t.Run("create", func(t *testing.T) {
 		eng := &m3RoleCreateFake{m3FakeEngine: &m3FakeEngine{proj: p7UIProjection(true)}}
 		c := NewM3Controller(eng)
@@ -228,7 +229,7 @@ func TestP49CreateShowsAdvancedBuiltinHidesAdvanced(t *testing.T) {
 		}
 	})
 	t.Run("builtin template", func(t *testing.T) {
-		eng := newM3BuiltinRoleEditFake(p7UIProjection(true))
+		eng := newM3BuiltinRoleEditFake(p47UIProjection(true))
 		c := NewM3Controller(eng)
 		if err := c.OpenBuiltinTemplateEditor("coder"); err != nil {
 			t.Fatalf("OpenBuiltinTemplateEditor(coder): %v", err)
@@ -239,13 +240,31 @@ func TestP49CreateShowsAdvancedBuiltinHidesAdvanced(t *testing.T) {
 		}, 1584, 1067)
 		defer tt.Close()
 		tt.Frame()
-		if !tt.HasText("编辑内置角色") || !tt.HasText("启用状态") || !tt.HasText("内置角色沙箱由职责固定，不可在此修改") {
-			t.Fatalf("内置模板编辑应保持旧布局/启用控件/只读 Sandbox；texts=%v", tt.Texts())
-		}
-		for _, unwanted := range []string{"输出 Schema", "审批策略", "产出白名单（owns）", "无（none）", "编辑自定义角色"} {
-			if tt.HasText(unwanted) {
-				t.Fatalf("内置模板编辑不应显示高级/自定义控件文案 %q；texts=%v", unwanted, tt.Texts())
+		texts := strings.Join(tt.Texts(), "\n")
+		for _, want := range []string{
+			"编辑内置角色", "高级字段（只读）", "Schema（只读）：无（none）",
+			"Approval（只读）：never（固定，不可编辑；ask 当前会被启动预检拒绝）",
+			"owns（只读）：outbox/report.md",
+			"内置角色的 schema/approval/owns 由职责固定，只读展示，不在此表单编辑；保存保留原值。",
+			"启用状态", "内置角色沙箱由职责固定，不可在此修改",
+		} {
+			if !strings.Contains(texts, want) {
+				t.Fatalf("内置模板编辑应显示只读高级区/启用控件/只读 Sandbox，缺少 %q；texts=%s", want, texts)
 			}
+		}
+		for _, unwanted := range []string{"输出 Schema", "审批策略", "产出白名单（owns）", "编辑自定义角色"} {
+			if _, ok := tt.Find(unwanted); ok {
+				t.Fatalf("内置模板只读编辑不应出现可编辑高级/自定义控件 %q；texts=%s", unwanted, texts)
+			}
+			if strings.Contains(texts, unwanted) {
+				t.Fatalf("内置模板只读编辑文本不应含可编辑/自定义文案 %q；texts=%s", unwanted, texts)
+			}
+		}
+		if _, ok := tt.Find(p49OwnsPlaceholder); ok {
+			t.Fatalf("内置模板只读编辑不应存在 owns 可编辑 placeholder；texts=%s", texts)
+		}
+		if !tt.HasText("高级字段（只读）") {
+			t.Fatalf("内置模板只读高级区应可见；texts=%s", texts)
 		}
 	})
 }

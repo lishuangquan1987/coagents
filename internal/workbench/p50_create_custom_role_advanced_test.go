@@ -481,3 +481,108 @@ func TestP50LegacyNoBootCreateStillValidatesOwnsPaths(t *testing.T) {
 		t.Fatalf("legacy 合法高级创建不得调用 Fake：before=%d after=%d", beforeFake, got)
 	}
 }
+
+// TestP51CreateAdvancedConflictAndPreflightFailuresZeroSideEffects 覆盖 Round50 可选建议：
+// 合法 schema=verdict + owns 两项的创建请求在重复角色 ID（内置 analyst 走保留名校验；已存在自定义
+// dupe 走“占用/拒绝重复创建/跨层遮蔽”）或成员缺证书导致预检失败时被拒；预检错误含“预检失败/
+// 未写入”。逐案断言文件快照/Projection/Engine/Fake 零变化、无新角色，旧非法矩阵保持不动。
+func TestP51CreateAdvancedConflictAndPreflightFailuresZeroSideEffects(t *testing.T) {
+	const ownsTwoRaw = `["outbox/report.md","outbox/verdict.json"]`
+	membersOK := `[{"localId":"lead","agent":"inst-a","model":"m-b"}]`
+	withLegalAdvanced := func(fields map[string]string) map[string]string {
+		fields["schema"] = "verdict"
+		fields["owns"] = ownsTwoRaw
+		return fields
+	}
+
+	t.Run("duplicate builtin analyst ID with legal verdict owns", func(t *testing.T) {
+		env := p45NewEnv(t)
+		ws := env.f.repo
+		beforeFiles := p46SnapshotRoleFiles(t, env.globalDir, ws)
+		beforeProj := env.b.Projection()
+		beforeEngine := env.f.eng.Projection()
+		beforeFake := env.fake.requestCount()
+		fields := withLegalAdvanced(p45Fields("analyst", "不应覆盖内置", "不应覆盖内置 prompt。", "read-only", "user", ws, membersOK))
+		err := p45Submit(t, env.b, fields)
+		if err == nil || !strings.Contains(err.Error(), "内置角色保留名") ||
+			!strings.Contains(err.Error(), "不能新建") || !strings.Contains(err.Error(), "内置角色") {
+			t.Fatalf("合法高级字段 + 内置重复 ID 应按既有保留名冲突文案拒绝：%v", err)
+		}
+		if got := p46SnapshotRoleFiles(t, env.globalDir, ws); !reflect.DeepEqual(beforeFiles, got) {
+			t.Fatalf("内置冲突失败不得改任何角色文件：before=%v after=%v", beforeFiles, got)
+		}
+		if got := env.b.Projection(); !reflect.DeepEqual(beforeProj, got) {
+			t.Fatalf("内置冲突失败不得污染 Projection：before=%+v after=%+v", beforeProj, got)
+		}
+		if got := env.f.eng.Projection(); !reflect.DeepEqual(beforeEngine, got) {
+			t.Fatalf("内置冲突失败不得改 Engine：before=%+v after=%+v", beforeEngine, got)
+		}
+		if got := env.fake.requestCount(); got != beforeFake {
+			t.Fatalf("内置冲突失败不得调用 Fake：before=%d after=%d", beforeFake, got)
+		}
+	})
+
+	t.Run("duplicate existing custom ID with legal verdict owns", func(t *testing.T) {
+		env := p45NewEnv(t)
+		ws := env.f.repo
+		if err := p45Submit(t, env.b, withLegalAdvanced(p45Fields("dupe", "已存在合法高级", "已存在合法高级 prompt。", "read-only", "user", ws, membersOK))); err != nil {
+			t.Fatalf("预置合法高级自定义角色 dupe: %v", err)
+		}
+		beforeFiles := p46SnapshotRoleFiles(t, env.globalDir, ws)
+		beforeProj := env.b.Projection()
+		beforeEngine := env.f.eng.Projection()
+		beforeFake := env.fake.requestCount()
+		dup := withLegalAdvanced(p45Fields("dupe", "重复 ID 不应落盘", "重复 ID 不应落盘 prompt。", "read-only", "user", ws, membersOK))
+		err := p45Submit(t, env.b, dup)
+		if err == nil || !strings.Contains(err.Error(), "已被内置角色或") ||
+			!strings.Contains(err.Error(), "占用") || !strings.Contains(err.Error(), "拒绝重复创建") {
+			t.Fatalf("合法高级字段 + 已存在自定义重复 ID 应按既有冲突文案拒绝：%v", err)
+		}
+		if got := p46SnapshotRoleFiles(t, env.globalDir, ws); !reflect.DeepEqual(beforeFiles, got) {
+			t.Fatalf("自定义重复 ID 失败不得改任何角色文件：before=%v after=%v", beforeFiles, got)
+		}
+		if got := env.b.Projection(); !reflect.DeepEqual(beforeProj, got) {
+			t.Fatalf("自定义重复 ID 失败不得污染 Projection：before=%+v after=%+v", beforeProj, got)
+		}
+		if got := env.f.eng.Projection(); !reflect.DeepEqual(beforeEngine, got) {
+			t.Fatalf("自定义重复 ID 失败不得改 Engine：before=%+v after=%+v", beforeEngine, got)
+		}
+		if got := env.fake.requestCount(); got != beforeFake {
+			t.Fatalf("自定义重复 ID 失败不得调用 Fake：before=%d after=%d", beforeFake, got)
+		}
+		if rt := p45FindRole(t, env.b.Projection().RoleTemplates, "dupe"); rt.Name != "已存在合法高级" ||
+			rt.Schema != "verdict" || !reflect.DeepEqual(rt.Owns, []string{"outbox/report.md", "outbox/verdict.json"}) {
+			t.Fatalf("重复 ID 失败后既有 dupe 摘要应保持原样：%+v", rt)
+		}
+	})
+
+	t.Run("preflight missing certificate with legal verdict owns", func(t *testing.T) {
+		env := p45NewEnv(t)
+		ws := env.f.repo
+		beforeFiles := p46SnapshotRoleFiles(t, env.globalDir, ws)
+		beforeProj := env.b.Projection()
+		beforeEngine := env.f.eng.Projection()
+		beforeFake := env.fake.requestCount()
+		membersNoCert := `[{"localId":"lead","agent":"inst-nocert","model":""}]`
+		fields := withLegalAdvanced(p45Fields("preflightfail", "合法高级预检失败", "合法高级字段但成员缺证书。", "read-only", "user", ws, membersNoCert))
+		err := p45Submit(t, env.b, fields)
+		if err == nil || !strings.Contains(err.Error(), "预检失败") || !strings.Contains(err.Error(), "未写入") {
+			t.Fatalf("合法高级字段 + 缺证书成员应预检失败并说明未写入：%v", err)
+		}
+		if p45HasRole(env.b.Projection().RoleTemplates, "preflightfail") {
+			t.Fatalf("预检失败不得创建 preflightfail：%+v", env.b.Projection().RoleTemplates)
+		}
+		if got := p46SnapshotRoleFiles(t, env.globalDir, ws); !reflect.DeepEqual(beforeFiles, got) {
+			t.Fatalf("预检失败不得改任何角色文件：before=%v after=%v", beforeFiles, got)
+		}
+		if got := env.b.Projection(); !reflect.DeepEqual(beforeProj, got) {
+			t.Fatalf("预检失败不得污染 Projection：before=%+v after=%+v", beforeProj, got)
+		}
+		if got := env.f.eng.Projection(); !reflect.DeepEqual(beforeEngine, got) {
+			t.Fatalf("预检失败不得改 Engine：before=%+v after=%+v", beforeEngine, got)
+		}
+		if got := env.fake.requestCount(); got != beforeFake {
+			t.Fatalf("预检失败不得调用 Fake：before=%d after=%d", beforeFake, got)
+		}
+	})
+}
