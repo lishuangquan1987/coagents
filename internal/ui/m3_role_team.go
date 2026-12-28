@@ -24,6 +24,10 @@ type RoleEditView struct {
 	Name            string
 	Prompt          string
 	Sandbox         string
+	Approval        string
+	Schema          string
+	Owns            []string
+	OwnsText        string
 	Workspace       string
 	Scope           string // "user" | "workspace"
 	Members         []RoleMemberDraft
@@ -40,6 +44,10 @@ type roleEditDraft struct {
 	Name            string
 	Prompt          string
 	Sandbox         string
+	Approval        string
+	Schema          string
+	Owns            []string
+	OwnsText        string
 	Workspace       string
 	Scope           string
 	Members         []RoleMemberDraft
@@ -138,8 +146,9 @@ func (c *M3Controller) roleEditNoticeLocked(err error) error {
 
 // OpenRoleEditor 从当前 M1 投影的角色摘要打开本地编辑草稿（不发送命令、不改投影/模板文件）。
 //   - 内置角色（MembersEditable=true）：沿用既有成员编辑草稿（Custom=false，只改成员/保存范围）；
-//   - 自定义角色（CustomEditable=true 且来源 user|workspace）：Round46/Round48 全字段草稿（Custom=true，
-//     populate Name/Prompt/Sandbox/Enabled/Scope/Workspace/Members，ID 与 scope 在草稿中不可改）；
+//   - 自定义角色（CustomEditable=true 且来源 user|workspace）：Round46/Round48/Round49 全字段草稿
+//     （Custom=true，populate Name/Prompt/Sandbox/Enabled/Approval/Schema/Owns/Scope/Workspace/Members，
+//     ID 与 scope 在草稿中不可改；Approval 空归 never、Schema 空归 none、Owns 深拷贝）；
 //   - 不存在/加载错误/local 等不可编辑后端：记录原因并返回错误、不建草稿、零命令。
 //
 // 初始 scope 按当前生效来源选择：Source=workspace → workspace，否则 user；Workspace 记录当前活动工作区。
@@ -160,8 +169,11 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	var draft *roleEditDraft
 	switch {
 	case rt.CustomEditable && (rt.Source == "user" || rt.Source == "workspace"):
+		owns := append([]string(nil), rt.Owns...)
 		draft = &roleEditDraft{
 			RoleID: rt.ID, Name: rt.Name, Prompt: rt.Prompt, Sandbox: rt.Sandbox, Enabled: rt.Enabled,
+			Approval: normalizeRoleApproval(rt.Approval), Schema: normalizeRoleSchema(rt.Schema),
+			Owns: owns, OwnsText: strings.Join(owns, "\n"),
 			Workspace: roleTeamWorkspace(m1v), Scope: rt.Source, Members: members, Custom: true,
 		}
 	case rt.MembersEditable:
@@ -356,8 +368,9 @@ func (c *M3Controller) SetRoleDraftScope(scope string) error {
 }
 
 // SetRoleDraftField 修改新建自定义角色草稿的 role/name/prompt/sandbox，或编辑自定义角色草稿的
-// name/prompt/sandbox/enabled；只改本地草稿，不校验/不持久化（由后端同源校验决定能否保存）。
-// 编辑自定义角色草稿禁止改 role/roleID（ID 不可变）；新建草稿恒启用、不接受 enabled；
+// name/prompt/sandbox/enabled/schema/owns；只改本地草稿，不校验/不持久化（由后端同源校验决定能否保存）。
+// 编辑自定义角色草稿禁止改 role/roleID（ID 不可变）与 approval（只读固定）；新建草稿恒启用且默认
+// approval=never/schema=none/owns=[]，不接受 enabled/schema/owns；owns 路径合法性留给后端保存拒绝。
 // 内置成员编辑草稿旧拒绝文案不变；BuiltinTemplate 支持 name/prompt/enabled。
 func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	c.mu.Lock()
@@ -391,7 +404,7 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 		return c.roleEditNoticeLocked(errors.New("当前为内置角色成员编辑草稿，仅支持修改成员与保存范围"))
 	}
 	if c.roleEdit.Custom && (field == "role" || field == "roleID") {
-		return c.roleEditNoticeLocked(errors.New("自定义角色的角色 ID 不可更改：ID/scope 固定，仅支持修改名称、Prompt、Sandbox、启用状态与成员"))
+		return c.roleEditNoticeLocked(errors.New("自定义角色的角色 ID 不可更改：ID/scope 固定，仅支持修改名称、Prompt、Sandbox、启用状态、成员、schema 与 owns"))
 	}
 	if field == "enabled" {
 		if !c.roleEdit.Custom {
@@ -401,6 +414,28 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 			return c.roleEditNoticeLocked(fmt.Errorf("自定义角色启用状态 %q 非法（仅支持精确的 true|false）", value))
 		}
 		c.roleEdit.Enabled = value == "true"
+		c.notice = ""
+		c.roleEdit.Dirty = true
+		return nil
+	}
+	if field == "approval" {
+		return c.roleEditNoticeLocked(errors.New("审批策略（approval）只读固定，不可编辑：交互审批通道尚未开放，ask 会被启动预检拒绝"))
+	}
+	if field == "schema" || field == "owns" {
+		if !c.roleEdit.Custom {
+			return c.roleEditNoticeLocked(errors.New("新建自定义角色默认 schema=none、owns=[]，不支持设置高级字段；仅编辑已有自定义角色可修改 schema/owns"))
+		}
+		if field == "schema" {
+			switch value {
+			case "none", "review", "verdict", "questions", "plan":
+				c.roleEdit.Schema = value
+			default:
+				return c.roleEditNoticeLocked(fmt.Errorf("自定义角色输出 Schema %q 非法（仅支持精确 none|review|verdict|questions|plan）", value))
+			}
+		} else {
+			c.roleEdit.OwnsText = value
+			c.roleEdit.Owns = parseRoleOwnsDraftInput(value)
+		}
 		c.notice = ""
 		c.roleEdit.Dirty = true
 		return nil
@@ -417,13 +452,47 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	default:
 		allowed := "role/name/prompt/sandbox"
 		if c.roleEdit.Custom {
-			allowed = "name/prompt/sandbox/enabled"
+			allowed = "name/prompt/sandbox/enabled/schema/owns"
 		}
 		return c.roleEditNoticeLocked(fmt.Errorf("未知角色字段 %q（仅支持 %s）", field, allowed))
 	}
 	c.notice = ""
 	c.roleEdit.Dirty = true
 	return nil
+}
+
+// parseRoleOwnsDraftInput 把自定义角色表单里的 owns 人类输入拆为路径列表：按换行或 ASCII 逗号分隔、
+// trim 每段并忽略空段；空输入返回空切片（保存时编码为 []）。不在此校验 outbox 合法性/上限，由后端保存拒绝。
+func parseRoleOwnsDraftInput(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == ','
+	})
+	owns := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if own := strings.TrimSpace(part); own != "" {
+			owns = append(owns, own)
+		}
+	}
+	return owns
+}
+
+// normalizeRoleApproval 把自定义角色摘要里缺失的 approval 归一为只读展示值 never；非空值原样展示，
+// 便于已有文件中的 ask 被如实显示并说明预检会拒绝，而不是伪装成 never。
+func normalizeRoleApproval(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "never"
+	}
+	return raw
+}
+
+// normalizeRoleSchema 把自定义角色摘要里缺失的 schema 归一为 none；非空值原样展示。
+func normalizeRoleSchema(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "none"
+	}
+	return raw
 }
 
 // roleMemberWire 是发往 Backend 的 Fields["members"] JSON 元素精确形态。
@@ -446,7 +515,8 @@ func encodeRoleMemberWire(members []RoleMemberDraft) (string, error) {
 }
 
 // SaveRoleDraft 把当前草稿组为一条精确 ui.Command 交给 M1 SendCommand（只写角色模板，不发 Engine 命令、
-// 不做本地投影更新）：新建 → save-role-template（7 字段）；自定义编辑 → update-role-template（8 字段）；
+// 不做本地投影更新）：新建 → save-role-template（7 字段）；自定义编辑 → update-role-template（10 字段，
+// 含 enabled/schema/owns）；
 // 内置角色模板 → update-builtin-role-template（6 字段 role/workspace/scope/name/prompt/enabled）；
 // 内置成员 → set-role-members（role/workspace/scope/members）。
 // 成功清空草稿；命令失败保留草稿并让 M1 本地错误成为 View.Notice。当前后端不可编辑/无草稿时不发命令。
@@ -460,10 +530,12 @@ func (c *M3Controller) SaveRoleDraft() error {
 	}
 	draft := roleEditDraft{
 		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
+		Approval: d.Approval, Schema: d.Schema, OwnsText: d.OwnsText,
 		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Custom: d.Custom,
 		BuiltinTemplate: d.BuiltinTemplate, Enabled: d.Enabled, Dirty: d.Dirty,
 	}
 	draft.Members = append([]RoleMemberDraft(nil), d.Members...)
+	draft.Owns = append([]string(nil), d.Owns...)
 	c.mu.Unlock()
 
 	if draft.Create {
@@ -501,6 +573,14 @@ func (c *M3Controller) SaveRoleDraft() error {
 		if err != nil {
 			return c.recordNotice(fmt.Errorf("编码角色成员草稿失败: %w", err))
 		}
+		owns := draft.Owns
+		if owns == nil {
+			owns = []string{}
+		}
+		ownsRaw, err := json.Marshal(owns)
+		if err != nil {
+			return c.recordNotice(fmt.Errorf("编码角色产出白名单草稿失败: %w", err))
+		}
 		c.mu.Lock()
 		c.notice = ""
 		c.mu.Unlock()
@@ -508,6 +588,7 @@ func (c *M3Controller) SaveRoleDraft() error {
 			"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope,
 			"name": draft.Name, "prompt": draft.Prompt, "sandbox": draft.Sandbox, "members": raw,
 			"enabled": strconv.FormatBool(draft.Enabled),
+			"schema":  draft.Schema, "owns": string(ownsRaw),
 		}}
 		if err := c.m1.SendCommand(cmd); err != nil {
 			return err // 失败保留草稿；M1 已把真实错误写入 localNotice → View.Notice
@@ -613,6 +694,7 @@ func (c *M3Controller) roleEditViewLocked() *RoleEditView {
 	}
 	return &RoleEditView{
 		RoleID: d.RoleID, Name: d.Name, Prompt: d.Prompt, Sandbox: d.Sandbox,
+		Approval: d.Approval, Schema: d.Schema, Owns: append([]string(nil), d.Owns...), OwnsText: d.OwnsText,
 		Workspace: d.Workspace, Scope: d.Scope,
 		Members: append([]RoleMemberDraft(nil), d.Members...), Create: d.Create, Custom: d.Custom,
 		BuiltinTemplate: d.BuiltinTemplate, Enabled: d.Enabled, Dirty: d.Dirty,

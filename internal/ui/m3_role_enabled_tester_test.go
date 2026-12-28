@@ -38,7 +38,7 @@ func TestP48CreateEditorHidesEnabledControl(t *testing.T) {
 }
 
 // TestP48CustomRoleTesterDisableAndReenable 用 MyGo Tester 在 1584×1067 操作自定义 security 行：
-// 点“编辑角色”→ 表单显示启用状态且 Sandbox/成员区保持 → 选择停用 → 保存修改（精确 8 字段、enabled=false）
+// 点“编辑角色”→ 表单显示启用状态且 Sandbox/成员区保持 → 选择停用 → 保存修改（精确 10 字段、enabled=false）
 // → 行显示已停用且 RoleOptions 移除 → 重开被停用行显示 Enabled=false → 选择启用 → 保存修改
 // → 行恢复启用、RoleOptions 重现；全程旧“保存范围”只读自定义语义与无 restore 命令不变。
 func TestP48CustomRoleTesterDisableAndReenable(t *testing.T) {
@@ -98,10 +98,11 @@ func TestP48CustomRoleTesterDisableAndReenable(t *testing.T) {
 		t.Fatalf("Tester 保存停用应发恰一条 update-role-template：%+v", eng.cmds)
 	}
 	fields := eng.cmds[0].Fields
-	if len(fields) != 8 || fields["role"] != "security" || fields["scope"] != "user" ||
+	if len(fields) != 10 || fields["role"] != "security" || fields["scope"] != "user" ||
 		fields["workspace"] != p7UIWorkspace || fields["name"] != "安全审阅" ||
 		fields["prompt"] != "旧的安全审阅提示词。" || fields["sandbox"] != "read-only" ||
 		fields["enabled"] != "false" ||
+		fields["schema"] != "none" || fields["owns"] != "[]" ||
 		!strings.Contains(fields["members"], `"localId":"lead"`) ||
 		!strings.Contains(fields["members"], `"localId":"audit"`) {
 		t.Fatalf("Tester 停用保存命令字段不符：%+v", fields)
@@ -121,7 +122,7 @@ func TestP48CustomRoleTesterDisableAndReenable(t *testing.T) {
 		t.Fatalf("Tester 停用后角色行仍应显示并标记已停用；texts=%v", tt.Texts())
 	}
 
-	p46TesterClickScrolling(t, tt, bump, "编辑角色")
+	p46TesterClickCustomEditScrolling(t, tt, bump)
 	e = c.View().RoleEdit
 	if e == nil || !e.Custom || e.Enabled || e.RoleID != "security" {
 		t.Fatalf("Tester 重开被停用自定义行应 populate Enabled=false：%+v", e)
@@ -142,9 +143,10 @@ func TestP48CustomRoleTesterDisableAndReenable(t *testing.T) {
 	}
 	p46TesterClickScrolling(t, tt, bump, "保存修改")
 	if len(eng.cmds) != 2 || eng.cmds[1].Kind != "update-role-template" ||
-		len(eng.cmds[1].Fields) != 8 || eng.cmds[1].Fields["enabled"] != "true" ||
+		len(eng.cmds[1].Fields) != 10 || eng.cmds[1].Fields["enabled"] != "true" ||
+		eng.cmds[1].Fields["schema"] != "none" || eng.cmds[1].Fields["owns"] != "[]" ||
 		eng.cmds[1].Fields["role"] != "security" {
-		t.Fatalf("Tester 重新启用保存应发 8 字段 enabled=true：%+v", eng.cmds[1])
+		t.Fatalf("Tester 重新启用保存应发 10 字段 enabled=true/schema=none/owns=[]：%+v", eng.cmds[1])
 	}
 	v = c.View()
 	if v.RoleEdit != nil {

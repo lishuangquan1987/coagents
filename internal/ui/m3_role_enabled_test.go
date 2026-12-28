@@ -7,7 +7,7 @@ import (
 )
 
 // TestP48CustomRoleEnabledControllerLifecycle 覆盖自定义角色编辑器的启用/停用：打开时 populate
-// Enabled；非法 setter 保留原值并 Notice；切停用保存精确 8 字段（含 enabled=false）后 Projection
+// Enabled；非法 setter 保留原值并 Notice；切停用保存精确 10 字段（含 enabled=false/schema/owns）后 Projection
 // Enabled=false、仍在 RoleTemplates 且 CustomEditable=true、移出 RoleOptions；被停用行可重开继续编辑，
 // 显式 true 保存重新启用并恢复 RoleOptions；最后停用后仍可走删除确认删除。
 func TestP48CustomRoleEnabledControllerLifecycle(t *testing.T) {
@@ -71,9 +71,11 @@ func TestP48CustomRoleEnabledControllerLifecycle(t *testing.T) {
 		"prompt": "旧的安全审阅提示词。", "sandbox": "read-only",
 		"members": `[{"localId":"lead","agent":"dsh-a","model":"model-a"},{"localId":"audit","agent":"dsh-b","model":""}]`,
 		"enabled": "false",
+		"schema":  "none",
+		"owns":    "[]",
 	}
 	if cmd.Kind != "update-role-template" || cmd.SessionID != "" || cmd.Model != "" || cmd.DriverID != "" || cmd.Text != "" ||
-		!reflect.DeepEqual(cmd.Fields, wantDisabledFields) || len(cmd.Fields) != 8 {
+		!reflect.DeepEqual(cmd.Fields, wantDisabledFields) || len(cmd.Fields) != 10 {
 		t.Fatalf("停用保存命令契约不符：%+v", cmd)
 	}
 	v := c.View()
@@ -105,8 +107,9 @@ func TestP48CustomRoleEnabledControllerLifecycle(t *testing.T) {
 	}
 	if len(eng.cmds) != 2 || eng.cmds[1].Kind != "update-role-template" ||
 		eng.cmds[1].Fields["enabled"] != "false" || eng.cmds[1].Fields["name"] != "安全审阅（停用中改名）" ||
-		len(eng.cmds[1].Fields) != 8 {
-		t.Fatalf("停用中更新应仍发 8 字段且 enabled=false：%+v", eng.cmds[1])
+		eng.cmds[1].Fields["schema"] != "none" || eng.cmds[1].Fields["owns"] != "[]" ||
+		len(eng.cmds[1].Fields) != 10 {
+		t.Fatalf("停用中更新应仍发 10 字段且 enabled=false/schema=none/owns=[]：%+v", eng.cmds[1])
 	}
 	v = c.View()
 	rt = p46UIFindRole(t, v.RoleTemplates, "security")
@@ -132,8 +135,9 @@ func TestP48CustomRoleEnabledControllerLifecycle(t *testing.T) {
 	}
 	if len(eng.cmds) != 3 || eng.cmds[2].Kind != "update-role-template" ||
 		eng.cmds[2].Fields["enabled"] != "true" || eng.cmds[2].Fields["name"] != "安全审阅（重新启用）" ||
-		len(eng.cmds[2].Fields) != 8 {
-		t.Fatalf("重新启用应发 8 字段且 enabled=true：%+v", eng.cmds[2])
+		eng.cmds[2].Fields["schema"] != "none" || eng.cmds[2].Fields["owns"] != "[]" ||
+		len(eng.cmds[2].Fields) != 10 {
+		t.Fatalf("重新启用应发 10 字段且 enabled=true/schema=none/owns=[]：%+v", eng.cmds[2])
 	}
 	v = c.View()
 	rt = p46UIFindRole(t, v.RoleTemplates, "security")

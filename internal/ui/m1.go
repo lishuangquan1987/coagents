@@ -122,6 +122,7 @@ type RoleMemberSummary struct {
 // P7a 起携带成员、sandbox 与可编辑标记：MembersEditable 只由 engine 后端（workbench.Backend）填 true；
 // Round46 起 Prompt 携带模板原文，CustomEditable 仅对 engine 后端的 user/workspace 自定义角色置 true，
 // 内置角色仍走 MembersEditable 的成员编辑/恢复默认。LocalEngine/加载错误摘要保持零值 false（无假入口）。
+// Round49 起 Approval/Schema/Owns 携带模板真值（LocalEngine 可保持零值），供自定义高级字段只读/编辑；
 // Modified 等价于存在覆盖（Source!=builtin）。
 type RoleTemplateSummary struct {
 	ID              string
@@ -132,6 +133,9 @@ type RoleTemplateSummary struct {
 	Members         []RoleMemberSummary
 	Sandbox         string
 	Prompt          string
+	Approval        string
+	Schema          string
+	Owns            []string
 	MembersEditable bool
 	CustomEditable  bool
 	Modified        bool
@@ -460,7 +464,7 @@ func buildDiscoveryView(d DiscoveryProjection) DiscoveryView {
 	return out
 }
 
-// cloneRoleTemplateSummaries 深拷贝角色摘要切片及其 Members，避免 View/投影调用方修改共享底层数组。
+// cloneRoleTemplateSummaries 深拷贝角色摘要切片及其 Members/Owns，避免 View/投影调用方修改共享底层数组。
 func cloneRoleTemplateSummaries(in []RoleTemplateSummary) []RoleTemplateSummary {
 	if in == nil {
 		return nil
@@ -469,6 +473,7 @@ func cloneRoleTemplateSummaries(in []RoleTemplateSummary) []RoleTemplateSummary 
 	for i, rt := range in {
 		out[i] = rt
 		out[i].Members = append([]RoleMemberSummary(nil), rt.Members...)
+		out[i].Owns = append([]string(nil), rt.Owns...)
 	}
 	return out
 }

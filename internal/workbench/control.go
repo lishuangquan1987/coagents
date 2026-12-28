@@ -194,7 +194,7 @@ func roleDirsSignature(globalDir, dir string) (sig string, ok bool) {
 	return b.String(), true
 }
 
-// cloneRoleTemplateSummaries 深拷贝角色摘要及成员切片，缓存命中/写入与 Projection 返回值互不共享可变结构。
+// cloneRoleTemplateSummaries 深拷贝角色摘要及成员/Owns 切片，缓存命中/写入与 Projection 返回值互不共享可变结构。
 func cloneRoleTemplateSummaries(in []ui.RoleTemplateSummary) []ui.RoleTemplateSummary {
 	if in == nil {
 		return nil
@@ -203,6 +203,7 @@ func cloneRoleTemplateSummaries(in []ui.RoleTemplateSummary) []ui.RoleTemplateSu
 	for i, rt := range in {
 		out[i] = rt
 		out[i].Members = append([]ui.RoleMemberSummary(nil), rt.Members...)
+		out[i].Owns = append([]string(nil), rt.Owns...)
 	}
 	return out
 }
@@ -211,7 +212,7 @@ func cloneRoleTemplateSummaries(in []ui.RoleTemplateSummary) []ui.RoleTemplateSu
 // 结果按 dir 缓存，缓存键另含两侧角色目录的条目签名（文件新增/删除/改写会改变签名）；LoadAll 失败
 // 时保守返回一条 Enabled=false 的 Error 摘要供 UI 显示修复，错误结果按同一签名缓存，文件修复后重载。
 //
-// P7a 起摘要携带真实成员/sandbox/覆盖标记；MembersEditable 仅对内置 analyst/coder/reviewer 置 true
+// P7a 起摘要携带真实成员/sandbox/覆盖标记；Round49 起携带 Approval/Schema/Owns 真值；MembersEditable 仅对内置 analyst/coder/reviewer 置 true
 // （内置成员编辑/恢复路径）；CustomEditable 仅对非内置的 user/workspace 自定义角色置 true（Round46 起
 // UI 显示“编辑角色/删除角色”）。加载错误摘要两项都为 false；LocalEngine 全部保持零值 false。角色写命令
 // 只写模板文件，由 roles_config.go 主动失效本缓存，下一次 Projection 重新 LoadAll。
@@ -243,6 +244,7 @@ func (b *Backend) roleCatalog(dir string) []ui.RoleTemplateSummary {
 			out = append(out, ui.RoleTemplateSummary{
 				ID: t.Decl.ID, Name: t.Decl.Name, Enabled: !t.Decl.Disabled, Source: t.Source,
 				Members: members, Sandbox: t.Decl.Sandbox, Prompt: t.Decl.Prompt,
+				Approval: t.Decl.Approval, Schema: t.Decl.Schema, Owns: append([]string(nil), t.Decl.Owns...),
 				MembersEditable: builtinRoleIDs[t.Decl.ID],
 				CustomEditable:  !builtinRoleIDs[t.Decl.ID] && t.Source != "builtin",
 				Modified:        t.Modified,

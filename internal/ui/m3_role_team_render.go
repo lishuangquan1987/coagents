@@ -211,19 +211,23 @@ type m3RoleMemberSignals struct {
 // m3RoleTeamSignals 是角色成员编辑区的输入信号集合：按草稿下标复用，由 View.RoleEdit 单向回填；
 // 与 cardSigs 同理，ui.Dynamic 重跑时不能丢失用户正在输入的自由文本与选择。
 type m3RoleTeamSignals struct {
-	rows    []*m3RoleMemberSignals
-	scope   *ui.Signal[string]
-	roleID  *ui.Signal[string]
-	name    *ui.Signal[string]
-	prompt  *ui.Signal[string]
-	sandbox *ui.Signal[string]
-	enabled *ui.Signal[string]
+	rows     []*m3RoleMemberSignals
+	scope    *ui.Signal[string]
+	roleID   *ui.Signal[string]
+	name     *ui.Signal[string]
+	prompt   *ui.Signal[string]
+	sandbox  *ui.Signal[string]
+	enabled  *ui.Signal[string]
+	schema   *ui.Signal[string]
+	approval *ui.Signal[string]
+	ownsText *ui.Signal[string]
 }
 
 func newM3RoleTeamSignals() *m3RoleTeamSignals {
 	return &m3RoleTeamSignals{
 		scope: ui.NewSignal("user"), roleID: ui.NewSignal(""), name: ui.NewSignal(""),
 		prompt: ui.NewSignal(""), sandbox: ui.NewSignal("read-only"), enabled: ui.NewSignal("true"),
+		schema: ui.NewSignal("none"), approval: ui.NewSignal("never"), ownsText: ui.NewSignal(""),
 	}
 }
 
@@ -254,7 +258,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
 	ant.Card("角色团队（多成员 / 多实例）", func() {
 		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
-			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑（含启用/停用）、删除；内置角色可编辑名称/Prompt/启用停用，仍可编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
+			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑（含启用/停用与 schema/owns）、删除；内置角色可编辑名称/Prompt/启用停用，仍可编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
 			if v.RoleCatalogEditable {
 				ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
 					if actions.OpenNewRoleEditor != nil {
@@ -408,10 +412,64 @@ func renderM3RoleEnabledControl(edit RoleEditView, actions M3Actions, sigs *m3Ro
 	ant.Paragraph("停用后新会话不再可选该角色；已冻结会话/旧 run 不受影响。"+tail, ant.TextSecondary())
 }
 
+// m3RoleSchemaItems 是自定义角色输出 Schema 的固定选项（中文标签同时带英文值）。
+func m3RoleSchemaItems() []ant.SelectItem[string] {
+	return []ant.SelectItem[string]{
+		{Label: "无（none）", Value: "none"},
+		{Label: "审阅结论（review）", Value: "review"},
+		{Label: "终验结论（verdict）", Value: "verdict"},
+		{Label: "澄清问题（questions）", Value: "questions"},
+		{Label: "工作计划（plan）", Value: "plan"},
+	}
+}
+
+// renderM3RoleAdvancedFields 仅渲染在既有自定义角色编辑器中：输出 Schema 可编辑、审批策略只读固定、
+// 产出白名单（owns）自由输入；三者共用 m3RoleTeamSignals，由 View.RoleEdit 单向回填。Create/内置模板
+// 不调用本函数，保持默认 none/never/[] 或旧布局。
+func renderM3RoleAdvancedFields(edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Paragraph("输出 Schema", ant.TextSecondary())
+		wantSchema := normalizeRoleSchema(edit.Schema)
+		if sigs.schema.Peek() != wantSchema {
+			sigs.schema.Set(wantSchema)
+		}
+		ant.SelectOf(sigs.schema, m3RoleSchemaItems(), ant.OnChange(func() {
+			if actions.SetRoleDraftField != nil {
+				actions.SetRoleDraftField("schema", sigs.schema.Peek())
+			}
+		}))
+	})
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Paragraph("审批策略", ant.TextSecondary())
+		wantApproval := normalizeRoleApproval(edit.Approval)
+		if sigs.approval.Peek() != wantApproval {
+			sigs.approval.Set(wantApproval)
+		}
+		ant.Paragraph("当前 Approval："+sigs.approval.Peek()+"（固定/不可编辑：交互审批通道尚未开放，ask 会被启动预检拒绝）", ant.TextSecondary())
+	})
+	ui.Column().Style(style.Gap(2), style.Width(style.Fill)).Children(func() {
+		ant.Paragraph("产出白名单（owns）", ant.TextSecondary())
+		// 以原始输入 OwnsText 为权威回填，避免重渲染把用户刚输入的尾部换行/逗号/空格按解析列表
+		// 规范化成无分隔符文本；Owns 仍是保存时编码用的解析结果。
+		wantOwns := edit.OwnsText
+		if sigs.ownsText.Peek() != wantOwns {
+			sigs.ownsText.Set(wantOwns)
+		}
+		ant.TextArea(sigs.ownsText, ant.TextAreaRows(2), ant.Placeholder("每行一个 outbox/ 白名单路径（可留空；留空=沿用引擎默认白名单，也支持逗号分隔）"), ant.OnChange(func() {
+			if actions.SetRoleDraftField != nil {
+				actions.SetRoleDraftField("owns", sigs.ownsText.Peek())
+			}
+		}))
+	})
+	ant.Paragraph("留空=沿用引擎默认白名单（通常 outbox/report.md；reviewer 角色为 outbox/review.json）；清空不等于禁用 outbox 输出。", ant.TextSecondary())
+	ant.Paragraph("高级字段只写该自定义角色模板，仅影响之后新建/冻结的会话；不将自定义角色变成 analyst/coder/reviewer 工作流角色，也不改动已冻结会话/旧 run。", ant.TextSecondary())
+}
+
 // renderM3RoleEditor 渲染当前角色的内联编辑区：新建/编辑自定义角色显示名称/Prompt/Sandbox/成员
-// （编辑已有自定义角色另有启用/停用；ID/作用域只读不可改；新建 ID 可填且恒启用）；内置角色保持既有
-// 成员编辑，内置模板编辑显示名称/Prompt/启用停用（Sandbox 只读、无成员区）。每成员一行 localId /
-// 可用实例 / 模型 / 移除；下方添加成员、保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
+// （编辑已有自定义角色另有启用/停用、输出 Schema、只读审批策略与 owns 白名单；ID/作用域只读不可改；
+// 新建 ID 可填且恒启用、无高级字段）；内置角色保持既有成员编辑，内置模板编辑显示名称/Prompt/启用停用
+// （Sandbox 只读、无成员区/无高级编辑）。每成员一行 localId / 可用实例 / 模型 / 移除；下方添加成员、
+// 保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
 func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	instItems := m3RoleInstanceOptions(v.DiscoveryInstances)
 	title := "编辑成员 · " + edit.RoleID
@@ -430,7 +488,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				if edit.Create {
 					ant.Paragraph("创建新的自定义角色（名称/Prompt/Sandbox/成员）；保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run，仅影响下一次新建会话；创建后可在角色行继续编辑或删除。", ant.TextSecondary())
 				} else {
-					ant.Paragraph("只修改名称/Prompt/Sandbox/启用状态与成员；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
+					ant.Paragraph("只修改名称/Prompt/Sandbox/启用状态、成员与高级字段（schema/owns）；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
 				}
 				if sigs.roleID.Peek() != edit.RoleID {
 					sigs.roleID.Set(edit.RoleID)
@@ -483,6 +541,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				})
 				if edit.Custom {
 					renderM3RoleEnabledControl(edit, actions, sigs, "可重新启用。")
+					renderM3RoleAdvancedFields(edit, actions, sigs)
 				}
 			} else if edit.BuiltinTemplate {
 				ant.Paragraph("只修改名称/Prompt/启用状态与保存范围；角色 ID/Sandbox 固定，成员由“编辑成员”配置。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())

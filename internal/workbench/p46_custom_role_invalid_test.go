@@ -41,9 +41,9 @@ func TestP46UpdateCustomRoleRejectsInvalidMatrix(t *testing.T) {
 			f["approval"] = "always"
 			return f
 		}(), want: "未知字段"},
-		{name: "unknown field schema", fields: func() map[string]string {
+		{name: "unknown field description", fields: func() map[string]string {
 			f := valid("audit")
-			f["schema"] = "review"
+			f["description"] = "不应借 update 修改的描述"
 			return f
 		}(), want: "未知字段"},
 		{name: "role ID uppercase", fields: func() map[string]string {

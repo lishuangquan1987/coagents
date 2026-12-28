@@ -93,6 +93,30 @@ func p46TesterCustomFirstProjection(t *testing.T) Projection {
 	return proj
 }
 
+// p46TesterClickCustomEditScrolling 在完整 3 内置 + 自定义同页时，先把自定义 security 行滚回视口上部
+// 再点“编辑角色”：Round49 高级表单变长后保存会停在页底，Tester.Click 会先命中可见的内置同名按钮，
+// 因此测试需先把自定义行滚到可达位置（生产按钮/顺序未变）。
+func p46TesterClickCustomEditScrolling(t *testing.T, tt *myui.Tester, bump func()) {
+	t.Helper()
+	const anchor = "安全审阅（security）"
+	for i := 0; i < 60; i++ {
+		rect, ok := tt.Find(anchor)
+		if ok && rect.Y >= 60 && rect.Y <= 500 {
+			break
+		}
+		delta := float32(200)
+		if ok && rect.Y < 60 {
+			delta = -200
+		}
+		tt.Scroll(myui.Point{X: 700, Y: 300}, 0, delta)
+		tt.Frame()
+	}
+	if rect, ok := tt.Find(anchor); !ok || rect.Y < 0 || rect.Y > 600 {
+		t.Fatalf("滚动后安全审阅自定义行仍不在可达区域：found=%v rect=%+v texts=%v", ok, rect, tt.Texts())
+	}
+	p46TesterClickScrolling(t, tt, bump, "编辑角色")
+}
+
 // TestP46RoleCustomTesterEditAndDelete 用 MyGo Tester 在 1584×1067 真实尺寸完成：滚动点击“编辑角色”→
 // 表单追加名称/Prompt 文本并选 sandbox→点击“保存修改”发精确 update；随后点击“删除角色”只开确认区、
 // 点“取消”零命令清空；再次请求并点“确认删除”发精确 delete、清空待确认并让角色行/选项消失。
@@ -147,12 +171,14 @@ func TestP46RoleCustomTesterEditAndDelete(t *testing.T) {
 		t.Fatalf("Tester 点击保存修改应发恰一条 update-role-template：%+v", eng.cmds)
 	}
 	fields := eng.cmds[0].Fields
-	if len(fields) != 8 || fields["role"] != "security" || fields["scope"] != "user" ||
+	if len(fields) != 10 || fields["role"] != "security" || fields["scope"] != "user" ||
 		fields["workspace"] != p7UIWorkspace ||
 		fields["name"] != "安全审阅（Tester改）" ||
 		fields["prompt"] != "旧的安全审阅提示词。 已通过 Tester 追加。" ||
 		fields["sandbox"] != "workspace-write" ||
 		fields["enabled"] != "true" ||
+		fields["schema"] != "none" ||
+		fields["owns"] != "[]" ||
 		!strings.Contains(fields["members"], `"localId":"lead"`) ||
 		!strings.Contains(fields["members"], `"localId":"audit"`) {
 		t.Fatalf("Tester 保存修改命令字段不符：%+v", fields)

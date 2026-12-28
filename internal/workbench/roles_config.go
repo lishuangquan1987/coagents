@@ -32,6 +32,7 @@ const (
 
 	maxCustomRoleNameRunes  = 200
 	maxCustomRolePromptSize = 64 * 1024
+	maxCustomRoleOwns       = 32
 )
 
 var (
@@ -46,7 +47,7 @@ var (
 	roleCustomIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 	roleTemplateCreateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
-	roleTemplateUpdateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members", "enabled"}
+	roleTemplateUpdateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members", "enabled", "schema", "owns"}
 	roleTemplateDeleteFields  = []string{"role", "workspace", "scope"}
 	builtinTemplateEditFields = []string{"role", "workspace", "scope", "name", "prompt", "enabled"}
 )
@@ -480,9 +481,10 @@ func (b *Backend) updateBuiltinRoleTemplate(cmd ui.Command) error {
 }
 
 // updateRoleTemplate 实现 update-role-template：只编辑当前生效来源恰为目标 scope 的既有自定义模板。
-// 保留 ID/来源层/Approval/Schema/Owns 等高级字段，只替换 Name/Prompt/Sandbox/Members；可选 enabled
-// 缺省时保留 base.Disabled（兼容旧 7 字段调用），显式时仅接受精确 true/false 并写 Disabled=(false)。
-// 复用 create 的内容与成员校验、整组预检和原子写；失败发生在写目标文件/失效缓存前。
+// 保留 ID/来源层/Approval/Description 等高级字段，替换 Name/Prompt/Sandbox/Members；可选 enabled、
+// schema、owns 缺省时保留 base 对应值（兼容旧 7/8 字段调用），显式时严格校验后替换；Approval 永不改。
+// 复用 create 的内容与成员校验、整组预检和原子写；boot==nil 时预检直接返回，因此 owns 路径等模板
+// 校验由显式 roles.ValidateTemplate(next) 兜底。所有失败都发生在写目标文件/失效缓存前。
 func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
 	if err := checkRoleTemplateFields("update-role-template", cmd.Fields, roleTemplateUpdateFields); err != nil {
 		return err
@@ -506,6 +508,14 @@ func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
 	enabledRaw, hasEnabled := cmd.Fields["enabled"]
 	if hasEnabled && enabledRaw != "true" && enabledRaw != "false" {
 		return fmt.Errorf("workbench: 自定义角色 enabled 必须精确为 \"true\" 或 \"false\"，收到 %q", enabledRaw)
+	}
+	schema, hasSchema, err := parseCustomRoleSchemaField(cmd.Fields)
+	if err != nil {
+		return fmt.Errorf("workbench: 编辑自定义角色 %q 的 schema 校验失败（未写入模板）: %w", role, err)
+	}
+	owns, hasOwns, err := parseCustomRoleOwnsField(cmd.Fields)
+	if err != nil {
+		return fmt.Errorf("workbench: 编辑自定义角色 %q 的 owns 校验失败（未写入模板）: %w", role, err)
 	}
 	if scope == "user" && b.globalDir == "" {
 		return errors.New(roleNoGlobalDirReason)
@@ -540,11 +550,20 @@ func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
 	if hasEnabled {
 		next.Decl.Disabled = enabledRaw == "false"
 	}
+	if hasSchema {
+		next.Decl.Schema = schema
+	}
+	if hasOwns {
+		next.Decl.Owns = append([]string(nil), owns...)
+	}
 	decls, err := b.validateRoleMembersForSave(role, base, inputs)
 	if err != nil {
 		return err
 	}
 	next.Decl.Members = decls
+	if err := roles.ValidateTemplate(next); err != nil {
+		return fmt.Errorf("workbench: 编辑自定义角色 %q 高级字段校验失败（未写入模板）: %w", role, err)
+	}
 	if err := b.preflightRoleTemplate(all, next, role, ws); err != nil {
 		return fmt.Errorf("workbench: 编辑自定义角色 %q 预检失败（未写入模板）: %w", role, err)
 	}
@@ -733,8 +752,8 @@ func (b *Backend) roleIDTakenByAnyLayer(all []roles.Template, role, ws, scope st
 }
 
 // checkRoleTemplateFields 统一拒绝命令 Fields 的未知键：自定义角色 create/update/delete 只接受各自
-// 白名单（create 不含 enabled，update 可选 enabled），不能夹带 approval/schema/owns/disabled/ID 等
-// 字段绕过身份或高级字段保留规则。
+// 白名单（create 固定 7 字段，不接受 enabled/schema/owns；update 10 字段，enabled/schema/owns 可选），
+// 不能夹带 approval/description/disabled/ID 等字段绕过身份或高级字段保留规则。
 func checkRoleTemplateFields(command string, fields map[string]string, allowed []string) error {
 	allowedSet := make(map[string]bool, len(allowed))
 	for _, k := range allowed {
@@ -806,6 +825,54 @@ func parseCustomRoleContentFields(fields map[string]string) (name, prompt, sandb
 		return "", "", "", nil, err
 	}
 	return name, prompt, sandbox, inputs, nil
+}
+
+// parseCustomRoleSchemaField 解析 update-role-template 的可选 schema：键缺失保持 base；
+// 存在时只接受精确的内置 schema 名（显式空串不接受；文件里历史 "" 由 base 保留，不由显式输入引入）。
+func parseCustomRoleSchemaField(fields map[string]string) (string, bool, error) {
+	raw, ok := fields["schema"]
+	if !ok {
+		return "", false, nil
+	}
+	switch raw {
+	case "none", "review", "verdict", "questions", "plan":
+		return raw, true, nil
+	default:
+		return "", false, fmt.Errorf("workbench: 自定义角色 schema %q 非法（仅支持精确 none|review|verdict|questions|plan）", raw)
+	}
+}
+
+// parseCustomRoleOwnsField 解析 update-role-template 的可选 owns：键缺失保持 base；存在时必须为
+// 单个合法 JSON 字符串数组（先要求 trim 后以 "[" 开头，再严格逐项要求 JSON 字符串，拒绝 null/对象/
+// 数字/尾随内容/非字符串元素），允许 [] 清空；路径合法性由后续 roles.ValidateTemplate(next) 校验。
+func parseCustomRoleOwnsField(fields map[string]string) ([]string, bool, error) {
+	raw, ok := fields["owns"]
+	if !ok {
+		return nil, false, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, false, fmt.Errorf("workbench: 自定义角色 owns 必须为单个 JSON 字符串数组，收到 %q", raw)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return nil, false, fmt.Errorf("workbench: 自定义角色 owns 必须为单个合法 JSON 字符串数组（不支持尾随内容或非字符串元素）: %w", err)
+	}
+	if len(items) > maxCustomRoleOwns {
+		return nil, false, fmt.Errorf("workbench: 自定义角色 owns 最多允许 %d 项（收到 %d 项）", maxCustomRoleOwns, len(items))
+	}
+	owns := make([]string, 0, len(items))
+	for i, item := range items {
+		if !strings.HasPrefix(strings.TrimSpace(string(item)), "\"") {
+			return nil, false, fmt.Errorf("workbench: 自定义角色 owns[%d] 必须为 JSON 字符串", i)
+		}
+		var own string
+		if err := json.Unmarshal(item, &own); err != nil {
+			return nil, false, fmt.Errorf("workbench: 自定义角色 owns[%d] 必须为合法 JSON 字符串: %w", i, err)
+		}
+		owns = append(owns, own)
+	}
+	return owns, true, nil
 }
 
 // findRoleTemplateByID 在已解析的生效模板列表中定位 ID；调用方用 LoadAll 结果检查来源与高级字段。

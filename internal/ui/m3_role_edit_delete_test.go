@@ -62,6 +62,16 @@ func (f *m3RoleEditDeleteFake) Submit(cmd Command) error {
 		if rawEnabled, ok := cmd.Fields["enabled"]; ok {
 			rt.Enabled = rawEnabled == "true"
 		}
+		if rawSchema, ok := cmd.Fields["schema"]; ok {
+			rt.Schema = rawSchema
+		}
+		if rawOwns, ok := cmd.Fields["owns"]; ok {
+			var owns []string
+			if err := json.Unmarshal([]byte(rawOwns), &owns); err != nil {
+				return err
+			}
+			rt.Owns = owns
+		}
 		rt.Source = cmd.Fields["scope"]
 		rt.Modified = true
 		rt.CustomEditable = true
@@ -124,7 +134,8 @@ func p46UIFindRole(t *testing.T, templates []RoleTemplateSummary, id string) Rol
 
 // TestM3RoleCustomEditControllerLifecycle 覆盖自定义角色全字段编辑草稿：populate Name/Prompt/Sandbox/
 // Enabled/Scope/Members/Custom=true、ID 与 scope 不可改、成员可改/添加/至少保留 1 行、保存仅发精确
-// update-role-template（8 字段，含 enabled）、成功清草稿并按新投影刷新；内置/新建旧语义不在本测重测。
+// update-role-template（10 字段，含 enabled/schema/owns；旧摘要缺省归一 none/[]）、成功清草稿并按新投影刷新；
+// 内置/新建旧语义不在本测重测。
 func TestM3RoleCustomEditControllerLifecycle(t *testing.T) {
 	eng := newM3RoleEditDeleteFake(p46UIProjection(true))
 	c := NewM3Controller(eng)
@@ -216,9 +227,11 @@ func TestM3RoleCustomEditControllerLifecycle(t *testing.T) {
 		"prompt": "新的安全审阅提示词。\n第二行。", "sandbox": "workspace-write",
 		"members": `[{"localId":"lead2","agent":"dsh-b","model":"model-c"},{"localId":"helper","agent":"dsh-a","model":""}]`,
 		"enabled": "true",
+		"schema":  "none",
+		"owns":    "[]",
 	}
 	if cmd.Kind != "update-role-template" || cmd.SessionID != "" || cmd.Model != "" || cmd.DriverID != "" || cmd.Text != "" ||
-		!reflect.DeepEqual(cmd.Fields, wantFields) || len(cmd.Fields) != 8 {
+		!reflect.DeepEqual(cmd.Fields, wantFields) || len(cmd.Fields) != 10 {
 		t.Fatalf("update-role-template 命令契约不符：%+v", cmd)
 	}
 	v := c.View()
