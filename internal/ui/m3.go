@@ -47,7 +47,11 @@ type M3View struct {
 	CardSubmitting *CardSubmittingView
 	// Sessions 是当前 M1 视图的全部工作会话（含未冻结草稿、已冻结/已关闭会话及其 Run 状态），
 	// 沿用 M1 SessionView 的字段语义与投影顺序，供 M3 会话条只读渲染和本地切换使用。
-	Sessions           []SessionView
+	Sessions []SessionView
+	// WorkspaceGroups 是按工作区分组的全部会话（M1 Workspaces 顺序，其后追加仅存在于会话的目录），
+	// 供左侧栏以“工作区 → 会话”层级渲染；Path 是工作区目录、Name 是短名、Active 是当前活动工作区。
+	// 它是只读派生视图，不改变 M1/M3 既有的活动会话、草稿或命令语义。
+	WorkspaceGroups    []WorkspaceGroupView
 	DetailOpen         bool
 	DetailPresentation string // "drawer" | "page"
 	Detail             NavState
@@ -1028,6 +1032,19 @@ func (c *M3Controller) NewSession() error {
 	return nil
 }
 
+// NewSessionInWorkspace 在指定工作区目录下新建独立工作会话（未启动草稿），成功后清空旧会话的
+// 群聊/详情/runID 显示。工作区目录来自左侧工作区分组；合法性与原子性仍由 M1Engine/后端校验。
+func (c *M3Controller) NewSessionInWorkspace(workspace string) error {
+	if err := c.m1.NewSessionInWorkspace(workspace); err != nil {
+		return c.recordNotice(err)
+	}
+	c.mu.Lock()
+	c.resetSessionViewLocked()
+	c.notice = ""
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *M3Controller) recordNotice(err error) error {
 	c.mu.Lock()
 	if err != nil {
@@ -1370,6 +1387,7 @@ func (c *M3Controller) View() M3View {
 		CardConfirm:        confirmView,
 		CardSubmitting:     submittingView,
 		Sessions:           append([]SessionView(nil), m1v.Sessions...),
+		WorkspaceGroups:    m3BuildWorkspaceGroups(m1v.Workspaces, m1v.Sessions, m1v.Workspace),
 		DetailOpen:         c.detailOpen,
 		DetailPresentation: mode,
 		Detail:             c.nav,

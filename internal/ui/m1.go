@@ -598,6 +598,23 @@ func (c *Controller) clearLocalNotice() {
 	c.mu.Unlock()
 }
 
+// NewSessionInWorkspace 在显式工作区目录下新建独立工作会话（未启动草稿），不改变其它会话与
+// 进程/规则；目录的合法性与可用角色由 M1Engine/后端校验。成功后清除本地会话选择，使新会话成为活动会话。
+func (c *Controller) NewSessionInWorkspace(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return c.recordError(ErrNoSession)
+	}
+	err := c.SendCommand(Command{Kind: "new-session", Workspace: dir})
+	if err == nil {
+		c.mu.Lock()
+		c.selectedSet = false
+		c.selectedID = ""
+		c.mu.Unlock()
+	}
+	return err
+}
+
 // NewSession 在当前工作目录新建独立工作会话；旧会话与其进程/规则保持不变。
 func (c *Controller) NewSession() error {
 	p := c.eng.Projection()
@@ -611,17 +628,7 @@ func (c *Controller) NewSession() error {
 	if dir == "" && len(p.Workspaces) > 0 {
 		dir = p.Workspaces[0]
 	}
-	if dir == "" {
-		return c.recordError(ErrNoSession)
-	}
-	err := c.SendCommand(Command{Kind: "new-session", Workspace: dir})
-	if err == nil {
-		c.mu.Lock()
-		c.selectedSet = false
-		c.selectedID = ""
-		c.mu.Unlock()
-	}
-	return err
+	return c.NewSessionInWorkspace(dir)
 }
 
 // CloseDraft 取消未启动草稿；只向 Engine 发命令，绝不冻结或解锁已冻结规则。

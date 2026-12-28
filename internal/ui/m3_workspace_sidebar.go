@@ -1,0 +1,162 @@
+package ui
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/lishuangquan1987/mygo-antdesign/v2/ant"
+)
+
+// WorkspaceGroupView 是左侧工作区栏中的一个工作区分组：按工作区目录归组该工作区下的全部会话
+// （含草稿/已冻结/已关闭）；Active 表示当前活动会话所在工作区。它仅是 M1 投影的只读派生。
+type WorkspaceGroupView struct {
+	Path     string
+	Name     string
+	Active   bool
+	Sessions []SessionView
+}
+
+// m3WorkspaceName 给出侧栏展示的短名：优先目录 basename，根目录/无有效 basename 时回退完整路径；
+// 空目录（投影里无关联工作区的旧会话）标为“未关联工作区”，不伪造路径或新建入口。
+func m3WorkspaceName(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "未关联工作区"
+	}
+	clean := filepath.Clean(path)
+	base := filepath.Base(clean)
+	if base == "." || base == string(filepath.Separator) || base == "" {
+		return clean
+	}
+	return base
+}
+
+// m3BuildWorkspaceGroups 按 M1 Workspaces 的既有顺序建立工作区分组（即使该工作区暂时没有会话也保留，
+// 便于从其下新建会话），会话按投影顺序归入其 Dir；只存在于会话投影、未登记在 Workspaces 的目录按
+// 首次出现顺序追加到末尾，确保任何会话都不从侧栏消失。空 Dir 的会话归入“未关联工作区”分组。
+func m3BuildWorkspaceGroups(workspaces []string, sessions []SessionView, activeDir string) []WorkspaceGroupView {
+	groups := make([]WorkspaceGroupView, 0, len(workspaces)+1)
+	byPath := make(map[string]int, len(workspaces)+1)
+	addGroup := func(path string) int {
+		if idx, ok := byPath[path]; ok {
+			return idx
+		}
+		idx := len(groups)
+		groups = append(groups, WorkspaceGroupView{
+			Path:   path,
+			Name:   m3WorkspaceName(path),
+			Active: path != "" && path == activeDir,
+		})
+		byPath[path] = idx
+		return idx
+	}
+	for _, w := range workspaces {
+		w = strings.TrimSpace(w)
+		if w == "" {
+			continue
+		}
+		addGroup(w)
+	}
+	for _, s := range sessions {
+		idx := addGroup(strings.TrimSpace(s.Dir))
+		groups[idx].Sessions = append(groups[idx].Sessions, s)
+	}
+	for i := range groups {
+		if groups[i].Path == "" {
+			groups[i].Name = "未关联工作区"
+		}
+	}
+	return groups
+}
+
+// renderM3WorkspaceSidebar 渲染左侧固定宽度的工作区栏：顶部可输入 Git 目录并“打开工作区”，下方
+// 可滚动地展示工作区分组与各自会话/新建会话入口。业务操作只经 M3Actions 回调到 Controller，
+// 不在此直接改投影或发送 Engine 命令。
+func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], snapshot func() M3View) {
+	ui.Column().Style(style.Width(260), style.Height(style.Fill), style.Gap(8)).Children(func() {
+		ant.Title("工作区", ant.H3)
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ant.TextInput(repoSig, ant.Placeholder("Git 工作区目录"))
+			ant.Button("打开工作区", ant.Primary(), ant.OnClick(func() {
+				if actions.OpenWorkspace != nil {
+					actions.OpenWorkspace(repoSig.Peek())
+				}
+			}))
+		})
+		ant.Paragraph("打开工作区后自动创建未启动会话；点击工作区下的“新建会话”可在该工作区再开一个。", ant.TextSecondary())
+		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+				ui.DynamicOn(func() string { return m3WorkspaceSidebarKey(snapshot()) }, func(string) {
+					v := snapshot()
+					if len(v.WorkspaceGroups) == 0 {
+						ant.Paragraph("尚未打开工作区。输入 Git 工作区目录并点击“打开工作区”。", ant.TextSecondary())
+						return
+					}
+					for _, group := range v.WorkspaceGroups {
+						renderM3WorkspaceGroup(v.ActiveSessionID, group, actions)
+					}
+				})
+			})
+		})
+	})
+}
+
+// m3WorkspaceSidebarKey 生成侧栏重渲染依赖签名：覆盖活动工作区/会话、分组与会话 ID、生命周期与
+// run 状态；只用于 ui.DynamicOn 决定何时重建控件树，不参与任何业务判断。
+func m3WorkspaceSidebarKey(v M3View) string {
+	var b strings.Builder
+	b.WriteString(v.ActiveSessionID)
+	b.WriteByte('|')
+	b.WriteString(v.Workspace)
+	for _, g := range v.WorkspaceGroups {
+		fmt.Fprintf(&b, "|G:%s|%s|%t", g.Path, g.Name, g.Active)
+		for _, s := range g.Sessions {
+			fmt.Fprintf(&b, "|S:%s|%t|%t|%t|%s", s.ID, s.Closed, s.Frozen, s.Run.Present, s.Run.Status)
+		}
+	}
+	return b.String()
+}
+
+// renderM3WorkspaceGroup 渲染一个工作区卡：短名+路径+当前标记，其下按投影顺序列出会话按钮，再给出
+// 该工作区的“新建会话”入口。点击会话只本地切换；点击新建只把该工作区目录交给后端。
+func renderM3WorkspaceGroup(activeSessionID string, group WorkspaceGroupView, actions M3Actions) {
+	g := group
+	ant.Card(g.Name, func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
+			if g.Path != "" {
+				ant.Paragraph(g.Path, ant.TextSecondary())
+			} else {
+				ant.Paragraph("投影中没有会话目录；不提供新建入口。", ant.TextSecondary())
+			}
+			if g.Active {
+				ant.Tag("当前工作区", ant.TagPrimary())
+			}
+			if len(g.Sessions) == 0 {
+				ant.Paragraph("暂无会话", ant.TextSecondary())
+			}
+			for _, s := range g.Sessions {
+				sess := s
+				click := ant.OnClick(func() {
+					if actions.SelectSession != nil {
+						actions.SelectSession(sess.ID)
+					}
+				})
+				if sess.ID == activeSessionID {
+					ant.Button(m3SessionLabel(sess), ant.Primary(), click)
+				} else {
+					ant.Button(m3SessionLabel(sess), click)
+				}
+			}
+			if g.Path != "" {
+				ant.Button("新建会话", ant.OnClick(func() {
+					if actions.NewSessionInWorkspace != nil {
+						actions.NewSessionInWorkspace(g.Path)
+					}
+				}))
+			}
+		})
+	})
+}
