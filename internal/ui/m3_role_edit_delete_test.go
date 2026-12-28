@@ -59,6 +59,9 @@ func (f *m3RoleEditDeleteFake) Submit(cmd Command) error {
 		rt.Prompt = cmd.Fields["prompt"]
 		rt.Sandbox = strings.TrimSpace(cmd.Fields["sandbox"])
 		rt.Members = p46RoleMemberSummaries(role, cmd.Fields["members"])
+		if rawEnabled, ok := cmd.Fields["enabled"]; ok {
+			rt.Enabled = rawEnabled == "true"
+		}
 		rt.Source = cmd.Fields["scope"]
 		rt.Modified = true
 		rt.CustomEditable = true
@@ -120,8 +123,8 @@ func p46UIFindRole(t *testing.T, templates []RoleTemplateSummary, id string) Rol
 }
 
 // TestM3RoleCustomEditControllerLifecycle 覆盖自定义角色全字段编辑草稿：populate Name/Prompt/Sandbox/
-// Scope/Members/Custom=true、ID 与 scope 不可改、成员可改/添加/至少保留 1 行、保存仅发精确
-// update-role-template（7 字段）、成功清草稿并按新投影刷新；内置/新建旧语义不在本测重测。
+// Enabled/Scope/Members/Custom=true、ID 与 scope 不可改、成员可改/添加/至少保留 1 行、保存仅发精确
+// update-role-template（8 字段，含 enabled）、成功清草稿并按新投影刷新；内置/新建旧语义不在本测重测。
 func TestM3RoleCustomEditControllerLifecycle(t *testing.T) {
 	eng := newM3RoleEditDeleteFake(p46UIProjection(true))
 	c := NewM3Controller(eng)
@@ -138,7 +141,7 @@ func TestM3RoleCustomEditControllerLifecycle(t *testing.T) {
 	}
 	if e == nil || !e.Custom || e.Create || e.RoleID != "security" || e.Name != "安全审阅" ||
 		e.Prompt != "旧的安全审阅提示词。" || e.Sandbox != "read-only" || e.Scope != "user" ||
-		e.Workspace != p7UIWorkspace || e.Dirty || !reflect.DeepEqual(e.Members, wantMembers) {
+		e.Workspace != p7UIWorkspace || !e.Enabled || e.Dirty || !reflect.DeepEqual(e.Members, wantMembers) {
 		t.Fatalf("自定义编辑草稿初始值不符：%+v", e)
 	}
 
@@ -212,9 +215,10 @@ func TestM3RoleCustomEditControllerLifecycle(t *testing.T) {
 		"role": "security", "workspace": p7UIWorkspace, "scope": "user", "name": "安全审阅（改）",
 		"prompt": "新的安全审阅提示词。\n第二行。", "sandbox": "workspace-write",
 		"members": `[{"localId":"lead2","agent":"dsh-b","model":"model-c"},{"localId":"helper","agent":"dsh-a","model":""}]`,
+		"enabled": "true",
 	}
 	if cmd.Kind != "update-role-template" || cmd.SessionID != "" || cmd.Model != "" || cmd.DriverID != "" || cmd.Text != "" ||
-		!reflect.DeepEqual(cmd.Fields, wantFields) || len(cmd.Fields) != 7 {
+		!reflect.DeepEqual(cmd.Fields, wantFields) || len(cmd.Fields) != 8 {
 		t.Fatalf("update-role-template 命令契约不符：%+v", cmd)
 	}
 	v := c.View()
@@ -223,7 +227,7 @@ func TestM3RoleCustomEditControllerLifecycle(t *testing.T) {
 	}
 	rt := p46UIFindRole(t, v.RoleTemplates, "security")
 	if rt.Name != "安全审阅（改）" || rt.Prompt != "新的安全审阅提示词。\n第二行。" || rt.Sandbox != "workspace-write" ||
-		rt.Source != "user" || !rt.CustomEditable || rt.MembersEditable || !rt.Modified ||
+		rt.Source != "user" || !rt.CustomEditable || rt.MembersEditable || !rt.Modified || !rt.Enabled ||
 		!reflect.DeepEqual(rt.Members, []RoleMemberSummary{
 			{LocalID: "lead2", MemberID: "security.lead2", AgentID: "dsh-b", Model: "model-c", ModelMode: "pick"},
 			{LocalID: "helper", MemberID: "security.helper", AgentID: "dsh-a", Model: "", ModelMode: "follow"},

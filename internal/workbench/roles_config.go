@@ -45,7 +45,8 @@ var (
 	roleMemberLocalIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	roleCustomIDPattern      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
-	roleTemplateEditFields    = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
+	roleTemplateCreateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members"}
+	roleTemplateUpdateFields  = []string{"role", "workspace", "scope", "name", "prompt", "sandbox", "members", "enabled"}
 	roleTemplateDeleteFields  = []string{"role", "workspace", "scope"}
 	builtinTemplateEditFields = []string{"role", "workspace", "scope", "name", "prompt", "enabled"}
 )
@@ -479,10 +480,11 @@ func (b *Backend) updateBuiltinRoleTemplate(cmd ui.Command) error {
 }
 
 // updateRoleTemplate 实现 update-role-template：只编辑当前生效来源恰为目标 scope 的既有自定义模板。
-// 保留 ID/来源层/Approval/Schema/Owns/Disabled 等高级字段，只替换 Name/Prompt/Sandbox/Members；
+// 保留 ID/来源层/Approval/Schema/Owns 等高级字段，只替换 Name/Prompt/Sandbox/Members；可选 enabled
+// 缺省时保留 base.Disabled（兼容旧 7 字段调用），显式时仅接受精确 true/false 并写 Disabled=(false)。
 // 复用 create 的内容与成员校验、整组预检和原子写；失败发生在写目标文件/失效缓存前。
 func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
-	if err := checkRoleTemplateFields("update-role-template", cmd.Fields, roleTemplateEditFields); err != nil {
+	if err := checkRoleTemplateFields("update-role-template", cmd.Fields, roleTemplateUpdateFields); err != nil {
 		return err
 	}
 	role := strings.TrimSpace(cmd.Fields["role"])
@@ -500,6 +502,10 @@ func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
 	name, prompt, sandbox, inputs, err := parseCustomRoleContentFields(cmd.Fields)
 	if err != nil {
 		return err
+	}
+	enabledRaw, hasEnabled := cmd.Fields["enabled"]
+	if hasEnabled && enabledRaw != "true" && enabledRaw != "false" {
+		return fmt.Errorf("workbench: 自定义角色 enabled 必须精确为 \"true\" 或 \"false\"，收到 %q", enabledRaw)
 	}
 	if scope == "user" && b.globalDir == "" {
 		return errors.New(roleNoGlobalDirReason)
@@ -531,6 +537,9 @@ func (b *Backend) updateRoleTemplate(cmd ui.Command) error {
 	next.Decl.Name = name
 	next.Decl.Prompt = prompt
 	next.Decl.Sandbox = sandbox
+	if hasEnabled {
+		next.Decl.Disabled = enabledRaw == "false"
+	}
 	decls, err := b.validateRoleMembersForSave(role, base, inputs)
 	if err != nil {
 		return err
@@ -723,8 +732,9 @@ func (b *Backend) roleIDTakenByAnyLayer(all []roles.Template, role, ws, scope st
 	return false, nil
 }
 
-// checkRoleTemplateFields 统一拒绝命令 Fields 的未知键：三个自定义角色写命令只接受各自白名单，
-// 不能借 update/delete 夹带 approval/schema/owns/disabled/ID 等字段绕过身份或高级字段保留规则。
+// checkRoleTemplateFields 统一拒绝命令 Fields 的未知键：自定义角色 create/update/delete 只接受各自
+// 白名单（create 不含 enabled，update 可选 enabled），不能夹带 approval/schema/owns/disabled/ID 等
+// 字段绕过身份或高级字段保留规则。
 func checkRoleTemplateFields(command string, fields map[string]string, allowed []string) error {
 	allowedSet := make(map[string]bool, len(allowed))
 	for _, k := range allowed {
@@ -896,11 +906,12 @@ func roleLayerConflictError(command, role string, conflicts []string) error {
 }
 
 // saveRoleTemplate 实现 create-only 的 save-role-template：只创建 enabled 自定义角色，
-// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 仅允许
-// role/workspace/scope/name/prompt/sandbox/members；其他字段一律拒绝，不能借命令写 approval/schema/owns/disabled。
+// 绝不覆盖内置角色、已有自定义角色或跨层同 ID 文件。Fields 固定为
+// role/workspace/scope/name/prompt/sandbox/members；不接受 enabled（创建恒启用），
+// 其他字段一律拒绝，不能借命令写 approval/schema/owns/disabled。
 // 所有校验与同源预检都在落盘前完成；失败零副作用（不写文件/不调 Engine/不失效或污染缓存）。
 func (b *Backend) saveRoleTemplate(cmd ui.Command) error {
-	if err := checkRoleTemplateFields("save-role-template", cmd.Fields, roleTemplateEditFields); err != nil {
+	if err := checkRoleTemplateFields("save-role-template", cmd.Fields, roleTemplateCreateFields); err != nil {
 		return err
 	}
 

@@ -254,7 +254,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
 	ant.Card("角色团队（多成员 / 多实例）", func() {
 		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
-			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑、删除；内置角色可编辑名称/Prompt/启用停用，仍可编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
+			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑（含启用/停用）、删除；内置角色可编辑名称/Prompt/启用停用，仍可编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
 			if v.RoleCatalogEditable {
 				ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
 					if actions.OpenNewRoleEditor != nil {
@@ -387,9 +387,31 @@ func renderM3RoleDeleteConfirm(d RoleDeleteView, actions M3Actions) {
 	})
 }
 
+// renderM3RoleEnabledControl 渲染启用/停用选择与影响说明：自定义编辑与内置模板编辑共用同一
+// sigs.enabled 信号与选项文案；新建角色不渲染（创建恒启用）。tail 说明重新启用/恢复默认的差异。
+func renderM3RoleEnabledControl(edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals, tail string) {
+	ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		ant.Paragraph("启用状态", ant.TextSecondary())
+		wantEnabled := strconv.FormatBool(edit.Enabled)
+		if sigs.enabled.Peek() != wantEnabled {
+			sigs.enabled.Set(wantEnabled)
+		}
+		ant.SelectOf(sigs.enabled, []ant.SelectItem[string]{
+			{Label: "启用（新会话可选）", Value: "true"},
+			{Label: "停用（新会话不可选）", Value: "false"},
+		}, ant.OnChange(func() {
+			if actions.SetRoleDraftField != nil {
+				actions.SetRoleDraftField("enabled", sigs.enabled.Peek())
+			}
+		}))
+	})
+	ant.Paragraph("停用后新会话不再可选该角色；已冻结会话/旧 run 不受影响。"+tail, ant.TextSecondary())
+}
+
 // renderM3RoleEditor 渲染当前角色的内联编辑区：新建/编辑自定义角色显示名称/Prompt/Sandbox/成员
-// （ID/作用域只读不可改；新建 ID 可填）；内置角色保持既有成员编辑。每成员一行 localId / 可用实例 /
-// 模型 / 移除；下方添加成员、保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
+// （编辑已有自定义角色另有启用/停用；ID/作用域只读不可改；新建 ID 可填且恒启用）；内置角色保持既有
+// 成员编辑，内置模板编辑显示名称/Prompt/启用停用（Sandbox 只读、无成员区）。每成员一行 localId /
+// 可用实例 / 模型 / 移除；下方添加成员、保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
 func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	instItems := m3RoleInstanceOptions(v.DiscoveryInstances)
 	title := "编辑成员 · " + edit.RoleID
@@ -408,7 +430,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				if edit.Create {
 					ant.Paragraph("创建新的自定义角色（名称/Prompt/Sandbox/成员）；保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run，仅影响下一次新建会话；创建后可在角色行继续编辑或删除。", ant.TextSecondary())
 				} else {
-					ant.Paragraph("只修改名称/Prompt/Sandbox/成员；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
+					ant.Paragraph("只修改名称/Prompt/Sandbox/启用状态与成员；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
 				}
 				if sigs.roleID.Peek() != edit.RoleID {
 					sigs.roleID.Set(edit.RoleID)
@@ -459,6 +481,9 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 						}
 					}))
 				})
+				if edit.Custom {
+					renderM3RoleEnabledControl(edit, actions, sigs, "可重新启用。")
+				}
 			} else if edit.BuiltinTemplate {
 				ant.Paragraph("只修改名称/Prompt/启用状态与保存范围；角色 ID/Sandbox 固定，成员由“编辑成员”配置。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
 				if sigs.roleID.Peek() != edit.RoleID {
@@ -495,22 +520,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 					ant.Paragraph("Sandbox", ant.TextSecondary())
 					ant.Paragraph(m3RoleSandboxLabel(edit.Sandbox)+"（内置角色沙箱由职责固定，不可在此修改）", ant.TextSecondary())
 				})
-				ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
-					ant.Paragraph("启用状态", ant.TextSecondary())
-					wantEnabled := strconv.FormatBool(edit.Enabled)
-					if sigs.enabled.Peek() != wantEnabled {
-						sigs.enabled.Set(wantEnabled)
-					}
-					ant.SelectOf(sigs.enabled, []ant.SelectItem[string]{
-						{Label: "启用（新会话可选）", Value: "true"},
-						{Label: "停用（新会话不可选）", Value: "false"},
-					}, ant.OnChange(func() {
-						if actions.SetRoleDraftField != nil {
-							actions.SetRoleDraftField("enabled", sigs.enabled.Peek())
-						}
-					}))
-				})
-				ant.Paragraph("停用后新会话不再可选该角色；已冻结会话/旧 run 不受影响。可重新启用或恢复默认。", ant.TextSecondary())
+				renderM3RoleEnabledControl(edit, actions, sigs, "可重新启用或恢复默认。")
 			} else {
 				ant.Paragraph("只修改成员选择；保存时保留当前生效模板的 prompt/owns/sandbox/schema/approval 等其余字段。现有成员按原始 localId 显示。", ant.TextSecondary())
 			}

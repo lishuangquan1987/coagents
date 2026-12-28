@@ -147,11 +147,12 @@ func TestP46RoleCustomTesterEditAndDelete(t *testing.T) {
 		t.Fatalf("Tester 点击保存修改应发恰一条 update-role-template：%+v", eng.cmds)
 	}
 	fields := eng.cmds[0].Fields
-	if len(fields) != 7 || fields["role"] != "security" || fields["scope"] != "user" ||
+	if len(fields) != 8 || fields["role"] != "security" || fields["scope"] != "user" ||
 		fields["workspace"] != p7UIWorkspace ||
 		fields["name"] != "安全审阅（Tester改）" ||
 		fields["prompt"] != "旧的安全审阅提示词。 已通过 Tester 追加。" ||
 		fields["sandbox"] != "workspace-write" ||
+		fields["enabled"] != "true" ||
 		!strings.Contains(fields["members"], `"localId":"lead"`) ||
 		!strings.Contains(fields["members"], `"localId":"audit"`) {
 		t.Fatalf("Tester 保存修改命令字段不符：%+v", fields)

@@ -138,8 +138,8 @@ func (c *M3Controller) roleEditNoticeLocked(err error) error {
 
 // OpenRoleEditor 从当前 M1 投影的角色摘要打开本地编辑草稿（不发送命令、不改投影/模板文件）。
 //   - 内置角色（MembersEditable=true）：沿用既有成员编辑草稿（Custom=false，只改成员/保存范围）；
-//   - 自定义角色（CustomEditable=true 且来源 user|workspace）：Round46 全字段草稿（Custom=true，
-//     populate Name/Prompt/Sandbox/Scope/Workspace/Members，ID 与 scope 在草稿中不可改）；
+//   - 自定义角色（CustomEditable=true 且来源 user|workspace）：Round46/Round48 全字段草稿（Custom=true，
+//     populate Name/Prompt/Sandbox/Enabled/Scope/Workspace/Members，ID 与 scope 在草稿中不可改）；
 //   - 不存在/加载错误/local 等不可编辑后端：记录原因并返回错误、不建草稿、零命令。
 //
 // 初始 scope 按当前生效来源选择：Source=workspace → workspace，否则 user；Workspace 记录当前活动工作区。
@@ -161,7 +161,7 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	switch {
 	case rt.CustomEditable && (rt.Source == "user" || rt.Source == "workspace"):
 		draft = &roleEditDraft{
-			RoleID: rt.ID, Name: rt.Name, Prompt: rt.Prompt, Sandbox: rt.Sandbox,
+			RoleID: rt.ID, Name: rt.Name, Prompt: rt.Prompt, Sandbox: rt.Sandbox, Enabled: rt.Enabled,
 			Workspace: roleTeamWorkspace(m1v), Scope: rt.Source, Members: members, Custom: true,
 		}
 	case rt.MembersEditable:
@@ -356,8 +356,9 @@ func (c *M3Controller) SetRoleDraftScope(scope string) error {
 }
 
 // SetRoleDraftField 修改新建自定义角色草稿的 role/name/prompt/sandbox，或编辑自定义角色草稿的
-// name/prompt/sandbox；只改本地草稿，不校验/不持久化（由后端同源校验决定能否保存）。
-// 编辑自定义角色草稿禁止改 role/roleID（ID 不可变）；内置成员编辑草稿旧拒绝文案不变。
+// name/prompt/sandbox/enabled；只改本地草稿，不校验/不持久化（由后端同源校验决定能否保存）。
+// 编辑自定义角色草稿禁止改 role/roleID（ID 不可变）；新建草稿恒启用、不接受 enabled；
+// 内置成员编辑草稿旧拒绝文案不变；BuiltinTemplate 支持 name/prompt/enabled。
 func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -390,7 +391,19 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 		return c.roleEditNoticeLocked(errors.New("当前为内置角色成员编辑草稿，仅支持修改成员与保存范围"))
 	}
 	if c.roleEdit.Custom && (field == "role" || field == "roleID") {
-		return c.roleEditNoticeLocked(errors.New("自定义角色的角色 ID 不可更改：ID/scope 固定，仅支持修改名称、Prompt、Sandbox 与成员"))
+		return c.roleEditNoticeLocked(errors.New("自定义角色的角色 ID 不可更改：ID/scope 固定，仅支持修改名称、Prompt、Sandbox、启用状态与成员"))
+	}
+	if field == "enabled" {
+		if !c.roleEdit.Custom {
+			return c.roleEditNoticeLocked(errors.New("新建自定义角色始终启用，不支持修改启用状态；仅编辑已有自定义角色可切换启用/停用"))
+		}
+		if value != "true" && value != "false" {
+			return c.roleEditNoticeLocked(fmt.Errorf("自定义角色启用状态 %q 非法（仅支持精确的 true|false）", value))
+		}
+		c.roleEdit.Enabled = value == "true"
+		c.notice = ""
+		c.roleEdit.Dirty = true
+		return nil
 	}
 	switch field {
 	case "role", "roleID":
@@ -402,7 +415,11 @@ func (c *M3Controller) SetRoleDraftField(field, value string) error {
 	case "sandbox":
 		c.roleEdit.Sandbox = value
 	default:
-		return c.roleEditNoticeLocked(fmt.Errorf("未知角色字段 %q（仅支持 role/name/prompt/sandbox）", field))
+		allowed := "role/name/prompt/sandbox"
+		if c.roleEdit.Custom {
+			allowed = "name/prompt/sandbox/enabled"
+		}
+		return c.roleEditNoticeLocked(fmt.Errorf("未知角色字段 %q（仅支持 %s）", field, allowed))
 	}
 	c.notice = ""
 	c.roleEdit.Dirty = true
@@ -429,7 +446,7 @@ func encodeRoleMemberWire(members []RoleMemberDraft) (string, error) {
 }
 
 // SaveRoleDraft 把当前草稿组为一条精确 ui.Command 交给 M1 SendCommand（只写角色模板，不发 Engine 命令、
-// 不做本地投影更新）：新建 → save-role-template（7 字段）；自定义编辑 → update-role-template（7 字段）；
+// 不做本地投影更新）：新建 → save-role-template（7 字段）；自定义编辑 → update-role-template（8 字段）；
 // 内置角色模板 → update-builtin-role-template（6 字段 role/workspace/scope/name/prompt/enabled）；
 // 内置成员 → set-role-members（role/workspace/scope/members）。
 // 成功清空草稿；命令失败保留草稿并让 M1 本地错误成为 View.Notice。当前后端不可编辑/无草稿时不发命令。
@@ -490,6 +507,7 @@ func (c *M3Controller) SaveRoleDraft() error {
 		cmd := Command{Kind: "update-role-template", Fields: map[string]string{
 			"role": draft.RoleID, "workspace": draft.Workspace, "scope": draft.Scope,
 			"name": draft.Name, "prompt": draft.Prompt, "sandbox": draft.Sandbox, "members": raw,
+			"enabled": strconv.FormatBool(draft.Enabled),
 		}}
 		if err := c.m1.SendCommand(cmd); err != nil {
 			return err // 失败保留草稿；M1 已把真实错误写入 localNotice → View.Notice
