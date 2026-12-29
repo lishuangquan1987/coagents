@@ -1245,4 +1245,14 @@ runs/<run-id>/
 
 ---
 
+## 73. Round 60：ACP 续跑只取本轮输出（`session/load` 历史回放隔离）+ Reasonix 自带 `acp` 实测（未接线）
+
+- **根因/修复**：Round59 真机续跑发现 ACP `Run` 把 `session/load` 响应前回放的历史 `session/update` 混入本轮 `Result.Final`/events（Claude `PONGRESUMED`；Codex 旧 PONG+warning+`RESUMED`）。`internal/agent/acp/agent.go` 把通知处理提为 `notifyHandler`，只在 initialize + `session/new`/`session/load` + 模型配置之后、`session/prompt` 之前 `cli.SetNotifyHandler(notifyHandler)`；回放期间不采集，prompt 阶段仍按读循环顺序转发，`finishEvents` 各退出路径仍清处理器。
+- **测试/真机**：`acp_test.go` 新 fake bridge `load-replay` 模式 + `TestACPResumeExcludesLoadedHistoryFromFinal`（`Final=="fresh"`、旧 thought/text/tool 事件不泄漏、fresh EventText 转发、`session/load` 仍发送）。`go test ./internal/agent/acp ./internal/driverboot -count=1 -timeout 10m -v` exit0（56 top/91 sub PASS，0 FAIL；acp 22.736s、driverboot 4.393s）；vet/gofmt/diffcheck exit0。Round59 真桥同 session 续跑复验：Claude exit0 Final=`RESUMED`（16.084s、events 5），Codex exit0 Final=`RESUMED`（5.889s、events 5），同 session、reaped/closed；无残留进程。本轮未重跑全量 engine/workbench。
+- **Reasonix 实测（仅证据，未接线）**：PATH exe v1.18.0 与 npm `reasonix.cmd` 1.38.11 的 `--help` 均列内置 `reasonix acp [--model NAME]`（亦 `--acp`）；`acp --help`：exe 的 stdout 为空、stderr 列 `-model`/`-profile`（`reasonix-exe-acp-help.log` 含 stderr 原文）；npm stdout 列 `-model`/`-planner`/`-sandbox-bash`/`-sandbox-network`/`-workspace-only`。生产 `acp.Driver.Handshake` 以 `[reasonix,"acp"]` 对两版本 exit0，Caps JSONStream/Resume=true、其余 false。**修正 Round59/m1“Reasonix 缺桥”口径：它有自带 ACP 入口，缺的是 `driverboot.ACPCommand`/`ProbeCandidate`/`scripts/calibrate` 接线与校准/沙箱/真实运行校验**；本轮未实现，留后续。
+- **残余/结论**：resume `Final`/events 旧历史污染已代码修复并真机复验；ACP 真实证书、Caps.Sandbox/内置角色绑定、Reasonix 内置入口接线、`m1.real-entry` 仍开放/BLOCKED。详见 HANDOFF §15.54、m3 Round60、m1 当前状态。计数：code/test 2 files +70/-2（`agent.go` +6/-2、`acp_test.go` +64）；docs 4 files +32/-4；总 6 files +102/-6。
+- **终核**：task-168 独立审核 **不通过（0C/1I，仅 docs/证据明细）**（代码/测试通过；唯一问题：exe `reasonix acp --help` 的 `-profile` 只捕到空 stdout、无证据支持）→ 已补同次捕获 stderr 原文（172B）到 `reasonix-exe-acp-help.log`（295B），summary 与 H/D/M 精确为“exe stdout 空、stderr 列 -model/-profile；npm stdout 列五项”；task-169 极小确认 **通过（0C/0I）**（stderr 原文与 log 一致、docs 无未支持断言、代码/测试未改、仍 6 files +102/-6、证据 14=13 logs+1；未调用模型/桥）。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
