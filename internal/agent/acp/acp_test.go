@@ -176,6 +176,13 @@ func runFakeACPAgent() int {
 				"content":       map[string]any{"type": "text", "text": "started"},
 			})
 			return
+		case "load-replay":
+			sendSessionUpdate(sid, map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "fresh"},
+			})
+			replyResult(pr.idKey, map[string]any{"stopReason": "end_turn"})
+			return
 		case "flood":
 			// 连续发送大量更新（超过内部队列容量 256），验证客户端 readLoop 不被调用方不消费 ev 阻塞，
 			// 仍能及时处理 fs/read_text_file 与 prompt 回复。
@@ -376,6 +383,26 @@ func runFakeACPAgent() int {
 				replyResult(pr.idKey, map[string]any{"sessionId": "s-new-1"})
 			}
 		case "session/load", "session/resume", "session/set_config_option":
+			if mode == "load-replay" && pr.method == "session/load" {
+				pm := paramsMap(pr.obj["params"])
+				var sid string
+				_ = json.Unmarshal(pm["sessionId"], &sid)
+				sendSessionUpdate(sid, map[string]any{
+					"sessionUpdate": "agent_thought_chunk",
+					"content":       map[string]any{"type": "text", "text": "old-thought"},
+				})
+				sendSessionUpdate(sid, map[string]any{
+					"sessionUpdate": "agent_message_chunk",
+					"content":       map[string]any{"type": "text", "text": "old-history "},
+				})
+				sendSessionUpdate(sid, map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "old-tool-1",
+					"title":         "Old tool",
+					"kind":          "read",
+					"status":        "completed",
+				})
+			}
 			replyResult(pr.idKey, map[string]any{})
 		case "session/prompt":
 			go handlePrompt(pr)
@@ -901,6 +928,43 @@ func TestACPResumeRejectsMismatchedCwd(t *testing.T) {
 			t.Fatal("resume with unverifiable cwd binding must fail")
 		}
 	})
+}
+
+func TestACPResumeExcludesLoadedHistoryFromFinal(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "wire.jsonl")
+	d := newHelperDriver(t, "load-replay", logPath, nil)
+	d.BindSession("sess-bound", tmp)
+
+	ev := make(chan agent.Event, 64)
+	res, err := d.Run(context.Background(), agent.Request{
+		SessionID: "sess-bound", Cwd: tmp, Prompt: "continue",
+	}, ev)
+	if err != nil {
+		t.Fatalf("resume with replay failed: %v (res=%+v)", err, res)
+	}
+	if res.SessionID != "sess-bound" || res.ExitCode != 0 {
+		t.Fatalf("unexpected resumed result metadata: %+v", res)
+	}
+	if res.Final != "fresh" {
+		t.Fatalf("resume Final must contain only current-turn output, got %q", res.Final)
+	}
+	sawFresh := false
+	for len(ev) > 0 {
+		e := <-ev
+		if strings.Contains(e.Text, "old-history") || strings.Contains(e.Text, "old-thought") || e.Tool == "old-tool-1" {
+			t.Fatalf("loaded-history replay leaked into current-turn events: %+v", e)
+		}
+		if e.Kind == agent.EventText && e.Text == "fresh" {
+			sawFresh = true
+		}
+	}
+	if !sawFresh {
+		t.Fatal("current-turn text event was not forwarded")
+	}
+	if recs := readLogRecords(t, logPath); !hasMethod(recs, "session/load") {
+		t.Fatal("resume did not send session/load")
+	}
 }
 
 func TestACPDeclaredHostCapabilityAndApprovalBinding(t *testing.T) {

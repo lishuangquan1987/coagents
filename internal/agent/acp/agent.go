@@ -628,7 +628,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	}
 	defer forwardCancel()
 
-	cli.SetNotifyHandler(func(method string, params json.RawMessage) {
+	notifyHandler := func(method string, params json.RawMessage) {
 		if method != "session/update" {
 			return
 		}
@@ -658,7 +658,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		case "plan":
 			pushEvent(agent.Event{Kind: agent.EventPlan, Data: sp.Update})
 		}
-	})
+	}
 
 	emitStatus := func(text string) {
 		if ev != nil {
@@ -862,6 +862,10 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 			return res, err
 		}
 	}
+
+	// 只捕获本轮 session/prompt 之后的通知：session/load 可能在响应前回放历史更新，
+	// 不能把旧历史文本/工具事件混入本轮 Final/events（ACP 在 load 响应前回放）。
+	cli.SetNotifyHandler(notifyHandler)
 
 	// 角色提示词与本轮 prompt 合并，随后才是 JSON Schema 降级说明。
 	promptText := req.Prompt
