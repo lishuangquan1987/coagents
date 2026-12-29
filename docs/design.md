@@ -1355,4 +1355,17 @@ runs/<run-id>/
 
 ---
 
+## 82. Round 69：Claude ACP `--restricted` 无审批工作区写入可行性真实探针（临时实验，已还原；未实现）
+
+- **目标/结论**：探索 ACP 写角色可用无审批受限路径。真实 Claude 探针（生产 acp.Driver + 临时研究补丁；bundled Claude CLI 2.1.355，`ModeSandbox=true`、HostPolicy 零值、`Approval=never`）经 `_meta.claudeCode.options.allowDangerouslySkipPermissions=false` 与 `extraArgs.restricted:null` 启动 `--restricted`，临时将 workspace-write 映射 `acceptEdits`。v4 十例：restricted 下 cwd 内编辑成功（EDITED）；cwd 外编辑、cwd 内 shell、恶意 settings 下越界 edit/shell 均 `DENIED`/absent；全部 approvals=0。即探针范围内得到**仅文件编辑、受工作目录约束**的路径；但移除内置 Bash/PowerShell 等代码执行工具与 WebFetch，**不能跑 shell/测试**，可用性未决。
+- **接线三要素**：①适配器默认 allowDangerouslySkipPermissions=true 并传 dangerous flag，与 `--restricted` 冲突，CLI 退出 `Error: bypassPermissions not supported in restricted mode`；必须设 false。②restricted 忽略 user/project/local settings，本机 provider env 在 settings `env`（不记值）→ v2 `-32000 Authentication required`；v3/v4 由 value-free launcher `round69-claude-probe-launcher.ps1` 运行时读取 settings `env` 字符串键到进程环境（仅打印键名，不 echo/落盘值）、设 `ROUND69_CLAUDE_ACCEPT_MAP=1` 并启动归档 probe；`-DryRun` 列出同一组 9 个键名，launcher 不应用 patch；生产注入未实现。③`session/new` `_meta.claudeCode.options` 经适配器/SDK 合并 `extraArgs`（null→`--restricted`）与 `env`；证据 `round69-claude-adapter-wiring.txt`。
+- **acceptEdits-only 对照**：同轮 v4 对照 cwd 内 edit EDITED、越界 edit DENIED；但恶意 settings allow Bash 时 cwd 内 shell 写出 PONG（approvals=0；越界 shell 在该 prompt 下 DENIED）。故 acceptEdits 单独非 file-only/shell-free 沙箱；restricted 才忽略 settings 并移除 shell；不宣称普适安全。
+- **临时补丁/还原**：env 门控研究改动（`ROUND69_CLAUDE_ACCEPT_MAP` 映射 acceptEdits、`ROUND69_CLAUDE_META` 注入 `_meta`、stderr 诊断、`os` import）diff 留档 `round69-temporary-research-patch.diff.txt`，探针后立即还原；`git diff -- internal/agent/acp/agent.go` 空、无 `ROUND69_CLAUDE`、`cmd/round69probe` 已删；**无生产行为/映射/证书改动**。
+- **验证/统计**：本轮仅 docs **4 files +33/-2**（总 **4 files +33/-2**；无 code/test 改动）；受影响包 **310 top/540 sub PASS，0 FAIL**（acp 25.932s、driverboot 9.396s、ui 34.578s、calibrate 6.685s）；vet/build/gofmt/diffcheck exit0；未跑全量 engine/workbench。
+- **边界/残余**：ACP 仍 pending-driver、calibrate protocol-only、m1.real-entry/window/install BLOCKED；Claude restricted 生产接线/证书未实现。未决：shell-less coder 可行性、provider env 安全注入、只读 reviewer 模式与证书。下一候选：产品可行性决策后再决定是否实现。
+- **证据/计数**：主目录 `round69-claude-restricted-research` 终核时 **18 文件 = 12 logs + 6 非 logs**（logs 同 H §15.63：summary/packages/vet/build + 8 个 Claude 探针与调试日志；非logs: adapter-wiring、probe-source、sdk-debug-excerpt、note、temporary-research-patch.diff、value-free launcher `round69-claude-probe-launcher.ps1`）；另有两份子目录适配器日志不计入顶层。提交/推送后增 6 `.txt` → **24 文件 = 12 logs + 12 非 logs**；`cmd/round69probe` 已删。
+- **终核**：task-185 独立审核**不通过（0C/1I）**：v3/v4 的 env 加载与 `ROUND69_CLAUDE_ACCEPT_MAP=1` 由未归档外部命令完成，归档 source 单独不可复现 v4。修：新增 value-free launcher `round69-claude-probe-launcher.ps1`（读取既有 settings `env` 到进程环境、仅打印键名、设 ACCEPT_MAP、复制归档 source 临时运行并清理、不应用 patch）；`-DryRun` 实测 exit0 并列出同一组 9 个键名；summary/note/H/D/M/m1 同步机制与计数 18=12 logs+6 非logs（提交后 24=12 logs+12 非logs）。task-186 极小复核**通过（0C/0I）**：launcher value-free、描述一致、DryRun 实测、历史证据未变、生产/测试零改动、docs 4 files +33/-2、H=1932/D=1371/M=133/m1=45、占位 0、H refs=12=actual logs 全部核真；可选非阻断：m3/m1 证据枚举可补 launcher 名、launcher 极端 mkdir/copy 错误清理顺序。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
