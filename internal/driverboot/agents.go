@@ -49,7 +49,7 @@ func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Age
 				ReadOnlyOutboxRoot: true,
 			})
 		case strings.HasPrefix(inst.DriverID, "acp-"):
-			argv, source := b.ACPCommand(inst.DriverID, instances)
+			argv, source := b.ACPCommandForInstance(inst, instances)
 			if len(argv) == 0 {
 				return nil, fmt.Errorf("driverboot: 实例 %s（%s）未配置驱动 %s 的 ACP 桥接启动命令（source=%s；检查 COAGENTS_ACP_COMMAND/instance.Bridge/受管 active/PATH），拒绝构造驱动", inst.ID, inst.Label, inst.DriverID, source)
 			}

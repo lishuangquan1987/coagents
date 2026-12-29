@@ -637,6 +637,9 @@ func TestLocalEngineNoPrematureFreezeAndFrozenDriverValidation(t *testing.T) {
 	_ = eng.Submit(Command{Kind: "open-workspace", Workspace: repo, Role: "analyst"})
 	sid := eng.Projection().ActiveSessionID
 	t.Setenv("COAGENTS_ACP_COMMAND", "")
+	// 本用例验证“PATH 上没有 ACP 启动命令”的缺桥前置；机器可能已安装真实 codex-acp
+	// （如 Round59 安装的 npm 桥），必须隔离 PATH，否则会命中真实桥而不再走缺桥分支。
+	t.Setenv("PATH", t.TempDir())
 
 	// ACP 无桥接命令时 submit-input 必须失败且会话保持未冻结。
 	err := eng.Submit(Command{Kind: "submit-input", SessionID: sid, Text: "第一条输入", Model: ""})

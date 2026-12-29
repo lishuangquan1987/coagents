@@ -538,7 +538,7 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	// ACP 桥接启动命令必须在任何副作用（prompt 归档、驱动对象缓存）之前确定；缺失时保持草稿可改。
 	var acpArgv []string
 	if driverID != dsh.Name {
-		acpArgv, _ = e.boot.ACPCommand(driverID, toDiscoveryInstances(e.proj.Discovery.Instances))
+		acpArgv, _ = e.boot.ACPCommandForInstance(discovery.Instance{DriverID: driverID, Path: driverPath}, toDiscoveryInstances(e.proj.Discovery.Instances))
 		if len(acpArgv) == 0 {
 			e.mu.Unlock()
 			return fmt.Errorf("未配置驱动 %s 的 ACP 桥接启动命令（可在实例 Bridge 字段指定桥接可执行路径、设 COAGENTS_ACP_COMMAND 或使用受管桥接目录），首条输入未生效且规则未冻结", driverID)

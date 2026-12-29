@@ -188,7 +188,7 @@ func (b *Boot) checkBinding(f agent.FrozenRole, in agent.SessionBinding, inst di
 			return agent.SessionBinding{}, fmt.Errorf("driverboot: 成员 %s 绑定的实例 %s（%s）缺少与该入口匹配的有效校准证书（entry=%s；需 CertifiedAvailable 且 EntryArgv[0] 一致），拒绝运行", member, inst.ID, inst.Label, inst.Path)
 		}
 	case strings.HasPrefix(inst.DriverID, "acp-"):
-		argv, source := b.ACPCommand(inst.DriverID, instances)
+		argv, source := b.ACPCommandForInstance(inst, instances)
 		if len(argv) == 0 {
 			return agent.SessionBinding{}, fmt.Errorf("driverboot: 成员 %s 绑定的实例 %s（%s）未配置 ACP 桥接启动命令（driver=%s，source=%s；检查 COAGENTS_ACP_COMMAND/instance.Bridge/受管 active/PATH），拒绝运行", member, inst.ID, inst.Label, inst.DriverID, source)
 		}

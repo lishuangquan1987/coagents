@@ -433,6 +433,7 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	fam := matchFamily(opts.driver)
 	stage := calibration.StageProtocolOnly
 	modelEntitlement := false
+	acpArgs := acpEntryArgs(opts.driver, opts.entry)
 
 	// 1. 只读版本与帮助。
 	verObs := runReadonlyCommand(home, opts.entry, "--version")
@@ -500,18 +501,27 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	// 2. ACP 驱动做只读 initialize 握手（不声明 fs/terminal 宿主能力，绝不发 prompt，除非显式 -authorize-model）。
 	isACP := strings.HasPrefix(opts.driver, "acp-")
 	if isACP {
-		res := probeACP(opts.entry, opts.driver, opts.authorizeModel, home, addFrame)
+		res := probeACP(append([]string{opts.entry}, acpArgs...), opts.driver, opts.authorizeModel, home, addFrame)
 		// VendorCLI 只填厂商 CLI 自身版本；ACP 入口/桥接版本写 Bridge，二者不混写。
-		for _, cliName := range fam.cliNames {
-			if cliPath, lookErr := exec.LookPath(cliName); lookErr == nil {
-				cliVerObs := runReadonlyCommand(home, cliPath, "--version")
-				if cv := extractConcreteVersion(cliVerObs.Stdout); cv != "" {
-					vendorCLIVersion = cv
-					break
+		// 内置 Reasonix acp 入口本身即厂商 CLI，版本取本次入口，避免从 PATH 命中另一个版本；
+		// 外部桥接（Claude/Codex）仍从 PATH 的厂商 CLI 获取自身版本。
+		if len(acpArgs) > 0 {
+			vendorCLIVersion = version
+		} else {
+			for _, cliName := range fam.cliNames {
+				if cliPath, lookErr := exec.LookPath(cliName); lookErr == nil {
+					cliVerObs := runReadonlyCommand(home, cliPath, "--version")
+					if cv := extractConcreteVersion(cliVerObs.Stdout); cv != "" {
+						vendorCLIVersion = cv
+						break
+					}
 				}
 			}
 		}
 		bridgeField = "ACP entry version: " + version
+		if len(acpArgs) > 0 {
+			bridgeField = "built-in reasonix acp; " + bridgeField
+		}
 		if res.agentInfoVersion != "" {
 			bridgeField += fmt.Sprintf("; agentInfo: %s %s", res.agentName, res.agentInfoVersion)
 		}
@@ -623,7 +633,7 @@ func runCapture(opts captureOptions, out io.Writer) error {
 		Bridge:             bridgeField,
 		OS:                 runtime.GOOS,
 		Arch:               runtime.GOARCH,
-		EntryArgv:          append([]string{opts.entry}, dshPatchFixedArgs(opts.driver, dshPatchArg)...),
+		EntryArgv:          append(append([]string{opts.entry}, acpArgs...), dshPatchFixedArgs(opts.driver, dshPatchArg)...),
 		Digests:            digests,
 		SourceURLs:         fam.sourceURLs,
 		CapturedAt:         time.Now().UTC(),
@@ -679,6 +689,20 @@ func dshPatchFixedArgs(driver, patchAbs string) []string {
 		return nil
 	}
 	return []string{"--patch", patchAbs}
+}
+
+// acpEntryArgs 按实测的内置入口补子命令参数：Reasonix CLI 只有 `reasonix acp` 才是 stdio ACP 服务，
+// 直接运行 reasonix 是交互式 CLI。仅在入口 basename 为 reasonix（忽略 .cmd/.exe 等扩展）时追加 "acp"，
+// 不把独立 reasonix-acp 桥接或其它入口改写。
+func acpEntryArgs(driver, entry string) []string {
+	if driver != "acp-reasonix" {
+		return nil
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(entry), filepath.Ext(entry)))
+	if base == "reasonix" {
+		return []string{"acp"}
+	}
+	return nil
 }
 
 func writeExclusive(path string, data []byte) error {
@@ -751,14 +775,19 @@ type acpProbeResult struct {
 
 type frameSink func(name, dir string, content []byte) []byte
 
-// probeACP 与 stdio ACP 入口做一次 initialize 握手；仅在 authorizeModel=true 时发送最小测试 prompt。
-// 协议读取均带超时，宿主能力全部声明 false，防止对端在无交互宿主时尝试写文件或起终端。
-func probeACP(entry, driverID string, authorizeModel bool, _ string, sink frameSink) acpProbeResult {
+// probeACP 与 stdio ACP 入口 argv 做一次 initialize 握手；仅在 authorizeModel=true 时发送最小测试 prompt。
+// argv 可含内置子命令（如 reasonix.exe acp）；协议读取均带超时，宿主能力全部声明 false，
+// 防止对端在无交互宿主时尝试写文件或起终端。
+func probeACP(argv []string, driverID string, authorizeModel bool, _ string, sink frameSink) acpProbeResult {
 	res := acpProbeResult{}
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		sink("acp-error.txt", "stderr", []byte("missing ACP entry argv"))
+		return res
+	}
 	initCtx, initCancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer initCancel()
 
-	cmd := exec.Command(entry)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	prepareCmd(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stderr = io.Discard

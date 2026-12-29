@@ -122,6 +122,45 @@ func writeVersionStub(t *testing.T, path, output string) string {
 	return path
 }
 
+// writeReasonixStub 写入一个 Reasonix CLI 假入口：--version 返回版本；`acp --help` 把
+// Usage of acp 写到 stderr 并以 2 退出（实测 reasonix.exe 的 Go flag help 行为）；
+// 其它调用返回错误，确保只有声明了内置 acp 子命令的入口才被识别。
+func writeReasonixStub(t *testing.T, dir, version string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		path := filepath.Join(dir, "reasonix.cmd")
+		body := strings.Join([]string{
+			"@echo off",
+			`if "%~1"=="--version" goto version`,
+			`if "%~1"=="acp" goto acphelp`,
+			"echo unsupported",
+			"exit /b 1",
+			":version",
+			"echo reasonix v" + version,
+			"exit /b 0",
+			":acphelp",
+			"echo Usage of acp: 1>&2",
+			"echo   -model string 1>&2",
+			"echo   -profile string 1>&2",
+			"exit /b 2",
+			"",
+		}, "\r\n")
+		writeTestFile(t, path, body, 0o755)
+		return path
+	}
+	path := filepath.Join(dir, "reasonix")
+	body := strings.Join([]string{
+		"#!/bin/sh",
+		`if [ "$1" = "--version" ]; then echo "reasonix v` + version + `"; exit 0; fi`,
+		`if [ "$1" = "acp" ]; then echo "Usage of acp:" >&2; echo "  -model string" >&2; echo "  -profile string" >&2; exit 2; fi`,
+		"echo unsupported",
+		"exit 1",
+		"",
+	}, "\n")
+	writeTestFile(t, path, body, 0o755)
+	return path
+}
+
 // probePATH 返回只含测试目录（及 Windows 必需的 System32 供 cmd.exe 运行 .cmd）的 PATH，
 // 避免测试命中机器上真实安装的桥接/厂商 CLI。
 func probePATH(extra string) string {

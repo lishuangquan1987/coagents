@@ -612,3 +612,27 @@ func TestResolveBindingsBuiltinRolesWithPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveBindingsReasonixBuiltinArgv(t *testing.T) {
+	root := t.TempDir()
+	cli := writeReasonixStub(t, root, "1.18.0")
+	t.Setenv("COAGENTS_ACP_COMMAND", "")
+	t.Setenv("PATH", probePATH(""))
+	boot := New(Options{
+		GlobalDir: t.TempDir(), DriverRoot: t.TempDir(),
+		Manifests: map[string]*calibration.Manifest{"acp-reasonix": testCert(t, "reasonix", cli, "1.18.0")},
+	})
+	inst := discovery.Instance{
+		ID: "inst-reasonix", Vendor: "reasonix", DriverID: "acp-reasonix", Label: "Reasonix",
+		Path: cli, Version: "reasonix v1.18.0", Status: agent.AgentAvailable,
+		Caps: agent.Caps{JSONStream: true, Resume: true, Sandbox: true},
+	}
+	frozen := []agent.FrozenRole{roleAnalyst("inst-reasonix")}
+	resolved, err := boot.ResolveBindings(frozen, blankBindings(frozen, root), "analyst", memberAnalyst, "", []discovery.Instance{inst})
+	if err != nil {
+		t.Fatalf("ResolveBindings(reasonix built-in argv): %v", err)
+	}
+	if resolved[0].AgentID != inst.ID || resolved[0].Driver != "acp-reasonix" || resolved[0].ModelObserved.EntryVersion != inst.Version {
+		t.Fatalf("resolved reasonix binding = %+v, want AgentID=%s Driver=acp-reasonix EntryVersion=%s", resolved[0], inst.ID, inst.Version)
+	}
+}

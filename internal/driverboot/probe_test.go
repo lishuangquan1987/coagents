@@ -117,3 +117,50 @@ func TestProbeCandidateACPNeverClaimsAvailableWithoutHandshake(t *testing.T) {
 		t.Fatalf("bridge fixture vanished: %v", statErr)
 	}
 }
+
+func TestProbeCandidateReasonixBuiltinACP(t *testing.T) {
+	bin := newACPBin(t)
+	cli := writeReasonixStub(t, bin, "1.38.11")
+	t.Setenv("PATH", probePATH(bin))
+	t.Setenv("COAGENTS_ACP_COMMAND", "")
+
+	boot := New(Options{GlobalDir: t.TempDir(), DriverRoot: t.TempDir()})
+	res, err := boot.ProbeCandidate(context.Background(), "reasonix", "acp-reasonix", cli)
+	if err != nil {
+		t.Fatalf("ProbeCandidate(reasonix built-in): %v", err)
+	}
+	if res.Status != agent.AgentPendingDriver || res.HandshakeOK || !res.RuntimeOK {
+		t.Fatalf("built-in reasonix acp must be pending-driver until calibration: %+v", res)
+	}
+	if !res.Found || !strings.Contains(res.Version, "1.38.11") {
+		t.Fatalf("reasonix CLI version facts: %+v", res)
+	}
+	var acpEntry *agent.EntryInfo
+	for i := range res.Entries {
+		if res.Entries[i].Kind == "acp" {
+			acpEntry = &res.Entries[i]
+			break
+		}
+	}
+	if acpEntry == nil || !acpEntry.Required || !acpEntry.Compatible || !strings.Contains(acpEntry.Exec, "acp") ||
+		!strings.Contains(acpEntry.Version, "1.38.11") {
+		t.Fatalf("built-in ACP entry facts: %+v", res.Entries)
+	}
+	if !strings.Contains(res.Err, "内置 ACP 入口") || !strings.Contains(res.Err, "尚未通过真实模型校准证书验证") {
+		t.Fatalf("built-in ACP probe must explain missing calibration, got %q", res.Err)
+	}
+	if strings.Contains(res.Err, "missing acp bridge") {
+		t.Fatalf("built-in ACP must not be reported as a missing bridge: %q", res.Err)
+	}
+
+	// 没有 acp 子命令的未知 CLI 即使放在 reasonix 候选位置也不能被当内置入口；
+	// 它没有 .cmd 后缀帮助匹配，但 ProbeCandidate 仍按 --version 探测。
+	plain := writeVersionStub(t, filepath.Join(t.TempDir(), "plain-cli"), "plain-cli 1.0.0")
+	res2, err := boot.ProbeCandidate(context.Background(), "reasonix", "acp-reasonix", plain)
+	if err != nil {
+		t.Fatalf("ProbeCandidate(reasonix without builtin): %v", err)
+	}
+	if res2.RuntimeOK || !strings.Contains(res2.Err, "missing acp bridge") {
+		t.Fatalf("CLI without ACP subcommand must not be accepted as built-in bridge: %+v", res2)
+	}
+}

@@ -261,3 +261,34 @@ func TestScannerWithBootProducesAvailableInstanceForResolveAndBuild(t *testing.T
 		t.Fatalf("agents[%s] = %T, want *dsh.Driver", inst.ID, agents[inst.ID])
 	}
 }
+
+func TestBuildAgentsReasonixBuiltinArgv(t *testing.T) {
+	root := t.TempDir()
+	cli := writeReasonixStub(t, root, "1.18.0")
+	t.Setenv("COAGENTS_ACP_COMMAND", "")
+	t.Setenv("PATH", probePATH(""))
+	boot := New(Options{
+		GlobalDir: t.TempDir(), DriverRoot: t.TempDir(),
+		Manifests: map[string]*calibration.Manifest{"acp-reasonix": testCert(t, "reasonix", cli, "1.18.0")},
+	})
+	inst := discovery.Instance{
+		ID: "inst-reasonix", Vendor: "reasonix", DriverID: "acp-reasonix", Label: "Reasonix",
+		Path: cli, Version: "reasonix v1.18.0", Status: agent.AgentAvailable,
+		Caps: agent.Caps{JSONStream: true, Resume: true, Sandbox: true},
+	}
+	agents, err := boot.BuildAgents([]discovery.Instance{inst})
+	if err != nil {
+		t.Fatalf("BuildAgents(reasonix built-in): %v", err)
+	}
+	ag, ok := agents[inst.ID].(*acpInstanceAgent)
+	if !ok {
+		t.Fatalf("agents[%s] = %T, want *acpInstanceAgent", inst.ID, agents[inst.ID])
+	}
+	d, err := ag.driverFor("coder.c1")
+	if err != nil {
+		t.Fatalf("driverFor(reasonix): %v", err)
+	}
+	if got, want := d.CommandLine(), []string{cli, "acp"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasonix ACP driver CommandLine = %v, want %v", got, want)
+	}
+}

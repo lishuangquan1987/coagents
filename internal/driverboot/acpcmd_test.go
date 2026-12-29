@@ -169,3 +169,51 @@ func TestACPCommandPrecedence(t *testing.T) {
 		}
 	})
 }
+
+func TestACPCommandReasonixBuiltin(t *testing.T) {
+	t.Run("PATH reasonix fallback appends acp subcommand", func(t *testing.T) {
+		bin := newACPBin(t)
+		t.Setenv("COAGENTS_ACP_COMMAND", "")
+		t.Setenv("PATH", probePATH(bin))
+		writeReasonixStub(t, bin, "1.38.11")
+		lookedUp, err := exec.LookPath("reasonix")
+		if err != nil {
+			t.Fatalf("lookup reasonix stub: %v", err)
+		}
+		boot := New(Options{GlobalDir: t.TempDir(), DriverRoot: t.TempDir()})
+		argv, source := boot.ACPCommand("acp-reasonix", nil)
+		if !reflect.DeepEqual(argv, []string{lookedUp, "acp"}) || source != "path:reasonix acp (built-in)" {
+			t.Fatalf("reasonix built-in fallback: got %v/%q, want [%s acp]/path:reasonix acp (built-in)", argv, source, lookedUp)
+		}
+	})
+
+	t.Run("instance path preferred for built-in acp", func(t *testing.T) {
+		bin := newACPBin(t)
+		t.Setenv("COAGENTS_ACP_COMMAND", "")
+		t.Setenv("PATH", probePATH(bin))
+		pathA := writeReasonixStub(t, t.TempDir(), "1.18.0")
+		pathB := writeReasonixStub(t, t.TempDir(), "1.38.11")
+		boot := New(Options{GlobalDir: t.TempDir(), DriverRoot: t.TempDir()})
+		instances := []discovery.Instance{
+			{ID: "inst-b", DriverID: "acp-reasonix", Path: pathB},
+			{ID: "inst-a", DriverID: "acp-reasonix", Path: pathA},
+		}
+		argv, source := boot.ACPCommandForInstance(instances[1], instances)
+		if !reflect.DeepEqual(argv, []string{pathA, "acp"}) || source != "instance.Path(reasonix acp built-in)" {
+			t.Fatalf("instance path must win for built-in acp: got %v/%q, want [%s acp]/instance.Path(reasonix acp built-in)", argv, source, pathA)
+		}
+	})
+
+	t.Run("standard reasonix-acp bridge still wins", func(t *testing.T) {
+		bin := newACPBin(t)
+		t.Setenv("COAGENTS_ACP_COMMAND", "")
+		t.Setenv("PATH", probePATH(bin))
+		writeReasonixStub(t, bin, "1.18.0")
+		bridge := writeVersionStub(t, filepath.Join(bin, "reasonix-acp"), "reasonix-acp 0.1.0")
+		boot := New(Options{GlobalDir: t.TempDir(), DriverRoot: t.TempDir()})
+		argv, source := boot.ACPCommand("acp-reasonix", nil)
+		if !reflect.DeepEqual(argv, []string{bridge}) || source != "path:reasonix-acp" {
+			t.Fatalf("standard bridge must precede built-in: got %v/%q, want [%s]/path:reasonix-acp", argv, source, bridge)
+		}
+	})
+}
