@@ -61,6 +61,7 @@ type Client struct {
 	reqHandler    RequestHandler
 	notifyHandler func(string, json.RawMessage)
 	onExit        func(error)
+	trace         func(direction string, raw []byte)
 
 	nextID atomic.Int64
 	done   chan struct{}
@@ -120,6 +121,23 @@ func (c *Client) SetNotifyHandler(h func(string, json.RawMessage)) {
 	c.mu.Unlock()
 }
 
+// SetTrace 设置原始帧观测回调（direction 为 "stdin"/"stdout"）。仅供校准/诊断使用，
+// 默认 nil；回调在读/写 goroutine 上同步调用，必须自行同步，并且不得直接持久化未脱敏帧。
+func (c *Client) SetTrace(fn func(direction string, raw []byte)) {
+	c.mu.Lock()
+	c.trace = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) emitTrace(direction string, raw []byte) {
+	c.mu.Lock()
+	fn := c.trace
+	c.mu.Unlock()
+	if fn != nil {
+		fn(direction, append([]byte(nil), raw...))
+	}
+}
+
 func (c *Client) writeMessage(msg map[string]any) error {
 	payload, err := json.Marshal(msg)
 	if err != nil {
@@ -136,6 +154,7 @@ func (c *Client) writeMessage(msg map[string]any) error {
 	if err := agent.WriteJSONLine(c.w, payload); err != nil {
 		return fmt.Errorf("write rpc frame: %w", err)
 	}
+	c.emitTrace("stdin", payload)
 	return nil
 }
 
@@ -243,6 +262,7 @@ func (c *Client) readLoop() {
 }
 
 func (c *Client) dispatch(b []byte) {
+	c.emitTrace("stdout", b)
 	obj := map[string]json.RawMessage{}
 	if err := json.Unmarshal(b, &obj); err != nil {
 		// 协议帧格式损坏时无法取得合法 id，按 JSON-RPC parse error（id=null）回应。

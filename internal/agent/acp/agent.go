@@ -50,6 +50,10 @@ type Config struct {
 	// ClaudeProviderEnv 仅在 ClaudeRestricted=true 时经 _meta.claudeCode.options.env 传给适配器
 	// （restricted 忽略 user/project/local settings，provider 配置需另行提供）。值不得写入日志或事件。
 	ClaudeProviderEnv map[string]string
+	// TraceFrame 可选接收原始 JSON-RPC 帧（direction 为 "stdin"/"stdout"），供 calibrate 采集
+	// real-entry 证据；默认 nil，生产不设。回调可能从读/写 goroutine 并发调用，须自行同步；
+	// raw 仅回调期间有效，持久化前必须复制并脱敏（session/new、session/load 的 _meta 可能含 provider env）。
+	TraceFrame func(direction string, raw []byte)
 }
 
 // runSession 是一次独立运行的全部可变状态；每次 Run/Handshake 各自持有实例，互不共享进程字段。
@@ -254,6 +258,9 @@ func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.Host
 	cli := NewClient(stdout, stdin)
 	cli.SetCloser(stdin)
 	cli.SetRequestHandler(sess.host.Handle)
+	if d.cfg.TraceFrame != nil {
+		cli.SetTrace(d.cfg.TraceFrame)
+	}
 	cli.SetOnExit(func(err error) {
 		// 对端断流时清理本会话宿主打开的终端子进程。
 		sess.host.Close()

@@ -13,6 +13,9 @@ import (
 // TestMain 让测试二进制在 CALIBRATE_FAKE_ACP=1 时充当一个最小 ACP 桥。
 // probeACP 通过真实子进程 stdio 调用它，从而能验证 session/new 超时等可观察行为。
 func TestMain(m *testing.M) {
+	if os.Getenv("CALIBRATE_FAKE_ACP_REAL") == "1" {
+		os.Exit(runFakeACPRealAgentForTest())
+	}
 	if os.Getenv("CALIBRATE_FAKE_ACP") == "1" {
 		os.Exit(runFakeACPAgentForTest())
 	}

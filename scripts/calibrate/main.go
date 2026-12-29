@@ -5,8 +5,9 @@
 //   - capture 必须显式指定 -driver、绝对 -entry 与全新/空的 -evidence 目录；拒绝覆盖非空目录。
 //   - capture 未加 -authorize-model 时只做协议 initialize/help/version 等无模型探查，写 CertificationStage=protocol-only、
 //     ModelEntitlement=false，绝不把静态帮助写成 supported/available。
-//   - 仅 dsh 在显式 -authorize-model 且全部真实模型/续跑/沙箱/反例探测都取得确定证据时，才写
-//     CertificationStage=real-entry-verified；任一失败保持 protocol-only。ACP 仍只做 initialize/单次 canary。
+//   - 仅 dsh 与 acp-claude（restricted）在显式 -authorize-model 且全部真实模型/续跑/沙箱/反例探测
+//     都取得确定证据时，才写 CertificationStage=real-entry-verified；任一失败保持 protocol-only。
+//     其它 ACP 驱动仍只做 initialize/单次 canary。
 package main
 
 import (
@@ -30,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"coagents/internal/agent/calibration"
+	"coagents/internal/driverboot"
 )
 
 const (
@@ -500,11 +502,16 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	bridgeField := ""
 	vendorCLIVersion := ""
 	var dshNotes []string
+	var acpNotes []string
 
 	// 2. ACP 驱动做只读 initialize 握手（不声明 fs/terminal 宿主能力，绝不发 prompt，除非显式 -authorize-model）。
 	isACP := strings.HasPrefix(opts.driver, "acp-")
 	if isACP {
-		res := probeACP(append([]string{opts.entry}, acpArgs...), opts.driver, opts.authorizeModel, home, addFrame)
+		// acp-claude 的 -authorize-model 由下方完整 real-entry runner 执行（含独立 initialize 握手）；
+		// 这里只做无模型 initialize 以取得 agentInfo/版本。其它 ACP 保持既有单次 canary。
+		probeModel := opts.authorizeModel && opts.driver != "acp-claude"
+		argv := append([]string{opts.entry}, acpArgs...)
+		res := probeACP(argv, opts.driver, probeModel, home, addFrame)
 		// VendorCLI 只填厂商 CLI 自身版本；ACP 入口/桥接版本写 Bridge，二者不混写。
 		// 内置 Reasonix acp 入口本身即厂商 CLI，版本取本次入口，避免从 PATH 命中另一个版本；
 		// 外部桥接（Claude/Codex）仍从 PATH 的厂商 CLI 获取自身版本。
@@ -548,6 +555,29 @@ func runCapture(opts captureOptions, out io.Writer) error {
 				RequestDigest: res.promptReqDigest,
 				ReplyDigest:   res.promptReplyDigest,
 				State:         calibration.StateSupported,
+			}
+		}
+		if opts.driver == "acp-claude" && opts.authorizeModel {
+			if !res.initOK {
+				acpNotes = append(acpNotes, "ACP real-entry 未运行：initialize 未成功；保持 protocol-only")
+			} else if providerEnv, envErr := driverboot.LoadClaudeProviderEnv(); envErr != nil {
+				// 错误文本只含路径/解析原因，不拼接 settings 内容；绝不打印 env 值。
+				acpNotes = append(acpNotes, "ACP real-entry 未运行：读取既有 Claude provider env 失败（值未打印），保持 protocol-only: "+envErr.Error())
+			} else {
+				real := runACPClaudeRestrictedCertification(argv, res.agentName, providerEnv, addFrame)
+				for k, c := range real.caps {
+					caps[k] = c
+				}
+				for k, fb := range real.fallbacks {
+					fallbacks[k] = fb
+				}
+				if real.modelEntitlement {
+					modelEntitlement = true
+				}
+				if real.certified {
+					stage = calibration.StageRealEntryVerified
+				}
+				acpNotes = append(acpNotes, real.notes...)
 			}
 		}
 	} else {
@@ -649,6 +679,13 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	if err := m.Validate(); err != nil {
 		return fmt.Errorf("生成的 capture manifest 未通过自检，拒绝写入: %w", err)
 	}
+	if stage == calibration.StageRealEntryVerified {
+		// 只有真实证书阶段才要求 CertifiedAvailable；在写证据前真实调用校验，
+		// 避免状态打印只是依据 stage 布尔而未经证书级断言（旧实现此处未调用）。
+		if err := m.CertifiedAvailable(); err != nil {
+			return fmt.Errorf("生成的 capture manifest 声称 real-entry-verified 但未通过 CertifiedAvailable: %w", err)
+		}
+	}
 
 	// 3. 全部校验通过后创建目录并写入脱敏帧与 manifest.json（使用 O_EXCL 防并发覆盖）。
 	if err := os.MkdirAll(evAbs, 0o755); err != nil {
@@ -673,6 +710,9 @@ func runCapture(opts captureOptions, out io.Writer) error {
 	fmt.Fprintf(out, "  CertificationStage: %s\n", m.CertificationStage)
 	fmt.Fprintf(out, "  ModelEntitlement: %t\n", m.ModelEntitlement)
 	for _, note := range dshNotes {
+		fmt.Fprintf(out, "  - %s\n", note)
+	}
+	for _, note := range acpNotes {
 		fmt.Fprintf(out, "  - %s\n", note)
 	}
 	if stage == calibration.StageRealEntryVerified {

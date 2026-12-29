@@ -366,6 +366,11 @@ func homeVariants(homeDir string) []string {
 		lower := strings.ToLower(vol[:1]) + h[1:]
 		set[lower] = true
 		set[filepath.ToSlash(lower)] = true
+		// 工具（如 Claude 编辑工具）回传的路径可能整体小写；Windows 路径大小写不敏感，
+		// 同一主目录的整串小写形式也必须在脱敏时替换，不能把用户名/目录泄漏进证据。
+		allLower := strings.ToLower(h)
+		set[allLower] = true
+		set[filepath.ToSlash(allLower)] = true
 	}
 	var variants []string
 	for s := range set {
