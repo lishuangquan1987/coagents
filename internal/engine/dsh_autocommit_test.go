@@ -306,23 +306,23 @@ func TestAutoCommitDSHWriterChangesRejectsStagedCoagentsPath(t *testing.T) {
 	}
 }
 
-// TestAutoCommitDSHWriterChangesEngineOnlyForDSH 验证 wrapper：
-// 非 DSH 驱动 no-op；DSH 写者在真实成员 worktree 上提交；main 仓库 HEAD 不动。
-func TestAutoCommitDSHWriterChangesEngineOnlyForDSH(t *testing.T) {
+// TestAutoCommitWriterChangesUnsupportedDriverNoopAndDSHCommits 验证 wrapper：
+// 非授权驱动（acp-codex）no-op；DSH 写者在真实成员 worktree 上提交；main 仓库 HEAD 不动。
+func TestAutoCommitWriterChangesUnsupportedDriverNoopAndDSHCommits(t *testing.T) {
 	repo, base, wt := newAutoCommitMemberWorktree(t)
 	autoWrite(t, wt, "src/a.txt", "updated a\n")
 	e := &Engine{}
 	st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: repo, Cwd: repo}
 	pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 	step := &Step{StepSpec: StepSpec{Worktree: wt, MemberID: agent.MemberID(autoCommitMember), Driver: "acp-codex"}}
-	if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+	if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 		t.Fatalf("non-DSH driver method must be no-op: %v", err)
 	}
 	if head := strings.TrimSpace(autoGitOK(t, wt, "rev-parse", "HEAD")); head != base {
 		t.Fatalf("non-DSH step must not be auto-committed: HEAD=%s base=%s", head, base)
 	}
 	step.Driver = dsh.Name
-	if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+	if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 		t.Fatalf("DSH writer auto-commit failed: %v", err)
 	}
 	newHead := strings.TrimSpace(autoGitOK(t, wt, "rev-parse", "HEAD"))
@@ -348,7 +348,7 @@ func TestAutoCommitDSHWriterChangesRejectsRepoRoot(t *testing.T) {
 	st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: repo, Cwd: repo}
 	pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 	step := &Step{StepSpec: StepSpec{Worktree: repo, Cwd: repo, MemberID: agent.MemberID(autoCommitMember), Driver: dsh.Name}}
-	err := e.autoCommitDSHWriterChanges(st, pkg, step)
+	err := e.autoCommitWriterChanges(st, pkg, step)
 	if err == nil {
 		t.Fatal("repo root on main branch must be rejected, not auto-committed")
 	}
@@ -376,7 +376,7 @@ func TestAutoCommitDSHWriterChangesLegacyRepoRootNoopWhenNoCommitNeeded(t *testi
 		st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: repo, Cwd: repo}
 		pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 		step := &Step{StepSpec: StepSpec{Worktree: repo, Cwd: repo, MemberID: agent.MemberID(autoCommitMember), Driver: dsh.Name}}
-		if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+		if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 			t.Fatalf("legacy clean tree needs no auto-commit and must remain a no-op: %v", err)
 		}
 		if head := strings.TrimSpace(autoGitOK(t, repo, "rev-parse", "HEAD")); head != base {
@@ -397,7 +397,7 @@ func TestAutoCommitDSHWriterChangesLegacyRepoRootNoopWhenNoCommitNeeded(t *testi
 		st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: repo, Cwd: repo}
 		pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 		step := &Step{StepSpec: StepSpec{Worktree: repo, Cwd: repo, MemberID: agent.MemberID(autoCommitMember), Driver: dsh.Name}}
-		if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+		if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 			t.Fatalf("model already committed in legacy repo root; Engine has nothing to do and must no-op: %v", err)
 		}
 		if head := strings.TrimSpace(autoGitOK(t, repo, "rev-parse", "HEAD")); head != modelHead {
@@ -418,7 +418,7 @@ func TestAutoCommitDSHWriterChangesRejectsWrongBranch(t *testing.T) {
 	st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: repo, Cwd: repo}
 	pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 	step := &Step{StepSpec: StepSpec{Worktree: wt, MemberID: agent.MemberID(autoCommitMember), Driver: dsh.Name}}
-	err := e.autoCommitDSHWriterChanges(st, pkg, step)
+	err := e.autoCommitWriterChanges(st, pkg, step)
 	if err == nil {
 		t.Fatal("wrong branch in member worktree path must be rejected")
 	}
@@ -453,7 +453,7 @@ func TestAutoCommitDSHWriterChangesRejectsRewrittenGitPointer(t *testing.T) {
 	st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: repo, Cwd: repo}
 	pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 	step := &Step{StepSpec: StepSpec{Worktree: wt, MemberID: agent.MemberID(autoCommitMember), Driver: dsh.Name}}
-	err := e.autoCommitDSHWriterChanges(st, pkg, step)
+	err := e.autoCommitWriterChanges(st, pkg, step)
 	if err == nil {
 		t.Fatal("rewritten .git pointer must be rejected before auto-commit")
 	}
@@ -493,19 +493,19 @@ func TestDSHWriterCommitGuidanceOnlyForBoundDSHMember(t *testing.T) {
 		"coder.coder":     {MemberID: "coder.coder", Driver: dsh.Name},
 		"analyst.analyst": {MemberID: "analyst.analyst", Driver: "acp-codex"},
 	}}
-	g := dshWriterCommitGuidance(sess, agent.MemberID("coder.coder"))
+	g := writerCommitGuidance(sess, agent.MemberID("coder.coder"))
 	for _, want := range []string{"不要改写", ".gitlocal", "auto-committed", "自动提交"} {
 		if !strings.Contains(g, want) {
 			t.Fatalf("DSH writer guidance missing %q: %q", want, g)
 		}
 	}
-	if got := dshWriterCommitGuidance(sess, agent.MemberID("analyst.analyst")); got != "" {
+	if got := writerCommitGuidance(sess, agent.MemberID("analyst.analyst")); got != "" {
 		t.Fatalf("non-DSH binding must not receive guidance: %q", got)
 	}
-	if got := dshWriterCommitGuidance(sess, agent.MemberID("reviewer.reviewer")); got != "" {
+	if got := writerCommitGuidance(sess, agent.MemberID("reviewer.reviewer")); got != "" {
 		t.Fatalf("unbound member must not receive guidance: %q", got)
 	}
-	if got := dshWriterCommitGuidance(nil, agent.MemberID("coder.coder")); got != "" {
+	if got := writerCommitGuidance(nil, agent.MemberID("coder.coder")); got != "" {
 		t.Fatalf("nil session must not receive guidance: %q", got)
 	}
 }

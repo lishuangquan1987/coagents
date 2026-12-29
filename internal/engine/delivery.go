@@ -831,20 +831,10 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			_ = e.persistRun(st.ID)
 			return
 		}
-		if step.WriteState == WriteUnknown {
-			// 打回返回但未证实写入（无 EvWriteObserved 且无明确 WriteState=written）：不盲目消耗已确认写入轮，交人核实
-			pkg.PendingRework = nil
-			pkg.Status = PkgNeedsHuman
-			pkg.Reason = "打回步骤返回但代码写入情况未证实（WriteState=unknown），不自动计为已写入轮次，交人确认"
-			st.NeedsHuman = true
-			st.Reason = pkg.Reason
-			step.Status = StepNeedsHuman
-			_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
-				fmt.Sprintf("步骤 %s（成员 %s，类型 rework）需人工处理：%s", step.ID, step.MemberID, pkg.Reason))
-			_ = e.persistRun(st.ID)
-			return
-		}
-		if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+		// 先给受信受限写者（DSH / Claude restricted）自动提交 owns 改动：Claude rework 同样没有写工具事件，
+		// 若先按 WriteUnknown 交人，自动提交与写证据修复对自动打回永远不可达（而 rework prompt 已承诺代提交）。
+		// WriteNone 已在上面提前返回，不代提交零写入；DSH 写事件已是 written 时仍照旧走同一代提交路径。
+		if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 			e.markPendingReworkNeedsHuman(st, step)
 			step.Status = StepNeedsHuman
 			step.Err = err.Error()
@@ -854,6 +844,19 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			st.Reason = err.Error()
 			_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
 				fmt.Sprintf("步骤 %s（成员 %s，类型 rework）自动提交写者改动失败：%s", step.ID, step.MemberID, err.Error()))
+			_ = e.persistRun(st.ID)
+			return
+		}
+		if step.WriteState == WriteUnknown {
+			// 打回返回但 auto-commit 后仍未证实写入（无 EvWriteObserved 且无新提交）：不盲目消耗已确认写入轮，交人核实
+			pkg.PendingRework = nil
+			pkg.Status = PkgNeedsHuman
+			pkg.Reason = "打回步骤返回但代码写入情况未证实（WriteState=unknown），不自动计为已写入轮次，交人确认"
+			st.NeedsHuman = true
+			st.Reason = pkg.Reason
+			step.Status = StepNeedsHuman
+			_ = e.feedStepStatus(st, step, completedRec.Seq, "needs-human",
+				fmt.Sprintf("步骤 %s（成员 %s，类型 rework）需人工处理：%s", step.ID, step.MemberID, pkg.Reason))
 			_ = e.persistRun(st.ID)
 			return
 		}
@@ -889,7 +892,7 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 		// initial / continue / resume / cold-start
 		if step.WorkPackageID != "" {
 			if pkg := st.Packages[step.WorkPackageID]; pkg != nil {
-				if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+				if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 					step.Status = StepNeedsHuman
 					step.Err = err.Error()
 					pkg.Status = PkgNeedsHuman
@@ -1371,7 +1374,7 @@ func (e *Engine) startReworkAttempt(st *RunState, pkg *PackageState, reviewer ag
 		scoped = append(scoped, verdict.ScopedIssue{Member: reviewer, Issue: is})
 	}
 	prompt := verdict.BuildReworkPrompt(pkg.ID, scoped)
-	prompt += dshWriterCommitGuidance(sess, pkg.Assignee)
+	prompt += writerCommitGuidance(sess, pkg.Assignee)
 	e.seq++
 	attemptNo := pkg.ReworkRounds + 1
 	spec := StepSpec{

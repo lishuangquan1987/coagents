@@ -17,17 +17,23 @@ import (
 	"coagents/internal/worktree"
 )
 
-// autoCommitDSHWriterChanges 处理 DSH 写者（首个写步骤、同成员后续包或 rework 续改）已实际写盘、
-// 但未能自行 commit 的情况：Windows 链接 worktree 的 Git 元数据在工作区外，DSH workspace-write
-// 沙箱拒绝 git add/commit。Engine 作为受信宿主，仅当相对当前 HEAD 的所有已改/新增文件都位于该包 owns 内时，
-// 才把这些改动提交到当前成员分支；任何 owns 外改动都拒绝并交 needs-human，不替模型掩盖越界。
+// acpClaudeDriverID 是 Engine 中 Claude ACP 实例绑定的 driver ID（与 discovery/driverboot 同口径）。
+// BuildAgents 仅在证书门控的 Claude restricted 会话下构造该驱动；其写者无 shell/Git、不能写仓库外
+// 的 linked-worktree Git 元数据，因此写步骤由 Engine 代提交 owns 内改动（规则与 DSH 写者相同）。
+const acpClaudeDriverID = "acp-claude"
+
+// autoCommitWriterChangesWithReason 处理受信受限写者（DSH workspace-write 或 Claude restricted，
+// 首个写步骤、同成员后续包或 rework 续改）已实际写盘、但未能自行 commit 的情况：Windows 链接
+// worktree 的 Git 元数据在工作区外，厂商沙箱拒绝 git add/commit。Engine 作为受信宿主，仅当相对
+// 当前 HEAD 的所有已改/新增文件都位于该包 owns 内时，才把这些改动提交到当前成员分支；任何 owns
+// 外改动都拒绝并交 needs-human，不替模型掩盖越界。commitDetail 写入提交消息披露实际受限原因。
 //
 // 审计范围是 index vs HEAD（已暂存）、工作树 vs HEAD（--no-renames）与未跟踪文件的并集，
 // 防止“已暂存 owns 外内容但工作树还原”或 rename detection 隐藏源路径；提交后再次核对实际
 // 提交路径全部属于已验集合。被 gitignore 的 owns 外文件不属于候选提交（不会进入 commit），
 // 保留为已知边界。允许 HEAD 已从 baseOID 前进（模型先自行 commit、上一包合并后的候选、rework 的候选），
 // 但要求 HEAD 是运行 base 的后代（分支被改写/孤儿历史拒绝）；若 HEAD==base 且干净则自然 no-op。
-func autoCommitDSHWriterChanges(ctx context.Context, baseOID, workDir, pkgID string, owns []string) (bool, string, error) {
+func autoCommitWriterChangesWithReason(ctx context.Context, baseOID, workDir, pkgID string, owns []string, commitDetail string) (bool, string, error) {
 	if strings.TrimSpace(baseOID) == "" || strings.TrimSpace(workDir) == "" || strings.TrimSpace(pkgID) == "" {
 		return false, "", nil
 	}
@@ -108,7 +114,7 @@ func autoCommitDSHWriterChanges(ctx context.Context, baseOID, workDir, pkgID str
 	if len(cachedAfter) != len(stageSet) {
 		return false, "", fmt.Errorf("拒绝自动提交：索引条目数 %d 与已验路径数 %d 不一致（工作包 %s）", len(cachedAfter), len(stageSet), pkgID)
 	}
-	msg := fmt.Sprintf("%s: delivered changes (auto-committed by coagents engine; DSH sandbox cannot write linked-worktree git metadata)", pkgID)
+	msg := fmt.Sprintf("%s: delivered changes (auto-committed by coagents engine; %s)", pkgID, commitDetail)
 	if _, err := gitOutput(ctx, workDir, "-c", "user.name=Coagents Engine", "-c", "user.email=coagents@engine.local", "commit", "-m", msg); err != nil {
 		return false, "", fmt.Errorf("git commit 写者改动失败: %w", err)
 	}
@@ -131,6 +137,11 @@ func autoCommitDSHWriterChanges(ctx context.Context, baseOID, workDir, pkgID str
 		return false, "", fmt.Errorf("自动提交后 HEAD 未前进（仍为 %s）", head)
 	}
 	return true, newHead, nil
+}
+
+// autoCommitDSHWriterChanges 保留原有 DSH helper 签名与提交消息，供既有 DSH 自动提交测试直接验证。
+func autoCommitDSHWriterChanges(ctx context.Context, baseOID, workDir, pkgID string, owns []string) (bool, string, error) {
+	return autoCommitWriterChangesWithReason(ctx, baseOID, workDir, pkgID, owns, "DSH sandbox cannot write linked-worktree git metadata")
 }
 
 func normalizeAutoCommitRel(raw string) string {
@@ -319,32 +330,63 @@ func dshWriterAutoCommitNeeded(ctx context.Context, baseOID, workDir string) (bo
 	return false, nil
 }
 
-// dshWriterCommitGuidance 仅给 DSH 绑定写者追加的提示：Windows 链接 worktree 下 DSH 沙箱禁止
-// 写 Git 元数据（index/objects 在工作区外）。明确禁止模型自行改写 .git/建本地替代仓库，由 Engine
-// 在交付后按 owns 自动提交；若模型能找到合法提交方式仍可正常 commit，本函数只是约束/告知。
-func dshWriterCommitGuidance(sess *SessionState, member agent.MemberID) string {
+// writerCommitGuidance 给由 Engine 代提交的受限写者追加提示：
+//   - DSH：Windows 链接 worktree 下 DSH 沙箱禁止写 Git 元数据（index/objects 在工作区外）；禁止
+//     模型自行改写 .git/建本地替代仓库，由 Engine 在交付后按 owns 自动提交，若模型能找到合法提交
+//     方式仍可正常 commit，本函数只是约束/告知。
+//   - Claude restricted：无 shell/Git，不能提交；应直接用文件编辑工具写 owns 内真实文件并交付
+//     outbox 报告，由 Engine 在交付后仅把 owns 内真实改动自动提交到成员分支。
+//
+// 其它驱动/未绑定成员返回空，不改变原行为；调用点只用于写者 prompt，只读步骤不追加本指引。
+func writerCommitGuidance(sess *SessionState, member agent.MemberID) string {
 	if sess == nil {
 		return ""
 	}
 	mb, ok := sess.Bindings[string(member)]
-	if !ok || mb.Driver != dsh.Name {
+	if !ok {
 		return ""
 	}
-	return "\n【Git 提交说明（DSH 链接 worktree）】\n" +
-		"- 如果 git add/commit 被沙箱拒绝（Git 元数据位于工作区外）：不要改写 `.git` 文件、不要创建 `.gitlocal` 或任何本地替代 Git 仓库；保留 owns 内真实文件改动和 outbox 报告，并如实说明未能提交。\n" +
-		"- Engine 会在本次交付后，仅把 owns 内的真实改动自动提交到你的成员分支（提交作者为 Coagents Engine，消息披露 auto-committed）；任何 owns 外改动都会被拒绝。\n" +
-		"- 可以正常运行只读 git 查询/go test 等检查；只是不要尝试绕过沙箱写 Git 元数据。\n"
+	switch mb.Driver {
+	case dsh.Name:
+		return "\n【Git 提交说明（DSH 链接 worktree）】\n" +
+			"- 如果 git add/commit 被沙箱拒绝（Git 元数据位于工作区外）：不要改写 `.git` 文件、不要创建 `.gitlocal` 或任何本地替代 Git 仓库；保留 owns 内真实文件改动和 outbox 报告，并如实说明未能提交。\n" +
+			"- Engine 会在本次交付后，仅把 owns 内的真实改动自动提交到你的成员分支（提交作者为 Coagents Engine，消息披露 auto-committed）；任何 owns 外改动都会被拒绝。\n" +
+			"- 可以正常运行只读 git 查询/go test 等检查；只是不要尝试绕过沙箱写 Git 元数据。\n"
+	case acpClaudeDriverID:
+		return "\n【Git 提交说明（Claude restricted 写者）】\n" +
+			"- 你没有 shell/终端，也不能写 `.git` 或执行 git add/commit；不要改写 `.git` 文件、不要创建 `.gitlocal` 或任何本地替代 Git 仓库。\n" +
+			"- 直接使用文件编辑工具把改动写入 owns 内真实文件，并按角色要求在 outbox 交付报告（报告中如实说明未自行提交）。\n" +
+			"- Engine 会在本次交付后，仅把 owns 内的真实改动自动提交到你的成员分支（提交作者为 Coagents Engine，消息披露 auto-committed）；任何 owns 外改动都会被拒绝。\n"
+	default:
+		return ""
+	}
 }
 
-// autoCommitDSHWriterChanges 只在真实 DSH 写步骤上尝试；其它驱动与只读步骤保持原行为。
+// autoCommitWriterInfo 返回允许 Engine 自动提交的受限写者驱动信息；其它驱动不做代提交。
+func autoCommitWriterInfo(driver string) (label, reason, commitDetail string, ok bool) {
+	switch driver {
+	case dsh.Name:
+		return "DSH", "DSH 沙箱拒绝写链接 worktree 的 Git 元数据", "DSH sandbox cannot write linked-worktree git metadata", true
+	case acpClaudeDriverID:
+		return "Claude restricted", "Claude restricted 无 shell/Git，无法写链接 worktree 的 Git 元数据", "Claude restricted writer has no shell/Git and cannot write linked-worktree git metadata", true
+	default:
+		return "", "", "", false
+	}
+}
+
+// autoCommitWriterChanges 只在真实 DSH 或 Claude restricted 写步骤上尝试；其它驱动与只读步骤保持原行为。
 // 失败不吞：返回错误由 finishStep 标记 needs-human，并保留现场供人工检查/提交。
-func (e *Engine) autoCommitDSHWriterChanges(st *RunState, pkg *PackageState, step *Step) error {
-	if st == nil || pkg == nil || step == nil || step.ReadOnly || step.Driver != dsh.Name {
+func (e *Engine) autoCommitWriterChanges(st *RunState, pkg *PackageState, step *Step) error {
+	if st == nil || pkg == nil || step == nil || step.ReadOnly {
+		return nil
+	}
+	label, reason, commitDetail, ok := autoCommitWriterInfo(step.Driver)
+	if !ok {
 		return nil
 	}
 	workDir := firstNonEmpty(step.Worktree, step.Cwd, st.Cwd)
 	if workDir == "" {
-		return errors.New("DSH 写者自动提交：worktree/cwd 为空")
+		return fmt.Errorf("%s 写者自动提交：worktree/cwd 为空", label)
 	}
 	repo := firstNonEmpty(st.Repo, e.repo)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -359,20 +401,24 @@ func (e *Engine) autoCommitDSHWriterChanges(st *RunState, pkg *PackageState, ste
 			return nil
 		}
 		if err := verifyDSHMemberWorktreeIdentity(ctx, repo, workDir, st.ID, string(step.MemberID)); err != nil {
-			return fmt.Errorf("DSH 写者自动提交安全检查失败: %w", err)
+			return fmt.Errorf("%s 写者自动提交安全检查失败: %w", label, err)
 		}
 		// 理论上不可达：非成员目录路径但 verify 通过（比如目录后创建）；保守返回 no-op。
 		return nil
 	}
 	if err := verifyDSHMemberWorktreeIdentity(ctx, repo, workDir, st.ID, string(step.MemberID)); err != nil {
-		return fmt.Errorf("DSH 写者自动提交安全检查失败: %w", err)
+		return fmt.Errorf("%s 写者自动提交安全检查失败: %w", label, err)
 	}
-	committed, sha, err := autoCommitDSHWriterChanges(ctx, st.BaseOID, workDir, pkg.ID, pkg.Owns)
+	committed, sha, err := autoCommitWriterChangesWithReason(ctx, st.BaseOID, workDir, pkg.ID, pkg.Owns, commitDetail)
 	if err != nil {
-		return fmt.Errorf("DSH 写者自动提交失败: %w", err)
+		return fmt.Errorf("%s 写者自动提交失败: %w", label, err)
 	}
 	if committed {
-		step.Reason = fmt.Sprintf("DSH 写者实际改动已由 Engine 自动提交（%s）；原因：DSH 沙箱拒绝写链接 worktree 的 Git 元数据", sha)
+		// Engine 已逐路径验证 owns 并成功提交真实文件改动，这是写证据：Claude restricted ACP 不产生
+		// DSH 式写工具事件，不能因此把已提交的真实写入留成 WriteUnknown；记录后 auto-review 才能派发。
+		// 只在 committed=true 时标记，只读/无非 owns 改动/越界/失败仍不标 written。
+		step.WriteState = WriteWritten
+		step.Reason = fmt.Sprintf("%s 写者实际改动已由 Engine 自动提交（%s）；原因：%s", label, sha, reason)
 	}
 	return nil
 }

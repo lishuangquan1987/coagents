@@ -689,7 +689,7 @@ func manualReworkWriterPrompt(sess *SessionState, pkg *PackageState, p *PendingM
 	if pkg == nil || p == nil {
 		return ""
 	}
-	return manualReworkPrompt(pkg, p) + dshWriterCommitGuidance(sess, pkg.Assignee)
+	return manualReworkPrompt(pkg, p) + writerCommitGuidance(sess, pkg.Assignee)
 }
 
 // startManualWriterResume 在停证/写域交接全部通过后创建同成员的 StepKindResume（不是 StepKindRework）：

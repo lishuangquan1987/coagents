@@ -38,7 +38,7 @@ func TestAutoCommitDSHWriterChangesAcceptsLinkedRepoPath(t *testing.T) {
 			st := &RunState{ID: autoCommitRunID, BaseOID: base, Repo: stateRepo, Cwd: stateRepo}
 			pkg := &PackageState{ID: "WP-1", Owns: []string{"src/a.txt"}}
 			step := &Step{StepSpec: StepSpec{Worktree: wtLink, MemberID: agent.MemberID(autoCommitMember), Driver: dsh.Name}}
-			if err := e.autoCommitDSHWriterChanges(st, pkg, step); err != nil {
+			if err := e.autoCommitWriterChanges(st, pkg, step); err != nil {
 				t.Fatalf("linked repo path must not be rejected by identity guard: %v", err)
 			}
 			newHead := strings.TrimSpace(autoGitOK(t, wtLink, "rev-parse", "HEAD"))

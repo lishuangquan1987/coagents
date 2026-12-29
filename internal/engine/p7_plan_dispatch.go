@@ -728,7 +728,7 @@ func buildPackagePrompt(sess *SessionState, wp agent.WorkPackage, assignee agent
 	}
 	b.WriteString("\n【团队（冻结启用成员与实例名册；仅事实）】\n")
 	b.WriteString(buildAutoPlanTeamRoster(sess))
-	b.WriteString(dshWriterCommitGuidance(sess, assignee))
+	b.WriteString(writerCommitGuidance(sess, assignee))
 	return b.String()
 }
 
