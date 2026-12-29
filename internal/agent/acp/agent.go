@@ -29,6 +29,10 @@ type Config struct {
 	RequestApproval  RequestApprovalFunc
 	MCPServers       []map[string]any
 	HandshakeTimeout time.Duration
+	// ModeSandbox 表示校准证书已确认该入口可用 ACP 会话模式强制沙箱。
+	// true 时 Run 在 session/new|load 后、session/prompt 前用 session/set_mode 选择精确模式，
+	// 找不到精确模式或 set_mode 失败都在发送 prompt 前按 ErrSandboxUnsupported 拒绝。
+	ModeSandbox bool
 }
 
 // runSession 是一次独立运行的全部可变状态；每次 Run/Handshake 各自持有实例，互不共享进程字段。
@@ -384,9 +388,49 @@ type configOption struct {
 	} `json:"options"`
 }
 
+type modeInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type sessionModes struct {
+	CurrentModeID  string     `json:"currentModeId"`
+	AvailableModes []modeInfo `json:"availableModes"`
+}
+
 type sessionConfigResult struct {
 	SessionID     string         `json:"sessionId"`
 	ConfigOptions []configOption `json:"configOptions"`
+	Modes         sessionModes   `json:"modes"`
+}
+
+// sandboxModeID 把 coagents 的沙箱策略映射到 ACP 会话模式 ID。
+// 只使用明确、无歧义的精确模式名；不把 Claude 的 plan 或 Reasonix 的 normal 猜成只读沙箱。
+func sandboxModeID(policy agent.SandboxPolicy) string {
+	switch policy {
+	case agent.SandboxPolicy("read-only"):
+		return "read-only"
+	case agent.SandboxPolicy("workspace-write"):
+		return "workspace-write"
+	case agent.SandboxPolicy("full"):
+		return "agent-full-access"
+	default:
+		return ""
+	}
+}
+
+func availableSandboxMode(policy agent.SandboxPolicy, modes sessionModes) (string, bool) {
+	id := sandboxModeID(policy)
+	if id == "" {
+		return "", false
+	}
+	for _, m := range modes.AvailableModes {
+		if m.ID == id {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 func findModelConfigOption(opts []configOption) (string, []string, bool) {
@@ -539,7 +583,10 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	runPolicy.ApprovalID = ""
 
 	// §7.2：不能映射角色沙箱约束则停止，绝不以 Host WriteFiles 开关冒充入口强制沙箱。
-	if effSandbox != "" && !d.Caps().Sandbox {
+	// ModeSandbox=true 表示入口的精确 mode 能力已经校准证书确认；仍须在本次 session/new|load 后
+	// 核对实际 modes 并在 session/prompt 前完成 set_mode，故允许先建立会话（绝不发送 prompt）。
+	// unrestricted 明确表示不要求沙箱约束，不能当成需要强制沙箱。
+	if effSandbox != "" && effSandbox != "unrestricted" && !d.Caps().Sandbox && !d.cfg.ModeSandbox {
 		err := fmt.Errorf("%w: requested sandbox %q but negotiated Caps.Sandbox=false", ErrSandboxUnsupported, effSandbox)
 		res.Err = err
 		return res, err
@@ -772,6 +819,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	sessionID := ""
 	modelOptID := ""
 	var modelValues []string
+	var modes sessionModes
 	if resuming {
 		resumeMethod := "session/load"
 		if !canLoad && canResumeMethod {
@@ -793,6 +841,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		var sr sessionConfigResult
 		_ = json.Unmarshal(raw, &sr)
 		modelOptID, modelValues, _ = findModelConfigOption(sr.ConfigOptions)
+		modes = sr.Modes
 	} else {
 		newRaw, newErr := cli.Call(ctx, "session/new", map[string]any{
 			"cwd":        cwdAbs,
@@ -817,6 +866,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		}
 		sessionID = nr.SessionID
 		modelOptID, modelValues, _ = findModelConfigOption(nr.ConfigOptions)
+		modes = nr.Modes
 	}
 	if modelOptID != "" {
 		caps.ModelOverride = true
@@ -860,6 +910,39 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 			finishEvents()
 			res.Err = err
 			return res, err
+		}
+	}
+
+	// mode 沙箱：证书可能声明支持，但本次会话必须实际暴露精确模式并成功 set_mode；
+	// 否则在 session/prompt 之前拒绝，绝不降级成 HostPolicy 写开关或默认放行。
+	if effSandbox != "" && effSandbox != "unrestricted" && d.cfg.ModeSandbox {
+		modeID, ok := availableSandboxMode(effSandbox, modes)
+		if !ok {
+			err := fmt.Errorf("%w: requested sandbox %q but ACP session did not expose mode %q", ErrSandboxUnsupported, effSandbox, sandboxModeID(effSandbox))
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+		if _, mErr := cli.Call(ctx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    modeID,
+		}); mErr != nil {
+			err := fmt.Errorf("%w: session/set_mode %q failed: %v", ErrSandboxUnsupported, modeID, mErr)
+			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
+			finishEvents()
+			res.Err = err
+			return res, err
+		}
+		// 单个 mode 成功只证明该策略可用；布尔 Caps.Sandbox 只有在本次会话同时暴露
+		// read-only 与 workspace-write（内置角色所需）时才置 true，避免过度宣称其它策略。
+		if _, roOK := availableSandboxMode(agent.SandboxPolicy("read-only"), modes); roOK {
+			if _, wwOK := availableSandboxMode(agent.SandboxPolicy("workspace-write"), modes); wwOK {
+				caps.Sandbox = true
+				d.mu.Lock()
+				d.caps.Sandbox = true
+				d.mu.Unlock()
+			}
 		}
 	}
 

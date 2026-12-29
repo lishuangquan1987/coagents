@@ -292,3 +292,61 @@ func TestBuildAgentsReasonixBuiltinArgv(t *testing.T) {
 		t.Fatalf("reasonix ACP driver CommandLine = %v, want %v", got, want)
 	}
 }
+
+func TestBuildAgentsACPModeSandboxFlagFromCert(t *testing.T) {
+	root := t.TempDir()
+	bridge := filepath.Join(root, "acp-bridge")
+	writeTestFile(t, bridge, "fake bridge", 0o755)
+	t.Setenv("COAGENTS_ACP_COMMAND", "")
+	t.Setenv("PATH", filepath.Join(root, "empty-bin"))
+	inst := discovery.Instance{
+		ID: "inst-acp", Vendor: "claude", DriverID: "acp-claude", Label: "Claude Code",
+		Path: filepath.Join(root, "claude-cli"), Version: "1.2.3", Status: agent.AgentAvailable, Bridge: bridge,
+	}
+
+	t.Run("supported cert enables mode sandbox", func(t *testing.T) {
+		cert := testCert(t, "claude", bridge, "1.2.3")
+		boot := New(Options{
+			GlobalDir: t.TempDir(), DriverRoot: t.TempDir(),
+			Manifests: map[string]*calibration.Manifest{"acp-claude": cert},
+		})
+		agents, err := boot.BuildAgents([]discovery.Instance{inst})
+		if err != nil {
+			t.Fatalf("BuildAgents: %v", err)
+		}
+		ag, ok := agents[inst.ID].(*acpInstanceAgent)
+		if !ok {
+			t.Fatalf("agents[%s] = %T, want *acpInstanceAgent", inst.ID, agents[inst.ID])
+		}
+		if !ag.modeSandbox {
+			t.Fatal("CapSandbox=supported cert must enable ACP mode sandbox on the per-member drivers")
+		}
+	})
+
+	t.Run("unsupported cert keeps mode sandbox off", func(t *testing.T) {
+		cert := testCert(t, "claude", bridge, "1.2.3")
+		cert.Capabilities[calibration.CapSandbox] = calibration.Capability{
+			Tested: true, Source: calibration.SourceCanary,
+			RequestDigest: "q4", ReplyDigest: "r4", State: calibration.StateUnsupported,
+		}
+		cert.Fallbacks[calibration.CapSandbox] = calibration.FallbackStop
+		if err := cert.CertifiedAvailable(); err != nil {
+			t.Fatalf("unsupported-sandbox cert should still be a valid certificate: %v", err)
+		}
+		boot := New(Options{
+			GlobalDir: t.TempDir(), DriverRoot: t.TempDir(),
+			Manifests: map[string]*calibration.Manifest{"acp-claude": cert},
+		})
+		agents, err := boot.BuildAgents([]discovery.Instance{inst})
+		if err != nil {
+			t.Fatalf("BuildAgents: %v", err)
+		}
+		ag, ok := agents[inst.ID].(*acpInstanceAgent)
+		if !ok {
+			t.Fatalf("agents[%s] = %T, want *acpInstanceAgent", inst.ID, agents[inst.ID])
+		}
+		if ag.modeSandbox {
+			t.Fatal("CapSandbox=unsupported cert must not enable ACP mode sandbox")
+		}
+	})
+}

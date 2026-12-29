@@ -369,7 +369,23 @@ func runFakeACPAgent() int {
 		case "initialize":
 			replyResult(pr.idKey, json.RawMessage(initResult))
 		case "session/new":
-			if os.Getenv("GO_ACP_MODEL_CONFIG") == "1" {
+			if modesEnv := os.Getenv("GO_ACP_MODES"); modesEnv != "" {
+				avail := []map[string]any{
+					{"id": "read-only", "name": "Read-only"},
+					{"id": "workspace-write", "name": "Workspace access"},
+					{"id": "agent-full-access", "name": "Full access"},
+				}
+				if modesEnv == "read-only-only" {
+					avail = avail[:1]
+				}
+				replyResult(pr.idKey, map[string]any{
+					"sessionId": "s-new-1",
+					"modes": map[string]any{
+						"currentModeId":  "agent",
+						"availableModes": avail,
+					},
+				})
+			} else if os.Getenv("GO_ACP_MODEL_CONFIG") == "1" {
 				replyResult(pr.idKey, map[string]any{
 					"sessionId": "s-new-1",
 					"configOptions": []map[string]any{{
@@ -402,6 +418,16 @@ func runFakeACPAgent() int {
 					"kind":          "read",
 					"status":        "completed",
 				})
+			}
+			replyResult(pr.idKey, map[string]any{})
+		case "session/set_mode":
+			if os.Getenv("GO_ACP_SET_MODE_REJECT") == "1" {
+				b, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0", "id": json.RawMessage(pr.idKey),
+					"error": map[string]any{"code": -32602, "message": "Invalid Mode: fixture rejected"},
+				})
+				sendRaw(b)
+				continue
 			}
 			replyResult(pr.idKey, map[string]any{})
 		case "session/prompt":

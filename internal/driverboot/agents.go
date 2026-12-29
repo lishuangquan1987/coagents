@@ -10,6 +10,7 @@ import (
 
 	"coagents/internal/agent"
 	"coagents/internal/agent/acp"
+	"coagents/internal/agent/calibration"
 	"coagents/internal/agent/discovery"
 	"coagents/internal/agent/dsh"
 )
@@ -53,10 +54,15 @@ func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Age
 			if len(argv) == 0 {
 				return nil, fmt.Errorf("driverboot: 实例 %s（%s）未配置驱动 %s 的 ACP 桥接启动命令（source=%s；检查 COAGENTS_ACP_COMMAND/instance.Bridge/受管 active/PATH），拒绝构造驱动", inst.ID, inst.Label, inst.DriverID, source)
 			}
-			if cert := b.CertFor(inst.DriverID, argv[0]); cert == nil {
+			cert := b.CertFor(inst.DriverID, argv[0])
+			if cert == nil {
 				return nil, fmt.Errorf("driverboot: 实例 %s（%s）缺少与 ACP 入口匹配的有效校准证书（driver=%s，entry=%s，source=%s），拒绝构造驱动", inst.ID, inst.Label, inst.DriverID, argv[0], source)
 			}
-			agents[inst.ID] = newACPInstanceAgent(inst, argv)
+			ag := newACPInstanceAgent(inst, argv)
+			// 证书确认 CapSandbox supported 才允许入口经 session/set_mode 强制沙箱；
+			// 运行时仍会在本次会话核对 modes 并在 prompt 前完成 set_mode。
+			ag.modeSandbox = manifestCapabilitySupported(cert, calibration.CapSandbox)
+			agents[inst.ID] = ag
 		default:
 			return nil, fmt.Errorf("driverboot: available 实例 %s（%s）的驱动种类 %q 不受支持，拒绝构造驱动", inst.ID, inst.Label, inst.DriverID)
 		}
@@ -71,6 +77,8 @@ func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Age
 type acpInstanceAgent struct {
 	inst discovery.Instance
 	argv []string
+	// modeSandbox 仅来自与该入口匹配的已认证清单 CapSandbox=supported；默认 false。
+	modeSandbox bool
 
 	mu      sync.Mutex
 	drivers map[agent.MemberID]*acp.Driver
@@ -111,7 +119,7 @@ func (a *acpInstanceAgent) driverFor(member agent.MemberID) (*acp.Driver, error)
 	if d := a.drivers[member]; d != nil {
 		return d, nil
 	}
-	d := acp.NewDriver(acp.Config{Command: append([]string(nil), a.argv...)})
+	d := acp.NewDriver(acp.Config{Command: append([]string(nil), a.argv...), ModeSandbox: a.modeSandbox})
 	a.drivers[member] = d
 	return d, nil
 }
@@ -211,4 +219,14 @@ func CloseAgents(agents map[string]agent.Agent) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// manifestCapabilitySupported 只认可已测试且 state=supported 的证书能力；
+// unknown/unsupported 或缺失一律返回 false，不能用来开启运行时能力。
+func manifestCapabilitySupported(m *calibration.Manifest, key string) bool {
+	if m == nil {
+		return false
+	}
+	c, ok := m.Capabilities[key]
+	return ok && c.Tested && c.State == calibration.StateSupported
 }
