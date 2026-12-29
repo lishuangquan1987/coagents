@@ -240,6 +240,40 @@ func runFakeACPAgent() int {
 			})
 			replyResult(pr.idKey, map[string]any{"stopReason": "end_turn"})
 			return
+		case "outbox-perm":
+			// 只读 outbox 白名单逐次批准夹具：先请求允许路径，再请求越界路径，记录宿主选择。
+			prefix := os.Getenv("GO_ACP_OUTBOX_PREFIX")
+			if prefix == "" {
+				prefix = "ob"
+			}
+			for i, p := range []string{os.Getenv("GO_ACP_OUTBOX_ALLOWED"), os.Getenv("GO_ACP_OUTBOX_DENIED")} {
+				id := fmt.Sprintf("%s-%d", prefix, i+1)
+				chP := registerPeerWaiter(id)
+				sendPeerRequest(id, "session/request_permission", map[string]any{
+					"sessionId": sid,
+					"toolCall": map[string]any{
+						"toolCallId": id, "title": "Write file", "kind": "edit",
+						"rawInput":  map[string]any{"file_path": p, "content": "OUTBOX_OK\n"},
+						"locations": []map[string]any{{"path": p}},
+					},
+					"options": []map[string]any{
+						{"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"},
+						{"optionId": "reject-1", "name": "Reject", "kind": "reject_once"},
+					},
+				})
+				pres := waitPeerResponses(chP, 1, 5*time.Second)
+				for _, r := range pres {
+					b, _ := json.Marshal(r)
+					writeLog("OUTBOX-PERM-RESULT-"+id, b)
+				}
+			}
+			writeLog("OUTBOX-SEEN-PROMPT", pm["prompt"])
+			sendSessionUpdate(sid, map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "outbox-checked"},
+			})
+			replyResult(pr.idKey, map[string]any{"stopReason": "end_turn"})
+			return
 		case "host-gate-write":
 			// 准入门拒绝测试夹具：只发起一次 fs/write_text_file，无论结果如何都结束回合。
 			root := os.Getenv("GO_ACP_TEST_ROOT")

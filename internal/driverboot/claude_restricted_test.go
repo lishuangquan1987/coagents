@@ -162,6 +162,9 @@ func TestBuildAgentsClaudeRestrictedFromCert(t *testing.T) {
 		if !ag.driverConfig.ClaudeRestricted {
 			t.Fatal("cert with acp-claude + CapSandbox + CapClaudeRestricted must enable restricted config")
 		}
+		if !ag.driverConfig.ReadOnlyOutboxRoot {
+			t.Fatal("Engine BuildAgents restricted config must enable read-only outbox whitelist mode")
+		}
 		if got := ag.driverConfig.ClaudeProviderEnv["ANTHROPIC_AUTH_TOKEN"]; got != "test-provider-secret" {
 			t.Fatal("provider env not loaded into driver config")
 		}
@@ -184,8 +187,8 @@ func TestBuildAgentsClaudeRestrictedFromCert(t *testing.T) {
 		if !ag.modeSandbox {
 			t.Fatal("legacy cert should keep ModeSandbox from CapSandbox")
 		}
-		if ag.driverConfig.ClaudeRestricted || ag.driverConfig.ClaudeProviderEnv != nil {
-			t.Fatalf("legacy cert must not enable restricted or carry provider env: %+v", ag.driverConfig)
+		if ag.driverConfig.ClaudeRestricted || ag.driverConfig.ClaudeProviderEnv != nil || ag.driverConfig.ReadOnlyOutboxRoot {
+			t.Fatalf("legacy cert must not enable restricted/read-only outbox or carry provider env: %+v", ag.driverConfig)
 		}
 	})
 }

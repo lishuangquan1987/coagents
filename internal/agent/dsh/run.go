@@ -10,13 +10,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"coagents/internal/agent"
+	"coagents/internal/agent/outboxroot"
 )
 
 // maxLineKeep 是单条 stdout 事件解析的宽松上限（32 MiB）；远超 64 KiB Scanner 限制，
@@ -496,119 +495,14 @@ func waitChannelClosed(ch <-chan struct{}, timeout time.Duration) bool {
 	}
 }
 
-// prepareReadOnlyOutboxRoot 计算并创建成员的只读 outbox 工作根，返回规范化目录与运行目录提示。
-// 只允许 <repo>/.coagents/outbox/<member> 这一目录；任一层为符号链接/junction 等重解析点、
-// 解析后路径不精确等于该目录、或 outbox 内已有重解析条目时一律 fail-closed。
-// 先逐层检查再创建，避免 .coagents 被重定向时 MkdirAll 先在仓库外建目录。
+// prepareReadOnlyOutboxRoot 是 dsh 内部测试/调用薄包装；安全校验与运行目录说明已抽到
+// internal/agent/outboxroot，与 ACP 只读白名单逐次批准共用同一实现，避免规则漂移。
 func prepareReadOnlyOutboxRoot(repoCwd, memberName string, owns []string) (string, string, error) {
-	repoAbs, err := filepath.Abs(repoCwd)
+	root, err := outboxroot.Prepare(repoCwd, memberName, owns)
 	if err != nil {
-		return "", "", fmt.Errorf("dsh: 解析只读仓库根失败: %w", err)
+		return "", "", err
 	}
-	if memberName == "" || memberName == "." || memberName == ".." ||
-		strings.ContainsAny(memberName, `<>:"/\|?*`) || strings.ContainsRune(memberName, 0) {
-		return "", "", fmt.Errorf("dsh: 只读 outbox 根模式的成员 ID %q 非法，拒绝运行", memberName)
-	}
-	repoReal, err := filepath.EvalSymlinks(repoAbs)
-	if err != nil {
-		return "", "", fmt.Errorf("dsh: 规范化只读仓库根失败: %w", err)
-	}
-	if fi, statErr := os.Stat(repoReal); statErr != nil || !fi.IsDir() {
-		return "", "", fmt.Errorf("dsh: 只读仓库根 %s 不是可用目录: %v", repoReal, statErr)
-	}
-	base := filepath.Join(repoReal, ".coagents")
-	outBase := filepath.Join(base, "outbox")
-	outDir := filepath.Join(outBase, memberName)
-	for _, p := range []string{base, outBase, outDir} {
-		if err := ensureRealOutboxDir(p); err != nil {
-			return "", "", fmt.Errorf("dsh: 只读 outbox 根校验失败 (%s): %w", p, err)
-		}
-	}
-	if err := rejectReparseEntries(outDir); err != nil {
-		return "", "", fmt.Errorf("dsh: 只读 outbox 目录 %s 含重解析条目: %w", outDir, err)
-	}
-	outReal, err := filepath.EvalSymlinks(outDir)
-	if err != nil {
-		return "", "", fmt.Errorf("dsh: 规范化只读成员 outbox 目录失败: %w", err)
-	}
-	want := filepath.Join(repoReal, ".coagents", "outbox", memberName)
-	if !sameCleanPath(outReal, want) {
-		return "", "", fmt.Errorf("dsh: 只读成员 outbox 目录 %s 不等于期望的 %s，拒绝运行", outReal, want)
-	}
-	return outReal, readOnlyOutboxRuntimeNote(repoReal, outReal, owns), nil
-}
-
-// ensureRealOutboxDir 逐层确认目录存在且不是重解析点；缺失时只创建该层普通目录。
-func ensureRealOutboxDir(p string) error {
-	fi, err := os.Lstat(p)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.Mkdir(p, 0o755); err != nil {
-			return fmt.Errorf("创建目录失败: %w", err)
-		}
-		fi, err = os.Lstat(p)
-	}
-	if err != nil {
-		return err
-	}
-	if isReparseOrSymlink(p, fi) {
-		return errors.New("路径是符号链接/junction 等重解析点，拒绝使用")
-	}
-	if !fi.IsDir() {
-		return errors.New("路径不是目录")
-	}
-	return nil
-}
-
-// rejectReparseEntries 拒绝 outbox 目录内预先存在的符号链接/junction（防止经文件重定向逃出）。
-// 只检查既有条目；运行期间模型新建文件由 DSH 自己的沙箱约束，正常 outbox 交付物是普通文件。
-func rejectReparseEntries(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if p == dir {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if isReparseOrSymlink(p, fi) {
-			return fmt.Errorf("%s 是符号链接/junction 等重解析点", p)
-		}
-		return nil
-	})
-}
-
-func sameCleanPath(a, b string) bool {
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
-	}
-	return ca == cb
-}
-
-func readOnlyOutboxRuntimeNote(repoRoot, outboxDir string, owns []string) string {
-	var b strings.Builder
-	b.WriteString("【只读成员运行目录（必须遵守）】\n")
-	fmt.Fprintf(&b, "- 你的当前工作目录是成员 outbox：%s。它是本会话唯一开放的仓库内可写目录；仓库根目录 %s 对你是只读的。\n", outboxDir, repoRoot)
-	b.WriteString("- 读取仓库、.coagents/handoff，或查看 git diff 时，请使用仓库根绝对路径（例如 git -C <仓库根> ...）。\n")
-	b.WriteString("- 角色模板中写的 outbox/<name> 交付物，实际写到当前目录下的 <name>；不要把 outbox/ 或 .coagents/ 前缀再拼进当前目录。\n")
-	mapped := make([]string, 0, len(owns))
-	for _, own := range owns {
-		clean := strings.TrimSpace(strings.ReplaceAll(own, "\\", "/"))
-		if strings.HasPrefix(clean, "outbox/") {
-			mapped = append(mapped, strings.TrimPrefix(clean, "outbox/"))
-		}
-	}
-	if len(mapped) > 0 {
-		fmt.Fprintf(&b, "- 本步骤角色 outbox 白名单：outbox/%s；对应直接写到当前目录的 %s。\n", strings.Join(mapped, "、outbox/"), strings.Join(mapped, "、"))
-	} else {
-		b.WriteString("- 本步骤没有角色 outbox 白名单文件；不要写任何文件。\n")
-	}
-	b.WriteString("- 若本步骤 prompt 出现 .coagents/outbox/<member>/<name> 这样的路径，它对应的就是当前目录下的 <name>。\n")
-	b.WriteString("- 不要在仓库根目录写任何文件（DSH 沙箱会拒绝）；只交付白名单内的 outbox 文件。")
-	return b.String()
+	return root.DirPath(), root.RuntimeNote(), nil
 }
 
 func buildPrompt(req agent.Request) string {

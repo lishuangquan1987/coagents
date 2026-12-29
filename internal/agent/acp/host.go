@@ -19,9 +19,12 @@ import (
 
 // HostConfig 配置 ACP 客户端侧宿主能力。
 type HostConfig struct {
-	Policy            agent.HostPolicy
-	ApprovalPolicy    agent.ApprovalPolicy
-	RequestApproval   RequestApprovalFunc
+	Policy          agent.HostPolicy
+	ApprovalPolicy  agent.ApprovalPolicy
+	RequestApproval RequestApprovalFunc
+	// AllowPermission 可选窄覆盖：仅由 Driver 的只读 outbox 白名单模式注入；nil 时保持
+	// never/ask 原有拒绝语义。返回 true 的请求也只允许选协议的 allow_once。
+	AllowPermission   func(params json.RawMessage) bool
 	MaxTerminalOutput int
 	Cwd               string // 会话工作目录：相对路径以此为基准解析，而非驱动进程 cwd
 	// Gate 是写域准入门（engine 装配处把 ScopeManager.Admit 适配注入）。
@@ -80,17 +83,18 @@ func (b *boundedBuffer) Snapshot() (string, bool) {
 
 // Host 实现 agent 向客户端发起的 fs/terminal/permission 请求，严格按 HostPolicy 门控。
 type Host struct {
-	policy    agent.HostPolicy
-	approver  *Approver
-	apprPol   agent.ApprovalPolicy
-	maxOutput int
-	baseCwd   string
-	gate      agent.AdmitGate
-	runID     string
-	intentID  string
-	member    string
-	repoID    string
-	frozen    agent.GatePermission
+	policy          agent.HostPolicy
+	approver        *Approver
+	apprPol         agent.ApprovalPolicy
+	allowPermission func(params json.RawMessage) bool
+	maxOutput       int
+	baseCwd         string
+	gate            agent.AdmitGate
+	runID           string
+	intentID        string
+	member          string
+	repoID          string
+	frozen          agent.GatePermission
 
 	mu        sync.Mutex
 	terminals map[string]*terminalSession
@@ -112,18 +116,19 @@ func NewHost(cfg HostConfig) *Host {
 		limit = 1 << 20
 	}
 	return &Host{
-		policy:    cfg.Policy,
-		approver:  NewApprover(cfg.RequestApproval),
-		apprPol:   cfg.ApprovalPolicy,
-		maxOutput: limit,
-		baseCwd:   cfg.Cwd,
-		gate:      cfg.Gate,
-		runID:     cfg.RunID,
-		intentID:  cfg.IntentID,
-		member:    cfg.Member,
-		repoID:    cfg.RepoIdentity,
-		frozen:    cfg.Frozen,
-		terminals: make(map[string]*terminalSession),
+		policy:          cfg.Policy,
+		approver:        NewApprover(cfg.RequestApproval),
+		apprPol:         cfg.ApprovalPolicy,
+		allowPermission: cfg.AllowPermission,
+		maxOutput:       limit,
+		baseCwd:         cfg.Cwd,
+		gate:            cfg.Gate,
+		runID:           cfg.RunID,
+		intentID:        cfg.IntentID,
+		member:          cfg.Member,
+		repoID:          cfg.RepoIdentity,
+		frozen:          cfg.Frozen,
+		terminals:       make(map[string]*terminalSession),
 	}
 }
 
@@ -195,7 +200,7 @@ func (h *Host) Handle(ctx context.Context, method string, params json.RawMessage
 		if herr := h.admitScope("session/request_permission", params); herr != nil {
 			return nil, herr
 		}
-		return h.approver.HandlePermission(ctx, h.policy, h.apprPol, params)
+		return h.approver.handlePermission(ctx, h.policy, h.apprPol, params, h.allowPermission)
 	default:
 		return nil, &agent.HostError{Code: CodeMethodNotFound, Message: "method not found: " + method}
 	}

@@ -63,6 +63,9 @@ type permRequest struct {
 		Title      string          `json:"title"`
 		Kind       string          `json:"kind"`
 		RawInput   json.RawMessage `json:"rawInput"`
+		Locations  []struct {
+			Path string `json:"path"`
+		} `json:"locations"`
 	} `json:"toolCall"`
 	Options []permOption `json:"options"`
 }
@@ -109,9 +112,22 @@ func rejectOrCancel(opts []permOption) permOutcome {
 // 原则：never、HostPolicy.RequestPermission=false、auto 均不替用户批准工具权限；
 // ask 仅在回调返回答案、Answer 非 nil 且 ApprovalID 与本次绑定一致时才允许选 allow_once。
 func (a *Approver) HandlePermission(ctx context.Context, policy agent.HostPolicy, roleApproval agent.ApprovalPolicy, params json.RawMessage) (any, *agent.HostError) {
+	return a.handlePermission(ctx, policy, roleApproval, params, nil)
+}
+
+// handlePermission 是 HandlePermission 的内部实现；override 是 Driver 在只读 outbox 模式
+// 注入的窄白名单（仅批准自有 outbox 白名单文件的一次 edit）。override 返回 true 时仍只选
+// allow_once，绝不升级为 allow_always；override=false/缺失走原 never/ask/reject 逻辑。
+func (a *Approver) handlePermission(ctx context.Context, policy agent.HostPolicy, roleApproval agent.ApprovalPolicy, params json.RawMessage, override func(json.RawMessage) bool) (any, *agent.HostError) {
 	var req permRequest
 	if err := json.Unmarshal(params, &req); err != nil {
 		return nil, &agent.HostError{Code: CodeInvalidParams, Message: "invalid session/request_permission params: " + err.Error()}
+	}
+	if override != nil && override(params) {
+		if optID, ok := chooseOption(req.Options, "allow_once"); ok {
+			return selectedOutcome(optID), nil
+		}
+		return cancelledOutcome(), nil
 	}
 	// scope 纳入 sessionId，防止不同会话间复用同一 ApprovalID。
 	scope := req.SessionID + "\x00" + strings.Join(policy.WritableRoots, "\x00")

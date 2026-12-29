@@ -68,6 +68,12 @@ func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Age
 			if cfgErr != nil {
 				return nil, fmt.Errorf("driverboot: 实例 %s（%s）构造 ACP 驱动配置失败: %w", inst.ID, inst.Label, cfgErr)
 			}
+			if cfg.ClaudeRestricted {
+				// Engine/M3 的只读角色采用逐次白名单 edit 批准（cwd 仍为仓库根以保留仓库读取）；
+				// 仅 Claude restricted 具备真实受限证据，其它 ACP 驱动不开放该通道。LocalEngine
+				// 不经过 BuildAgents 的 acpInstanceAgent，保持默认（不传 Owns/不收集 outbox）。
+				cfg.ReadOnlyOutboxRoot = true
+			}
 			ag.driverConfig = cfg
 			agents[inst.ID] = ag
 		default:

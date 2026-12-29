@@ -1,6 +1,6 @@
 //go:build windows
 
-package dsh
+package outboxroot
 
 import (
 	"os"

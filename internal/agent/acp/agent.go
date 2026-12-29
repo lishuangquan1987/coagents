@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"coagents/internal/agent"
+	"coagents/internal/agent/outboxroot"
 )
 
 // ErrSandboxUnsupported 表示角色要求的沙箱策略无法映射到已协商的 ACP 入口沙箱能力。
@@ -50,6 +51,11 @@ type Config struct {
 	// ClaudeProviderEnv 仅在 ClaudeRestricted=true 时经 _meta.claudeCode.options.env 传给适配器
 	// （restricted 忽略 user/project/local settings，provider 配置需另行提供）。值不得写入日志或事件。
 	ClaudeProviderEnv map[string]string
+	// ReadOnlyOutboxRoot 仅 driverboot.BuildAgents（Engine/M3）在 ClaudeRestricted 时开启：
+	// read-only 角色仍以仓库为 cwd（可读仓库），但仅对写入自有成员 outbox 白名单文件的
+	// session/request_permission（单次 edit，file_path/locations 全部命中白名单）自动选 allow_once；
+	// 其它权限请求仍拒绝，Approval=ask 仍在 wire 前拒绝。LocalEngine 不开启（不传 Owns/不收集 outbox）。
+	ReadOnlyOutboxRoot bool
 	// TraceFrame 可选接收原始 JSON-RPC 帧（direction 为 "stdin"/"stdout"），供 calibrate 采集
 	// real-entry 证据；默认 nil，生产不设。回调可能从读/写 goroutine 并发调用，须自行同步；
 	// raw 仅回调期间有效，持久化前必须复制并脱敏（session/new、session/load 的 _meta 可能含 provider env）。
@@ -184,7 +190,7 @@ type gateContext struct {
 
 // startSession 启动一个 ACP 入口子进程与独立 JSON-RPC Client，并挂接本轮专属 Host。
 // 所有 procDone 与回收逻辑只闭包捕获本次局部变量，绝不跨会话操作其它 Run 的进程。
-func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.HostPolicy, apprPol agent.ApprovalPolicy, gc gateContext) (*runSession, error) {
+func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.HostPolicy, apprPol agent.ApprovalPolicy, gc gateContext, allowPermission func(json.RawMessage) bool) (*runSession, error) {
 	if len(d.cfg.Command) == 0 || strings.TrimSpace(d.cfg.Command[0]) == "" {
 		return nil, errors.New("acp command is empty")
 	}
@@ -227,6 +233,7 @@ func (d *Driver) startSession(ctx context.Context, cwd string, policy agent.Host
 		Policy:            policy,
 		ApprovalPolicy:    apprPol,
 		RequestApproval:   d.cfg.RequestApproval,
+		AllowPermission:   allowPermission,
 		MaxTerminalOutput: 1 << 20,
 		Cwd:               cwd,
 		Gate:              gc.gate,
@@ -353,7 +360,7 @@ func (d *Driver) initializeWithPolicy(ctx context.Context, cli *Client, policy a
 func (d *Driver) Handshake(ctx context.Context) (agent.Caps, error) {
 	hsPolicy := d.cfg.HostPolicy
 	hsPolicy.RequestPermission = false
-	sess, err := d.startSession(ctx, "", hsPolicy, d.effectiveApprovalPolicy("", ""), gateContext{})
+	sess, err := d.startSession(ctx, "", hsPolicy, d.effectiveApprovalPolicy("", ""), gateContext{}, nil)
 	if err != nil {
 		return agent.Caps{}, err
 	}
@@ -714,7 +721,29 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		}
 	}
 
-	sess, err := d.startSession(ctx, cwdAbs, runPolicy, effApproval, gc)
+	// 只读角色 outbox 白名单模式：仅 Engine/M3 装配的 ClaudeRestricted（已验证 --restricted 下
+	// 仅 cwd 内可读、越界写被拒；此处 cwd 保持仓库根以保留仓库读取）。不移动 cwd，只准备并
+	// 校验成员 outbox 目录，随后把「自有 outbox 白名单文件的单次 edit」注入 Host 权限覆盖；
+	// 其它权限请求和 Approval=ask 仍走原有拒绝路径。角色 Owns 为空时无白名单可批准。
+	runtimeNote := ""
+	var allowPermission func(json.RawMessage) bool
+	if d.cfg.ReadOnlyOutboxRoot && d.cfg.ClaudeRestricted && d.cfg.ModeSandbox &&
+		effSandbox == agent.SandboxPolicy("read-only") && effApproval == agent.ApprovalPolicy("never") {
+		root, oerr := outboxroot.Prepare(cwdAbs, req.MemberID, req.Role.Owns)
+		if oerr != nil {
+			err := fmt.Errorf("acp: 只读 outbox 模式准备成员目录失败: %w", oerr)
+			res.Err = err
+			return res, err
+		}
+		runtimeNote = readOnlyOutboxPermissionNote(root)
+		if len(root.AllowedPaths()) > 0 {
+			allowPermission = func(params json.RawMessage) bool {
+				return allowReadOnlyOutboxPermission(params, root, cwdAbs)
+			}
+		}
+	}
+
+	sess, err := d.startSession(ctx, cwdAbs, runPolicy, effApproval, gc, allowPermission)
 	if err != nil {
 		return agent.Result{Err: err}, err
 	}
@@ -1062,11 +1091,17 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	// 不能把旧历史文本/工具事件混入本轮 Final/events（ACP 在 load 响应前回放）。
 	cli.SetNotifyHandler(notifyHandler)
 
-	// 角色提示词与本轮 prompt 合并，随后才是 JSON Schema 降级说明。
-	promptText := req.Prompt
+	// 角色提示词与本轮 prompt 合并（只读 outbox 模式在二者间插入运行目录/白名单说明），
+	// 随后才是 JSON Schema 降级说明。runtimeNote 为空时与旧拼接结果逐字节一致。
+	parts := make([]string, 0, 3)
 	if req.Role.Prompt != "" {
-		promptText = req.Role.Prompt + "\n\n" + req.Prompt
+		parts = append(parts, req.Role.Prompt)
 	}
+	if runtimeNote != "" {
+		parts = append(parts, runtimeNote)
+	}
+	parts = append(parts, req.Prompt)
+	promptText := strings.Join(parts, "\n\n")
 	if len(req.Schema) > 0 && !caps.OutputSchema {
 		// §7.2 降级：在提示词里要求输出 JSON（不虚构 outputSchema 参数），由引擎从 Final 提取校验。
 		promptText = promptText + "\n\nRespond with a single JSON object matching this JSON Schema:\n" + string(req.Schema)
