@@ -21,7 +21,9 @@ const (
 	// BatchTimeout 是整批发现软期限。
 	BatchTimeout = 60 * time.Second
 	// VersionTimeout 是单家版本采集预算。
-	VersionTimeout = 8 * time.Second
+	// DSH 探针需连续执行 --version/--help/--profile headless --help 三次 CLI，
+	// 真实扫描（与多个 ACP 握手并发）下 8s 会误判探测超时；20s 仍受 BatchTimeout 总预算约束。
+	VersionTimeout = 20 * time.Second
 	// ModelTimeout 是模型或发现握手采集预算。
 	ModelTimeout = 5 * time.Second
 	workerCount  = 4
