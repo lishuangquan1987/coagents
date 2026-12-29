@@ -436,3 +436,52 @@ func TestReviewFixSchemaIDRepairAndSpanBounds(t *testing.T) {
 		t.Fatalf("AC span should end at last non-blank line: %+v %v raw=%q", spans, err, spans[0].Raw)
 	}
 }
+
+// TestValidatePlanFinalVerdictStrictBool 锁定 P7f plan.json 顶层可选 finalVerdict：仅布尔 true/false 合法；
+// 省略默认 false；字符串/null/数字/对象/数组等必须按 finalVerdict 字段校验错误拒绝，不能静默当 false。
+func TestValidatePlanFinalVerdictStrictBool(t *testing.T) {
+	opts := PlanOptions{KnownACs: []string{"AC-1"}, CoderMemberIDs: []string{"coder.c1"}}
+	body := func(field string) string {
+		return `{"packages":[{"id":"WP-1","goal":"g","owns":["a"],"depends":[],"ac":["AC-1"],"assignee":"coder.c1"}]` + field + `}`
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "omitted defaults false", body: body(""), want: false},
+		{name: "explicit false", body: body(`,"finalVerdict":false`), want: false},
+		{name: "explicit true", body: body(`,"finalVerdict":true`), want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := ValidatePlan([]byte(tc.body), opts)
+			if err != nil {
+				t.Fatalf("valid finalVerdict plan rejected: %v", err)
+			}
+			if p.FinalVerdict != tc.want {
+				t.Fatalf("plan.FinalVerdict=%v, want %v", p.FinalVerdict, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "string true", value: `"true"`},
+		{name: "string false", value: `"false"`},
+		{name: "string 1", value: `"1"`},
+		{name: "null", value: `null`},
+		{name: "number 1", value: `1`},
+		{name: "number 0", value: `0`},
+		{name: "object", value: `{"enabled":true}`},
+		{name: "array", value: `[true]`},
+	} {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			_, err := ValidatePlan([]byte(body(`,"finalVerdict":`+tc.value)), opts)
+			ve := asValidationError(t, err)
+			if ve.Field != "finalVerdict" {
+				t.Fatalf("field=%q, want finalVerdict (err=%v)", ve.Field, err)
+			}
+		})
+	}
+}

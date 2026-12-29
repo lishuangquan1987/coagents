@@ -640,6 +640,29 @@ func (e *Engine) cmdFinishRun(cmd Command) (CommandResult, error) {
 	if st == nil {
 		return CommandResult{Accepted: false}, fmt.Errorf("%w: run %s", ErrNotFound, runID)
 	}
+	// P7f opt-in 自动终验门禁：声明了 finalVerdict:true 的自动 plan run 必须等到终验 Overall=="pass"
+	// 才允许显式结束；否则 Accepted=false + 明确原因 + ErrBadCommand（不缓存，终验 pass 后同 ID 可重试），
+	// 零状态变更。未 opt-in（Requested=false）或已 pass 时本段不命中，旧 run.finish 语义完全不变。
+	if st.FinalVerdictRequested && st.FinalVerdictOverall != "pass" {
+		status := "尚未完成"
+		switch st.FinalVerdictOverall {
+		case "fail":
+			status = "未通过（当前状态：fail）"
+		case "":
+			if st.NeedsHuman {
+				status = "未通过或未产生有效结果（当前已交 needs-human）"
+			} else {
+				status = "尚未完成（尚未产生有效结果）"
+			}
+		default:
+			status = fmt.Sprintf("状态异常（当前状态：%s）", st.FinalVerdictOverall)
+		}
+		reason := "本次运行要求自动终验（finalVerdict），自动终验" + status + "，不能结束 run"
+		if fr := strings.TrimSpace(st.FinalVerdictReason); fr != "" && !strings.Contains(reason, fr) {
+			reason += "：" + fr
+		}
+		return CommandResult{Accepted: false, RunID: runID, Status: "rejected", Reason: reason}, fmt.Errorf("%w: %s", ErrBadCommand, reason)
+	}
 	for _, s := range st.Steps {
 		if s.Status == StepQueued || s.Status == StepRunning || s.Status == StepCancelling {
 			return CommandResult{Accepted: false, Reason: "仍有排队或在飞步骤，不能结束 run"}, errors.New("cannot finish run with queued or in-flight steps")

@@ -119,6 +119,13 @@ type EngineRunResult struct {
 	// Outcome==awaiting-merge 时它是未合并判断的真实依据；其它 Outcome 也如实填充（如 needs-human 时未发布包
 	// 仍列在此）。CLI 仅在 awaiting-merge 时用 ID[status] 提示人工确认合并。
 	AwaitingPackages []EngineRunPackage
+	// FinalVerdict* 是 P7f opt-in 自动 analyst 终验的真实状态（来自 RunState 持久化字段，原样暴露给调用方/测试；
+	// 未 opt-in 时为零值）。Overall 只有通过权威校验后才是 "pass"；不自动 finish，仍需显式 run.finish。
+	FinalVerdictRequested bool
+	FinalVerdictStepID    string
+	FinalVerdictOverall   string
+	FinalVerdictDigest    string
+	FinalVerdictReason    string
 	// Final 是 StepOrder 中最后一个 Status==done 且 Final 非空的步骤原文（不合成、不跨步骤拼接）。
 	// needs-human/pending-questions/awaiting-merge 下它可能仍是真实步骤文本；CLI 只在 completed 时把它作为
 	// 结果打印。
@@ -336,6 +343,18 @@ func waitEngineRun(ctx context.Context, app *EngineApp, sessionID, runID string,
 		}
 
 		if !inFlight {
+			// P7f：声明了 finalVerdict:true 的自动 plan 必须等待终验 pass 才允许提交 run.finish。
+			// 终验步 queued/running 时已由 inFlight 挡住；这里额外防「全部 published 通知早于终验步创建」的
+			// 窗口（此时 inFlight=false、Overall 尚未 pass）：绝不提前 finish，继续等 Engine 补建并推进终验。
+			// 合法 fail/无效/缺失由 Engine 归约为 NeedsHuman，循环顶已按 needs-human 返回。
+			if runFinalVerdictBlockedReason(run) != "" {
+				select {
+				case <-notify:
+				case <-ticker.C:
+				case <-ctx.Done():
+				}
+				continue
+			}
 			// 无在飞、无 pending、未 Finished/NeedsHuman：请求 Engine 完成 run。只有投影与磁盘
 			// engine-state.json 均确认 Finished 才 completed。
 			cmdID := engineRunFinishCommandPrefix + runID
@@ -608,6 +627,12 @@ func runFinishBlockedReason(run engine.RunState) string {
 	if run.Finished || run.State == "finished" {
 		return "本次运行已完成（finished），不能重复结束"
 	}
+	// P7f opt-in 自动终验门禁：只要声明了 finalVerdict:true 且终验 Overall 未达到 pass，就绝不允许显式结束。
+	// 放在 needs-human 之前，使用户看到具体“自动终验未通过/尚未完成”原因；未 opt-in（Requested=false）时
+	// 本段恒为空，P54 旧矩阵与所有旧行为完全不变。
+	if reason := runFinalVerdictBlockedReason(run); reason != "" {
+		return reason
+	}
 	if run.NeedsHuman || run.State == "needs-human" {
 		return "本次运行处于 needs-human（等待人工处理），不能结束"
 	}
@@ -627,6 +652,36 @@ func runFinishBlockedReason(run engine.RunState) string {
 		return "当前运行取消尚未收口或已取消（" + st + "），不能结束本次运行"
 	}
 	return ""
+}
+
+// runFinalVerdictBlockedReason 是 P7f finish 门禁的唯一判定：FinalVerdictRequested && Overall!="pass" 即阻断；
+// 未请求或已 pass 返回空。覆盖终验步尚未建立（发布通知早于创建窗口）、排队/运行中、合法 fail、无效/缺失
+// 导致的 needs-human，以及异常 Overall 值；只读、无副作用。即使已 pass 也绝不自动 finish。
+func runFinalVerdictBlockedReason(run engine.RunState) string {
+	if !run.FinalVerdictRequested || run.FinalVerdictOverall == "pass" {
+		return ""
+	}
+	status := "自动终验尚未完成"
+	switch {
+	case run.FinalVerdictOverall == "fail":
+		status = "自动终验未通过"
+		if run.NeedsHuman {
+			status += "（已交 needs-human）"
+		}
+	case run.FinalVerdictOverall != "":
+		status = fmt.Sprintf("自动终验状态异常（%q，非合法 pass/fail）", run.FinalVerdictOverall)
+	case run.NeedsHuman:
+		status = "自动终验未通过或未产生有效结果（已交 needs-human）"
+	case run.FinalVerdictStepID == "":
+		status = "自动终验尚未完成（终验步骤尚未建立）"
+	default:
+		status = "自动终验尚未完成（终验步骤尚未完成）"
+	}
+	reason := "本次运行要求自动终验（finalVerdict），" + status + "，不能结束本次运行"
+	if r := strings.TrimSpace(run.FinalVerdictReason); r != "" && !strings.Contains(reason, r) {
+		reason += "：" + r
+	}
+	return reason
 }
 
 // lastDoneFinal 按 StepOrder 取最后一个 Status==done 且 Final 非空步骤的 Final 原文；不合成、不裁剪。
@@ -684,6 +739,9 @@ func newEngineRunResult(run engine.RunState, outcome EngineRunOutcome) EngineRun
 		Steps: len(run.Steps), Finished: run.Finished, NeedsHuman: run.NeedsHuman,
 		Reason: run.Reason, PendingQuestions: pendingQuestionCount(run),
 		AwaitingPackages: unpublishedPackages(run), Final: lastDoneFinal(run),
+		FinalVerdictRequested: run.FinalVerdictRequested, FinalVerdictStepID: run.FinalVerdictStepID,
+		FinalVerdictOverall: run.FinalVerdictOverall, FinalVerdictDigest: run.FinalVerdictDigest,
+		FinalVerdictReason: run.FinalVerdictReason,
 	}
 }
 

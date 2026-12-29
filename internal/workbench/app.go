@@ -221,8 +221,10 @@ func OpenEngineApp(ctx context.Context, cfg EngineAppOptions, opts ...Option) (*
 			cleanupEngineAppResources(nil, agents, st, lock),
 		)
 	}
-	// 必须在返回前、任何 Submit 之前注入写域准入门（AgentRunner 无 Gate 会 fail-closed 拒绝启动）。
-	runner.Gate = engine.NewScopeAdmitGate(eng.ScopeManager())
+	// runner 恒为 engine.NewAgentRunner(agents)（*AgentRunner）。NewEngine 已在 loadFromDisk/任何 startup 恢复
+	// 调度前为其注入同一 ScopeManager 的写域准入门；此处不得在返回后再写 runner.Gate——startup runner 的
+	// goroutine 可能已经启动，后置写接口字段会与 AgentRunner.Run 的无锁读取构成数据竞态。AgentRunner
+	// 无 Gate 直接 fail-closed 的语义不变。
 
 	// 7) workbench Backend：复用同一个 Engine（不二次加载），保留 P3c 的驱动预检快照。
 	backendOpts := []Option{

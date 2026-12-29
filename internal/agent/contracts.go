@@ -120,9 +120,12 @@ type WorkPackage Package
 // Plan is the authored plan document.
 // ReviewAll 为 true 时，自动派发为每个包的每个可用只读 reviewer 各建一个覆盖该包全部 AC 的冗余分片；
 // 默认 false 保持每包单分片、包间轮转 reviewer。只由自动 plan 校验/派发消费，不改变 plan 原件。
+// FinalVerdict 为 true 时，自动 plan 的全部工作包 published 后由 Engine 自动排队一个只读 analyst 终验步；
+// 默认 false 完全保持旧行为。只由自动 plan 校验/派发消费，不改变 plan 原件。
 type Plan struct {
-	Packages  []WorkPackage `json:"packages"`
-	ReviewAll bool          `json:"reviewAll,omitempty"`
+	Packages     []WorkPackage `json:"packages"`
+	ReviewAll    bool          `json:"reviewAll,omitempty"`
+	FinalVerdict bool          `json:"finalVerdict,omitempty"`
 }
 
 // Question asks for a specific answer; blocking questions cannot be split until answered.

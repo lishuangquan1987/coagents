@@ -146,13 +146,18 @@ func nowUTC() time.Time { return time.Now().UTC() }
 
 // ArtifactRecord 记录本步从白名单 outbox 收集回权威 handoff 的文件与原 hash。
 type ArtifactRecord struct {
-	Name       string    `json:"name"`
-	Path       string    `json:"path"`
-	SourcePath string    `json:"sourcePath"`
-	SHA256     string    `json:"sha256"`
-	Size       int64     `json:"size"`
-	StepID     string    `json:"stepId"`
-	Collected  time.Time `json:"collectedAt"`
+	Name string `json:"name"`
+	Path string `json:"path"`
+	// SnapshotPath 是每步独立、不可变的权威证据副本（<runDir>/step-artifacts/<sha256(stepID)>/<rel>）。
+	// Path 仍是既有 canonical 最新副本（handoff/members/<memberID>/<rel>，供 detail/latest 等旧读取沿用）；
+	// 同一成员后续步骤写入同名文件会覆盖 canonical，SnapshotPath 则始终保留本步原件且按本 record 的 SHA256 校验。
+	// 旧数据为空时，终验读取回退 Path（向后兼容）。
+	SnapshotPath string    `json:"snapshotPath,omitempty"`
+	SourcePath   string    `json:"sourcePath"`
+	SHA256       string    `json:"sha256"`
+	Size         int64     `json:"size"`
+	StepID       string    `json:"stepId"`
+	Collected    time.Time `json:"collectedAt"`
 }
 
 // StepResult 是 Runner 执行一轮后的返回观察，不直接等同业务通过。
@@ -563,6 +568,18 @@ type RunState struct {
 	// 或此前正是本机制自己的拒绝原文时设置；已有其它业务 needs-human 时本机制只追加说明并把它置空。
 	// 仅当后续有效 plan 成功派发且 st.Reason 与它完全相等时才清理该 needs-human，绝不误清其它业务失败。
 	PlanRejectedReason string `json:"planRejectedReason,omitempty"`
+	// P7f 自动 analyst 终验（仅自动 plan 顶层 finalVerdict:true opt-in；旧数据零值完全保持旧行为）。
+	// Requested 为 true 时，全部工作包 published 后由 advanceFinalVerdict 建恰好一个只读 analyst 终验步
+	// （FinalVerdictStepID 为确定性步骤 ID）；该步完成时 Engine 从本步权威 ArtifactRecord 读取 verdict.json，
+	// 严格 ValidateVerdict(raw, FinalVerdictACs) 后归约 Overall/Reason/Digest。终验不修改 package/gate、
+	// 不自动 Finished，也不自动重派或重跑终验；run.finish 仍保持既有显式语义。
+	FinalVerdictRequested bool           `json:"finalVerdictRequested,omitempty"`
+	FinalVerdictMember    agent.MemberID `json:"finalVerdictMember,omitempty"`
+	FinalVerdictACs       []string       `json:"finalVerdictACs,omitempty"`
+	FinalVerdictStepID    string         `json:"finalVerdictStepId,omitempty"`
+	FinalVerdictOverall   string         `json:"finalVerdictOverall,omitempty"`
+	FinalVerdictReason    string         `json:"finalVerdictReason,omitempty"`
+	FinalVerdictDigest    string         `json:"finalVerdictDigest,omitempty"`
 }
 
 // PendingManualRework 是人工打回（manual.rework）的持久状态：记录授权绑定（ActionID/PackageID/CandidateSHA）、

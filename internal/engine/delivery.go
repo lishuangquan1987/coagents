@@ -930,17 +930,22 @@ func (e *Engine) finishStep(st *RunState, step *Step, ev StepEvent) {
 			// 无包只读 lead/continue/resume/cold-start 步骤完成后，仅从本次收集到的权威
 			// ArtifactRecord 解析 questions.json；无效批次交人（needs-human + system feed），不建卡。
 			if step.ReadOnly {
-				if qerr := e.applyQuestionsFromStep(st, step); qerr != nil {
-					st.NeedsHuman = true
-					if st.Reason == "" {
-						st.Reason = qerr.Error()
-					} else {
-						st.Reason += "；" + qerr.Error()
-					}
+				if e.isFinalVerdictStep(st, step) {
+					// P7f：自动 analyst 终验步骤只走终验归约，不解析 questions/不再次自动派发 plan。
+					e.finishFinalVerdictStep(st, step, completedRec.Seq)
 				} else {
-					// P7b：只读无包 analyst 步骤完成后，若已收集到 plan.json，校验 spec/plan 并自动派发工作包。
-					// 所有校验在改状态前完成；已有包、blocking 待答问题或非 analyst 步骤直接不派。
-					e.maybeDispatchPlanFromAnalystStep(st, step)
+					if qerr := e.applyQuestionsFromStep(st, step); qerr != nil {
+						st.NeedsHuman = true
+						if st.Reason == "" {
+							st.Reason = qerr.Error()
+						} else {
+							st.Reason += "；" + qerr.Error()
+						}
+					} else {
+						// P7b：只读无包 analyst 步骤完成后，若已收集到 plan.json，校验 spec/plan 并自动派发工作包。
+						// 所有校验在改状态前完成；已有包、blocking 待答问题或非 analyst 步骤直接不派。
+						e.maybeDispatchPlanFromAnalystStep(st, step)
+					}
 				}
 			}
 		}
@@ -1921,8 +1926,15 @@ func collectStepOutbox(
 		if err := writeFileAtomic(dst, b); err != nil {
 			return nil, err, ""
 		}
+		// 每步独立不可变证据副本：目录名用 sha256(stepID)（纯十六进制，无路径穿越/Windows 非法字符），
+		// 与 canonical 最新路径分开；canonical 仍按旧语义写入同一 handoff/members 路径供旧读取沿用。
+		// 后续同成员同名文件覆盖 canonical 不会影响本步 SnapshotPath，终验读取优先使用它并核 SHA256。
+		snapDst := filepath.Join(runDir, "step-artifacts", store.DigestBytes([]byte(stepID)), filepath.FromSlash(rel))
+		if err := writeFileAtomic(snapDst, b); err != nil {
+			return nil, fmt.Errorf("写入每步独立权威证据副本 %s 失败: %w", snapDst, err), ""
+		}
 		rec := ArtifactRecord{
-			Name: rel, Path: dst, SourcePath: src, SHA256: store.DigestBytes(b),
+			Name: rel, Path: dst, SnapshotPath: snapDst, SourcePath: src, SHA256: store.DigestBytes(b),
 			Size: int64(len(b)), StepID: stepID, Collected: nowUTC(),
 		}
 		records = append(records, rec)

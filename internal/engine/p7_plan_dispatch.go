@@ -47,15 +47,16 @@ type autoPlanCreatedWorktree struct {
 // autoPlanDispatch 是一次已通过全部校验、等待写入状态的派发计划。
 // 它只存在于 loop 内的单次调用中；不改写 plan.json 原件（assignee 分配只进入内存状态与 prompt）。
 type autoPlanDispatch struct {
-	Packages    []agent.WorkPackage
-	Prompts     map[string]string
-	Shards      map[string][]ReviewShardSpec
-	KnownACs    []string
-	CoderIDs    []agent.MemberID
-	ReviewerIDs []agent.MemberID
-	ReviewAll   bool
-	PlanDigest  string
-	SpecDigest  string
+	Packages     []agent.WorkPackage
+	Prompts      map[string]string
+	Shards       map[string][]ReviewShardSpec
+	KnownACs     []string
+	CoderIDs     []agent.MemberID
+	ReviewerIDs  []agent.MemberID
+	ReviewAll    bool
+	FinalVerdict bool
+	PlanDigest   string
+	SpecDigest   string
 }
 
 // maybeDispatchPlanFromAnalystStep 是只读无包 analyst 步骤完成后的自动派发入口，只在 Engine loop 内同步调用。
@@ -159,6 +160,18 @@ func (e *Engine) maybeDispatchPlanFromAnalystStep(st *RunState, step *Step) {
 		if ps := st.Packages[wp.ID]; ps != nil {
 			ps.AutoReview = true
 		}
+	}
+	// P7f opt-in：仅在自动 plan 成功登记全部包后一次性登记终验意图；失败路径在 registerPackages 前即返回，
+	// 不会留下任何 FinalVerdict 半状态。Member/ACs 一并冻结，后续终验只读这些权威事实。
+	if d.FinalVerdict {
+		st.FinalVerdictRequested = true
+		st.FinalVerdictMember = step.MemberID
+		st.FinalVerdictACs = append([]string(nil), d.KnownACs...)
+	} else {
+		// 未 opt-in 的普通 auto plan 保持这些新字段全零（不写非零 Member/ACs，不改变旧状态字节/行为）。
+		st.FinalVerdictRequested = false
+		st.FinalVerdictMember = ""
+		st.FinalVerdictACs = nil
 	}
 	// 同一 run 上一次无效 plan 的拒绝原因已被本次有效 plan 取代：只清理本机制自己的陈旧 needs-human。
 	// I-1 屏障已保证走到这里的 needs-human 只能是本机制上次拒绝原文；这里再精确比对一次，
@@ -276,7 +289,8 @@ func (e *Engine) buildAutoPlanDispatch(sess *SessionState, specBytes, planBytes 
 	return &autoPlanDispatch{
 		Packages: pkgs, Prompts: prompts, Shards: shards, KnownACs: knownACs,
 		CoderIDs: coderIDs, ReviewerIDs: reviewerIDs, ReviewAll: plan.ReviewAll,
-		PlanDigest: store.DigestBytes(planBytes), SpecDigest: store.DigestBytes(specBytes),
+		FinalVerdict: plan.FinalVerdict,
+		PlanDigest:   store.DigestBytes(planBytes), SpecDigest: store.DigestBytes(specBytes),
 	}, nil
 }
 
@@ -772,6 +786,7 @@ type autoPlanDispatchedData struct {
 	PlanDigest        string   `json:"planDigest"`
 	SpecDigest        string   `json:"specDigest"`
 	KnownACs          []string `json:"knownAcs"`
+	FinalVerdict      bool     `json:"finalVerdict,omitempty"`
 	CoderMemberIDs    []string `json:"coderMemberIds"`
 	ReviewerMemberIDs []string `json:"reviewerMemberIds"`
 	PkgIDs            []string `json:"pkgIds"`
@@ -820,13 +835,18 @@ func (e *Engine) recordPlanDispatched(st *RunState, step *Step, d *autoPlanDispa
 	if d.ReviewAll {
 		shardPolicy = fmt.Sprintf("reviewAll=true：每个包为全部 %d 个可用 reviewer 各建 1 个覆盖该包全部 AC 的只读冗余分片，所有分片均须通过", len(d.ReviewerIDs))
 	}
-	body := fmt.Sprintf("已从 analyst 步骤 %s 的权威 handoff（spec.md + plan.json）自动派发 %d 个工作包（每成员独立 worktree，同成员多包共享其 worktree；%s，AutoReview=true；审阅尚未执行）：%s。不同成员独立包可无 depends，但调度仍受既有成员/写域/读域/依赖规则约束，不保证并行（不夸大并行能力）。",
-		step.ID, len(d.Packages), shardPolicy, strings.Join(details, "、"))
+	finalVerdictFact := ""
+	if d.FinalVerdict {
+		finalVerdictFact = "；已 opt-in 自动 analyst 终验（全部工作包 published 后自动排队一个只读终验步）"
+	}
+	body := fmt.Sprintf("已从 analyst 步骤 %s 的权威 handoff（spec.md + plan.json）自动派发 %d 个工作包（每成员独立 worktree，同成员多包共享其 worktree；%s，AutoReview=true；审阅尚未执行%s）：%s。不同成员独立包可无 depends，但调度仍受既有成员/写域/读域/依赖规则约束，不保证并行（不夸大并行能力）。",
+		step.ID, len(d.Packages), shardPolicy, finalVerdictFact, strings.Join(details, "、"))
 	rec, _ := e.st.AppendEvent(st.ID, store.EventRecord{
 		Kind: "plan.dispatched", StepID: step.ID, MemberID: string(step.MemberID), Body: body,
 		Data: mustJSON(autoPlanDispatchedData{
 			PlanDigest: d.PlanDigest, SpecDigest: d.SpecDigest,
-			KnownACs: append([]string(nil), d.KnownACs...), CoderMemberIDs: coderStrs, ReviewerMemberIDs: reviewerStrs,
+			KnownACs: append([]string(nil), d.KnownACs...), FinalVerdict: d.FinalVerdict,
+			CoderMemberIDs: coderStrs, ReviewerMemberIDs: reviewerStrs,
 			PkgIDs: pkgIDs, Assignees: assignees, Reviewers: reviewers, ShardIDs: shardIDs,
 		}),
 	})

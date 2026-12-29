@@ -246,22 +246,16 @@ func NewEngine(cfg Config, opts ...Option) (*Engine, error) {
 	for _, o := range opts {
 		o(&e.opts)
 	}
+	// 生产 workbench.OpenEngineApp 使用真实 *AgentRunner，且不在 NewEngine 返回后再赋 Gate（loadFromDisk
+	// 末尾的恢复调度可能在返回前就启动 startup runner）。这里在 loadFromDisk/任何恢复调度前，为尚未配置
+	// Gate 的 *AgentRunner 注入同一 ScopeManager 的写域准入门；已有显式 Gate 不覆盖，直接 Runner.Run 的
+	// nil Gate fail-closed 语义保持不变（仅 Engine 装配路径补齐）。
+	if ar, ok := cfg.Runner.(*AgentRunner); ok && ar != nil && ar.Gate == nil {
+		ar.Gate = NewScopeAdmitGate(scopes)
+	}
 	if err := e.loadFromDisk(); err != nil {
 		_ = scopes.Close()
 		return nil, err
-	}
-	if scopeNamespace != "" {
-		e.legacyScopeSteps = make(map[string]bool)
-		for runID, run := range e.runs {
-			if run == nil {
-				continue
-			}
-			for stepID, s := range run.Steps {
-				if s != nil && s.ScopeIntentID == "" && !s.StartedAt.IsZero() {
-					e.legacyScopeSteps[runID+"\x00"+stepID] = true
-				}
-			}
-		}
 	}
 	e.rebuildProjection()
 	go e.loop()
@@ -622,6 +616,23 @@ func (e *Engine) loadFromDisk() error {
 			}
 		}
 	}
+	// legacyScopeSteps 必须在任何 startup 恢复调度（advancePendingManualRework / P7f advanceFinalVerdict+
+	// scheduleAfterChange）之前初始化：这些路径可能同步启动 Runner，并经由 reserveScopeTombstone/scopeIntentID
+	// 查询旧步骤是否可沿用无命名空间 IntentID。原实现放在 NewEngine loadFromDisk 之后，晚于这里的 startup
+	// 调度。此时 runs 已全部加载完成，统一初始化覆盖全部 run/step。
+	if e.scopeIntentNamespace != "" {
+		e.legacyScopeSteps = make(map[string]bool)
+		for runID, run := range e.runs {
+			if run == nil {
+				continue
+			}
+			for stepID, s := range run.Steps {
+				if s != nil && s.ScopeIntentID == "" && !s.StartedAt.IsZero() {
+					e.legacyScopeSteps[runID+"\x00"+stepID] = true
+				}
+			}
+		}
+	}
 	// 用正式 store 已校验的冻结快照（sha256 + contentDigest 核验）恢复会话 FrozenRules/RulesDigest。
 	// 绝不信任可手改的 sessions/<id>.json 中的规则字节；对不上 store 快照以 store 为准。
 	for _, sess := range e.sessions {
@@ -709,6 +720,16 @@ func (e *Engine) loadFromDisk() error {
 	// 选择：该推进独立于 DisableAutoResumeQueued —— 历史 queued 续改步骤禁用自动恢复时已被上文转 interrupted→needs-human；
 	// 而「等待停证且停证已齐」的人工打回意图在 reopen 时仍自动 resume（不是恢复历史排队步骤，而是完成显式人工打回契约）。
 	e.advancePendingManualRework()
+	// P7f：重开/恢复时（含生产 workbench.OpenEngineApp 固定的 DisableAutoResumeQueued=true），若 opt-in run
+	// 已全部 published 但终验步尚未建立（如发布后崩溃窗口），末尾 advanceFinalVerdict 补建/落盘/入队并在此
+	// 立即调度，使“缺终验步”的恢复能补建并推进。
+	// 若终验步已存在但落盘为 queued（创建后、enqueue 前崩溃）：默认 DisableAutoResumeQueued=false 时
+	// loadFromDisk 已重新入队，这里也立即调度；生产 true 时上文既有策略已把该 queued 终验步转
+	// interrupted+needs-human（本分支 hasQueued 不命中），不会自动续跑该队列窗口，也不扩大既有豁免。
+	// 仅请求了自动终验且未 finished/needs-human 的 run 进入此分支；未 opt-in 的旧恢复路径行为不变。
+	if e.advanceFinalVerdict() || e.hasQueuedFinalVerdictStep() {
+		e.scheduleAfterChange()
+	}
 	return nil
 }
 

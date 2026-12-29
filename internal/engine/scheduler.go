@@ -11,6 +11,9 @@ import (
 
 // scheduleAfterChange 在每次命令/事件归约后尝试启动可准入的排队步骤。
 func (e *Engine) scheduleAfterChange() {
+	// P7f：opt-in 自动终验在任何排队步骤准入之前建立确定性的只读 analyst 终验步（若已满足全部条件）。
+	// 放在队列调度前，使其与普通步骤一样在同一轮被准入；幂等，且绝不改 package/gate 或自动 finish。
+	e.advanceFinalVerdict()
 	// 先处理重试清理、再按队列顺序启动 ready 的包/步骤
 	for len(e.queue) > 0 {
 		progress := false
