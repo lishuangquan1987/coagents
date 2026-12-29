@@ -568,12 +568,22 @@ func (e *LocalEngine) startRun(cmd Command) error {
 		// 同一 UI 会话固定复用同一个 *acp.Driver 实例，保留其内部 sessions(cwd) 映射。
 		if s.acp == nil || s.driverID != driverID {
 			modeSandbox := false
-			if cert := e.boot.CertFor(driverID, acpArgv[0]); cert != nil {
-				if c, ok := cert.Capabilities[calibration.CapSandbox]; ok && c.Tested && c.State == calibration.StateSupported {
+			var cert *calibration.Manifest
+			if c := e.boot.CertFor(driverID, acpArgv[0]); c != nil {
+				cert = c
+				if sc, ok := cert.Capabilities[calibration.CapSandbox]; ok && sc.Tested && sc.State == calibration.StateSupported {
 					modeSandbox = true
 				}
 			}
-			s.acp = e.cachedACPDriverLocked(sid, driverID, acpArgv, modeSandbox)
+			acpDriver, acpErr := e.cachedACPDriverLocked(sid, driverID, acpArgv, modeSandbox, cert)
+			if acpErr != nil {
+				// writeRunPrompt 已建出本次 run 目录/prompt.txt；驱动构造失败同样必须清理，
+				// 否则失败启动会留下无 run.json 的孤儿归档，重开时被报“损坏的 run 归档”。
+				_ = os.RemoveAll(filepath.Join(e.globalDir, "runs", runID))
+				e.mu.Unlock()
+				return fmt.Errorf("构造 ACP 驱动失败: %w", acpErr)
+			}
+			s.acp = acpDriver
 		}
 		acpDrv = s.acp
 		drv = acpDrv
@@ -648,14 +658,18 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	return nil
 }
 
-func (e *LocalEngine) cachedACPDriverLocked(key, driverID string, argv []string, modeSandbox bool) *acp.Driver {
-	cacheKey := key + "|" + driverID + "|" + strings.Join(argv, "\x00") + fmt.Sprintf("|modeSandbox=%t", modeSandbox)
-	if d := e.acpDrivers[cacheKey]; d != nil {
-		return d
+func (e *LocalEngine) cachedACPDriverLocked(key, driverID string, argv []string, modeSandbox bool, cert *calibration.Manifest) (*acp.Driver, error) {
+	cfg, err := driverboot.ACPConfigFor(driverID, argv, modeSandbox, cert)
+	if err != nil {
+		return nil, err
 	}
-	d := acp.NewDriver(acp.Config{Command: argv, ModeSandbox: modeSandbox})
+	cacheKey := key + "|" + driverID + "|" + strings.Join(argv, "\x00") + fmt.Sprintf("|modeSandbox=%t|claudeRestricted=%t", modeSandbox, cfg.ClaudeRestricted)
+	if d := e.acpDrivers[cacheKey]; d != nil {
+		return d, nil
+	}
+	d := acp.NewDriver(cfg)
 	e.acpDrivers[cacheKey] = d
-	return d
+	return d, nil
 }
 
 // RunTurn 同步执行一轮运行直到驱动返回真实终态与 StopFacts（供 CLI `run` 与后台任务调用）。

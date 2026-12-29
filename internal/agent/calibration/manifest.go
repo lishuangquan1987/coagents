@@ -49,6 +49,10 @@ const (
 	CapApproval        = "approval"
 	// CapModelProgress 记录真实模型进度回执的 canary 证据。
 	CapModelProgress = "modelProgress"
+	// CapClaudeRestricted 标记校验证书确认 Claude ACP 采用 --restricted 会话约定
+	// （allowDangerouslySkipPermissions=false + extraArgs.restricted；模式 RO→default/WW→acceptEdits）。
+	// 仅 driverboot 在 acp-claude 且 CapSandbox 同为 supported 时据此启用运行时 ClaudeRestricted。
+	CapClaudeRestricted = "claudeRestricted"
 )
 
 // 常见安全降级动作；sandbox/approval 缺失时只允许 stop/refuse/deny 等拒绝类动作。

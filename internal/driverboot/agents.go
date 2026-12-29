@@ -62,6 +62,13 @@ func (b *Boot) BuildAgents(instances []discovery.Instance) (map[string]agent.Age
 			// 证书确认 CapSandbox supported 才允许入口经 session/set_mode 强制沙箱；
 			// 运行时仍会在本次会话核对 modes 并在 prompt 前完成 set_mode。
 			ag.modeSandbox = manifestCapabilitySupported(cert, calibration.CapSandbox)
+			// 仅当 acp-claude + CapSandbox + CapClaudeRestricted 均为 supported 时，
+			// ACPConfigFor 才启用 Claude restricted 并读取既有 provider env（值不落日志）。
+			cfg, cfgErr := ACPConfigFor(inst.DriverID, argv, ag.modeSandbox, cert)
+			if cfgErr != nil {
+				return nil, fmt.Errorf("driverboot: 实例 %s（%s）构造 ACP 驱动配置失败: %w", inst.ID, inst.Label, cfgErr)
+			}
+			ag.driverConfig = cfg
 			agents[inst.ID] = ag
 		default:
 			return nil, fmt.Errorf("driverboot: available 实例 %s（%s）的驱动种类 %q 不受支持，拒绝构造驱动", inst.ID, inst.Label, inst.DriverID)
@@ -79,6 +86,9 @@ type acpInstanceAgent struct {
 	argv []string
 	// modeSandbox 仅来自与该入口匹配的已认证清单 CapSandbox=supported；默认 false。
 	modeSandbox bool
+	// driverConfig 由 BuildAgents 通过 ACPConfigFor 按证书构造（含可选 ClaudeRestricted/provider env）；
+	// 仅测试直接 newACPInstanceAgent 时可零值，driverFor 回退到 Command+ModeSandbox。
+	driverConfig acp.Config
 
 	mu      sync.Mutex
 	drivers map[agent.MemberID]*acp.Driver
@@ -119,7 +129,20 @@ func (a *acpInstanceAgent) driverFor(member agent.MemberID) (*acp.Driver, error)
 	if d := a.drivers[member]; d != nil {
 		return d, nil
 	}
-	d := acp.NewDriver(acp.Config{Command: append([]string(nil), a.argv...), ModeSandbox: a.modeSandbox})
+	cfg := a.driverConfig
+	if len(cfg.Command) == 0 {
+		cfg = acp.Config{Command: append([]string(nil), a.argv...), ModeSandbox: a.modeSandbox}
+	} else {
+		cfg.Command = append([]string(nil), cfg.Command...)
+		if cfg.ClaudeProviderEnv != nil {
+			env := make(map[string]string, len(cfg.ClaudeProviderEnv))
+			for k, v := range cfg.ClaudeProviderEnv {
+				env[k] = v
+			}
+			cfg.ClaudeProviderEnv = env
+		}
+	}
+	d := acp.NewDriver(cfg)
 	a.drivers[member] = d
 	return d, nil
 }
