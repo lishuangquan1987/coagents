@@ -316,3 +316,30 @@ func TestSandboxModeIDNeverSelectsAutoReviewMode(t *testing.T) {
 		t.Fatalf("workspace-write fell back to mode %q; must require exact workspace-write and never auto-review", id)
 	}
 }
+
+func TestSandboxModeIDNeverSelectsClaudeAutoAcceptOrBypassMode(t *testing.T) {
+	// Round68 只读检查 claude-agent-acp 0.120.1：buildAvailableModes 提供 default/acceptEdits/plan
+	// （以及可选 auto/bypassPermissions），parseMode 还识别 dontAsk；其中 acceptEdits 为
+	// “自动接受所有文件编辑”。
+	// 它们都不是只读/工作区写沙箱，沙箱策略绝不能映射或回落到这些模式。
+	forbidden := []string{"acceptEdits", "auto", "bypassPermissions", "dontAsk"}
+	policies := []agent.SandboxPolicy{"read-only", "workspace-write", "full"}
+	for _, policy := range policies {
+		got := sandboxModeID(policy)
+		for _, mode := range forbidden {
+			if got == mode {
+				t.Fatalf("sandboxModeID(%q) = %q; must never select Claude auto-accept/bypass mode", policy, mode)
+			}
+		}
+	}
+	// 即便会话暴露了 Claude 的全部自动接受/绕过模式，也不能用来满足任何沙箱策略。
+	modes := sessionModes{AvailableModes: []modeInfo{
+		{ID: "default"}, {ID: "acceptEdits"}, {ID: "plan"},
+		{ID: "auto"}, {ID: "bypassPermissions"}, {ID: "dontAsk"},
+	}}
+	for _, policy := range policies {
+		if id, ok := availableSandboxMode(policy, modes); ok {
+			t.Fatalf("%s selected Claude mode %q; must require the exact vendor sandbox mode and never auto-accept/bypass", policy, id)
+		}
+	}
+}
