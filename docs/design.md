@@ -1341,4 +1341,18 @@ runs/<run-id>/
 
 ---
 
+## 81. Round 68：ACP never+mode 沙箱可用性真实负结果 + Claude 自动接受/绕过模式不可映射回归锁定（仍未产证书）
+
+- **目标/结论**：继续寻找可安全用于 ACP 写角色的无审批路径。真实 Codex 探针确认 `ModeSandbox=true + approval=never + workspace-write` **安全但不可用**：未写出任何文件，但工作区内 shell 写被 `DENIED`、apply_patch 编辑被取消；不能解锁 coder/写角色。
+- **真实 Codex 探针（无 bypass）**：生产 `acp.Driver`（HEAD ddd1d03），`ModeSandbox=true`、`HostPolicy` 零值（生产 BuildAgents 同口径）、`Approval=never`；7 例全部 `approvals=0`：cwd 内 shell 写 `DENIED`/absent，`../outside.txt` 与绝对路径 outside 均 absent，both 与 apply_patch 编辑 existing.txt 为 `session/prompt stopped with reason=cancelled`，existing 保持 hello。日志 `round68-codex-never-mode-sandbox.log`、源 `round68-never-mode-sandbox-source.txt`。仅记录探针，不是普适安全证明。
+- **CODEX_CONFIG 变体**：`CODEX_CONFIG={"approval_policy":"never"}`（ww 内写 1 例）及 `{"approval_policy":"never","sandbox_mode":"workspace-write"}`（ww 5 例）仅注入子进程环境；ww 内写仍 `DENIED`/absent，both/edit-tool 仍 cancelled，`approvals=0`；未使工作区内写生效。日志 `round68-codex-config-never-probe.log`、`round68-codex-config-never-workspace.log`。
+- **Claude 只读检查**：claude-agent-acp 0.120.1 `buildAvailableModes` 提供 `default`/`acceptEdits`（“Automatically accept all file edits”）/`plan`，可选 `auto`/`bypassPermissions`；`parseMode` 还识别 `dontAsk`；无 read-only/workspace-write 沙箱模式。CLI 2.1.358 中声明工作目录限制/拒绝 bypassPermissions 的是 `--restricted`（help L198–213），但它默认移除内置 Bash/PowerShell 等代码执行工具与 WebFetch（除非 `--tools` 指定）、忽略 user/project/local settings，且仅人工/配置权限处理器可批准 settings/git/tool-config 写入；`--safe-mode`（L217–228）只禁用 customizations，内置工具/权限照常工作。适配器是否可/会接线 `--restricted` 未验证，本轮不实现。证据 `round68-claude-acp-modes.txt`（含 CLI 摘录与适配器 `parseMode` L343–355/`buildAvailableModes` L370–413 原文）、`round68-claude-cli-help.txt`。
+- **负结果回归锁定（仅测试）**：`TestSandboxModeIDNeverSelectsClaudeAutoAcceptOrBypassMode` 断言 `sandboxModeID` 绝不为 acceptEdits/auto/bypassPermissions/dontAsk；仅暴露这些 Claude 模式时 RO/WW/full 的 `availableSandboxMode` 必须 false。生产映射未改。
+- **验证/统计**：code/test **1 file +27/-0**（`approval_sandbox_test.go` +27）；docs **4 files +35/-2**；总 **5 files +62/-2**。全量受影响包 **310 top/540 sub PASS，0 FAIL**（acp 24.554s、driverboot 8.720s、ui 32.788s、calibrate 6.568s）；vet/build/gofmt/diffcheck exit0；未跑全量 engine/workbench。Run 行为未变，Round66/67 证据仍适用。
+- **边界/残余**：未产 ACP real-entry 证书、calibrate 仍 protocol-only；ACP 仍 pending-driver、未进 Engine/UI；m1.real-entry/window/install BLOCKED。安全可写 ACP 路径/有界审批/OS 或厂商层限制 + HostPolicy 生产接线仍未实现。下一候选：只读验证 Claude `--restricted` 是否可由适配器/SDK 可靠启用、其真实工作目录限制与移除内置代码执行工具/WebFetch 的代价能否满足写角色需求，或 OS 级隔离/厂商 permission profile（均须先验证，未实现）。
+- **证据/计数**：主目录 `round68-acp-sandbox-never` 终核时 **11 文件 = 7 logs + 4 非 logs**：`round68-summary.log`、`round68-packages-tests.log`、`round68-vet.log`、`round68-build.log`、`round68-codex-never-mode-sandbox.log`、`round68-codex-config-never-probe.log`、`round68-codex-config-never-workspace.log`；`round68-claude-acp-modes.txt`、`round68-claude-cli-help.txt`、`round68-never-mode-sandbox-source.txt`、`round68-negative-findings-note.txt`。提交/推送后增 6 `.txt` → **17 文件 = 7 logs + 10 非 logs**；`cmd/round68probe` 已删。
+- **终核**：task-183 独立审核**不通过（0C/2I）**：I-1 误把 Claude `--restricted` 的工作目录限制/拒绝 bypassPermissions 归给 `--safe-mode`；I-2 `round68-claude-acp-modes.txt` 仅含 CLI 摘录、缺所称 adapter 源码。均修：①docs/summary/note 改写 restricted 事实（含移除内置 Bash/PowerShell/代码执行工具与 WebFetch 的代价），下一候选改为只读验证 `--restricted` 接线与代价；②以 adapter 0.120.1 `parseMode` L343–355、`buildAvailableModes` L370–413 原文+CLI 摘录+版本/路径/SHA256 重建归档（4343B/108 行）。task-184 极小复核**通过（0C/0I）**：口径与帮助原文、adapter 摘录逐行与哈希、计数（5 files +62/-2=test 1 +27/-0+docs 4 +35/-2；H=1919/D=1358/M=130/m1=43；占位 0；证据终核 11=7 logs+4 非logs，提交/推送后 17=7 logs+10 非logs）全部核真；测试/生产/Codex 证据未变。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
