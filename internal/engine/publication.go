@@ -2822,8 +2822,12 @@ func (e *Engine) cmdSubmitReviewGated(st *RunState, pkg *PackageState, revMember
 			return fail("审阅分片闸门未给出 Approved/CanPublish 裁定: " + dec.Reason)
 		}
 		curHead, herr := gitRevParse(ctx, wt, "HEAD")
-		if herr != nil || curHead != cand {
-			return fail("审阅收齐期间写者候选 HEAD 已漂移，拒绝自动通过")
+		if herr != nil {
+			// 读取失败（如上下文取消/并发 git 噪声）不是漂移证据：原先把 herr 归并成“HEAD 已漂移”会误导现场排查。
+			return fail(fmt.Sprintf("审阅收齐期间读取写者候选 HEAD 失败，拒绝自动通过（期望 %s）: %v", cand, herr))
+		}
+		if curHead != cand {
+			return fail(fmt.Sprintf("审阅收齐期间写者候选 HEAD 已漂移，拒绝自动通过（期望 %s，实际 %s）", cand, curHead))
 		}
 		fragments := append([]ReviewFragment(nil), dec.Fragments...)
 		if len(fragments) != len(pkg.ReviewShards) || len(fragments) == 0 {

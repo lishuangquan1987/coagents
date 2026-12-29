@@ -2376,7 +2376,8 @@ func TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards(t *tes
 	if rr.NeedsHuman || rr.Reason != "" {
 		t.Fatalf("reviewAll plan dispatch must not leave needs-human: needsHuman=%v reason=%q", rr.NeedsHuman, rr.Reason)
 	}
-	deadline := time.Now().Add(45 * time.Second)
+	// 45s 在综合定向并行负载下曾超时（正常 10-16s）；放宽到 90s 只避免负载误伤，断言语义不变。
+	deadline := time.Now().Add(90 * time.Second)
 	for {
 		cur := p7Run(fx.e, runID)
 		ps := cur.Packages["WP-1"]

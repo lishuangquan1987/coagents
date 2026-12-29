@@ -129,6 +129,22 @@ func TestCoMergeInFlightReviewOutboxScopesExcludedFromAutoMergeBarrier(t *testin
 	if dec := pm.admitPublishScope(reqOverlap); dec.Allowed {
 		t.Fatalf("in-flight review key overlapping current owns must be blocked: %+v", dec)
 	}
+	// 声明键并非该预留未释放键的子集（换成一个不重叠但不属于该 tombstone 的键）仍必须阻断。
+	reqNotOwnedKey := reqAll
+	reqNotOwnedKey.PeerInFlightReviewKeys = []string{DomainScopeRef(agent.DomainKey{Kind: "path", Identity: identity, Resource: ".coagents/outbox/reviewer.r8/review.json"})}
+	if dec := pm.admitPublishScope(reqNotOwnedKey); dec.Allowed {
+		t.Fatalf("in-flight review key not owned by the declared tombstone must be blocked: %+v", dec)
+	}
+	reqBadKey := reqAll
+	reqBadKey.PeerInFlightReviewKeys = []string{"not-a-domain-scope-ref"}
+	if dec := pm.admitPublishScope(reqBadKey); dec.Allowed {
+		t.Fatalf("unparseable in-flight review key must be blocked: %+v", dec)
+	}
+	reqKeysOnly := req
+	reqKeysOnly.PeerInFlightReviewKeys = keys
+	if dec := pm.admitPublishScope(reqKeysOnly); dec.Allowed {
+		t.Fatalf("in-flight review keys without intents must be blocked: %+v", dec)
+	}
 
 	// 负例：非纯只读审阅计划（带代码写键）、非 running、同包审阅都不得被当作可忽略的在飞审阅 outbox。
 	review.ActionPlan.WriteKeys.Keys = []agent.DomainKey{{Kind: "path", Identity: identity, Resource: "src/a.txt"}}
@@ -144,6 +160,60 @@ func TestCoMergeInFlightReviewOutboxScopesExcludedFromAutoMergeBarrier(t *testin
 	review.WorkPackageID = pkg.ID
 	if got, _ := e.coMergeInFlightReviewOutboxScopes(run, pkg, closedIntents); len(got) != 0 {
 		t.Fatalf("same-package review step must not be ignored: %v", got)
+	}
+	// 取消请求已发出（Cancelling）的在飞审阅不再是活动预留，自动合并不得忽略。
+	review.WorkPackageID = "WP-1"
+	if _, err := e.scopes.RequestCancel(reviewIntent); err != nil {
+		t.Fatalf("request cancel in-flight review scope: %v", err)
+	}
+	if got, _ := e.coMergeInFlightReviewOutboxScopes(run, pkg, closedIntents); len(got) != 0 {
+		t.Fatalf("cancelling review scope must not be ignored: %v", got)
+	}
+	// 带 Unknown 屏障的审阅（声明不完整）即使 running 且只持 outbox 写键，也不得被忽略或直接准入。
+	unknownReview := &Step{
+		StepSpec: StepSpec{
+			ID: "review-WP-3-v1-WP-3-sh1", RunID: runID, WorkPackageID: "WP-3", MemberID: "reviewer.r3", RoleID: "reviewer",
+			Cwd: wt1, Worktree: wt1, Kind: StepKindReview, ReadOnly: true, TargetReview: true,
+			ShardID: "WP-3-sh1", ReviewRound: 1, FrozenRulesDigest: "fr-inflight-review-unknown",
+			OutboxOwns: []string{"outbox/review.json"},
+			ActionPlan: agent.ActionPlan{MemberID: "reviewer.r3", WriteKeys: agent.DomainSet{Complete: false, UnknownCause: "unknown-review"}},
+		},
+		Status: StepRunning, WriteState: WriteUnknown,
+	}
+	run.Steps[unknownReview.ID] = unknownReview
+	run.StepOrder = append(run.StepOrder, unknownReview.ID)
+	if err := e.reserveScopeTombstone(run, unknownReview); err != nil {
+		t.Fatalf("reserve unknown review scope: %v", err)
+	}
+	unknownIntent := scopeIntentID(unknownReview)
+	uts, uok, uerr := e.scopes.Tombstone(unknownIntent)
+	if uerr != nil || !uok || !uts.UnknownWrite || uts.Phase != ScopePhaseReserved {
+		t.Fatalf("unknown review tombstone setup mismatch: ok=%v err=%v ts=%+v", uok, uerr, uts)
+	}
+	if got, _ := e.coMergeInFlightReviewOutboxScopes(run, pkg, closedIntents); len(got) != 0 {
+		t.Fatalf("unknown-barrier review scope must not be ignored: %v", got)
+	}
+	unknownKeyRef := DomainScopeRef(agent.DomainKey{Kind: "path", Identity: identity, Resource: ".coagents/outbox/reviewer.r3/review.json"})
+	reqUnknown := reqAll
+	reqUnknown.PeerInFlightReviewIntents = []string{unknownIntent}
+	reqUnknown.PeerInFlightReviewKeys = []string{unknownKeyRef}
+	if dec := pm.admitPublishScope(reqUnknown); dec.Allowed {
+		t.Fatalf("unknown-barrier review tombstone must not be admitted as in-flight exception: %+v", dec)
+	}
+	// 其它 run 的只读审阅 outbox 预留（即使同仓库、无 Unknown、键不重叠）同样不得被当前包借用。
+	otherReviewKey := agent.DomainKey{Kind: "path", Identity: identity, Resource: ".coagents/outbox/reviewer.r9/review.json"}
+	otherIntent := "scope-inflight-review-other-run"
+	if _, err := e.scopes.Reserve(ScopeIntent{
+		IntentID: otherIntent, Member: "reviewer.r9", RunID: "other-run", SessionID: run.SessionID,
+		RepoIdentity: identity, Revision: 1, WriteKeys: []agent.DomainKey{otherReviewKey},
+	}); err != nil {
+		t.Fatalf("reserve other-run review scope: %v", err)
+	}
+	reqOtherRun := reqAll
+	reqOtherRun.PeerInFlightReviewIntents = []string{otherIntent}
+	reqOtherRun.PeerInFlightReviewKeys = []string{DomainScopeRef(otherReviewKey)}
+	if dec := pm.admitPublishScope(reqOtherRun); dec.Allowed {
+		t.Fatalf("other-run review tombstone must not be admitted as current-run in-flight exception: %+v", dec)
 	}
 }
 
