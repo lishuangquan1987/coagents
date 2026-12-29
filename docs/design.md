@@ -1479,4 +1479,17 @@ runs/<run-id>/
 
 ---
 
+## 91. Round 78：自动合并 HEAD 校验诊断分流 + 45s 负载超时放宽 + Fix B 负例加固
+
+- **目标/结论**：继续 Round77 后的非阻断加固（闭合 review 的三项可选）：HEAD 校验失败原因分流、45s 测试 deadline 放宽、Fix B Unknown/Cancelling/错 run/缺失键负例。无新真实 E2E、未重试 Claude；产品安全校验不放宽（仍 fail-closed），整体目标未完成。
+- **HEAD 诊断分流**：`publication.go`（+6/-2）在 `cmdSubmitReviewGated` Approved 分支分开处理 `gitRevParse` 错误与真实漂移：读取失败返回“审阅收齐期间读取写者候选 HEAD 失败，拒绝自动通过（期望 <cand>）: <err>”；读取成功且不匹配才返回“HEAD 已漂移，拒绝自动通过（期望/实际 SHA）”。Round77 综合定向首跑 50.53s 超时日志只见“漂移”而 `herr` 被吞，无法区分上下文取消/并发 git 噪声与真实漂移；现可区分，真实漂移仍拒绝。根因仍未证实，只改善可观测性。
+- **45s→90s**：`p7_plan_dispatch_test.go`（+2/-1）仅把 `TestP7PlanDispatchReviewAllBlockerTriggersReworkAndReevaluatesShards` 的 deadline 45s 放宽至 90s（正常 10–16s，负载下曾 50.53s），断言不变；本轮定向 10.24s PASS。
+- **Fix B 负例**：`in_flight_review_scope_test.go`（+70/-0，同一 top 测试内新增断言）：outbox 允许键不属于声明 tombstone 未释放键、不可解析键、仅 keys（不成对）、Cancelling 审阅、UnknownWrite 的不完整声明 running 审阅、其它 run 的同仓库只读审阅预留均被 helper 忽略/直接准入拒绝；正向例外、tombstone 活动未释放、已闭合 peer/重叠键原断言保持；Fix B 生产逻辑未改。
+- **验证/统计**：code/test **3 files +78/-3**（publication.go +6/-2、p7_plan_dispatch_test.go +2/-1、in_flight_review_scope_test.go +70/-0）；docs **4 files +32/-2**；总 **7 files +110/-5**。`round78-focused-tests.log`：6 top PASS/0 FAIL、3 sub PASS/0 FAIL、ok 52.278s、exit0；`go vet ./internal/engine`/`go build ./...` exit0（`round78-vet.log`/`round78-build.log`）；3 文件 `gofmt -l` 空、`git diff --check HEAD` exit0；未跑全量 engine/workbench。
+- **残余**：Claude 外部 402 仍在（本轮未重试，完整 Claude coder+双 reviewer completed 未达）；m1.real-entry/window/install 仍 BLOCKED、M3 真窗未跑；codex/reasonix 无真实可用证书；Fix B 仅自动合并例外、手动合并仍保守；launch 预置不兼容精确单测、manual resume 集成留后续；HEAD 诊断不保证消除慢测超时。
+- **证据**：`round78-diagnostics-hardening`：加 summary 当前 **4=4 logs+0 非logs**；两笔提交/推送后 +6 txt → **最终 10=4 logs+6 非logs**（logs：focused-tests/vet/build/summary；非logs：commit-1/2 staged-stat/output、final-git-log、push-status）；无本轮 harness/TEMP；旧证据未动。行数 H2056/D1495/M160/m1 57。
+- **终核**：task-202 独立只读审核**通过（0C/0I）**。核实：`publication.go` herr 保留原文与真实漂移分支分开、都在 Approved 放行前拒绝，无放宽；deadline 仅 45→90s、断言不变，独立 10.65s；Fix B 新负例实际命中各自防线（Cancelling 仅 phase 可排除，outbox 键不隶属可抓 allowlist 变异），无并发不稳定、原断言保留；独立 focused 6 top/3 sub PASS/55.102s（证据 52.278s 一致），gofmt/vet/build/diffcheck 一致。统计/行数/证据一致（code/test 3 +78/-3、docs 4 +32/-2、总 7 +110/-5；H2056/D1495/M160/m1 57；当前 4=4+0→计划 10=4+6），无旧数/旧占位/过度宣称，旧 Round77 未动，4 文件 secret 0 命中。可选留 Round79：新错误文案直接断言、负例断言 `dec.Reasons` 目标短语增强变异隔离、测试循环检测 NeedsHuman 早退、launch 预置不兼容精确单测、manual resume 集成、更多真实 E2E。审核未改仓库/提交/回填。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
