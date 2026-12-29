@@ -20,6 +20,12 @@ import (
 // ErrSandboxUnsupported 表示角色要求的沙箱策略无法映射到已协商的 ACP 入口沙箱能力。
 var ErrSandboxUnsupported = errors.New("acp: sandbox policy cannot be enforced by entry")
 
+// ErrApprovalUnsupported 表示受限沙箱与交互审批不能安全组合：ACP 的
+// session/request_permission 批准由入口按自身语义执行，无法把批准后的工具调用约束在
+// 冻结沙箱或 WritableRoots 内（实测 Codex 批准后可在 read-only/工作区根之外写文件）。
+// 因此 read-only/workspace-write 下 effective approval=ask 时在启动会话前拒绝。
+var ErrApprovalUnsupported = errors.New("acp: interactive approval cannot be bounded to the frozen sandbox")
+
 // Config 配置共享 ACP Driver。
 type Config struct {
 	Command          []string
@@ -496,6 +502,12 @@ func effectiveSandboxPolicy(reqSandbox, roleSandbox agent.SandboxPolicy) agent.S
 	return roleSandbox
 }
 
+// sandboxRestricted 表示入口必须把角色冻结在可强制边界内的沙箱策略；unrestricted/空值不要求
+// 沙箱约束，因此不在此列。
+func sandboxRestricted(p agent.SandboxPolicy) bool {
+	return p == agent.SandboxPolicy("read-only") || p == agent.SandboxPolicy("workspace-write")
+}
+
 // narrowRootsToCwd 将宿主写根限制在本轮 cwd 内，绝不扩大原有 HostPolicy.WritableRoots。
 func narrowRootsToCwd(roots []string, cwdAbs string) []string {
 	if len(roots) == 0 {
@@ -524,7 +536,8 @@ func narrowRootsToCwd(roots []string, cwdAbs string) []string {
 
 // Run 执行一轮 ACP 会话：
 //   - 沙箱：req.Sandbox（空则 req.Role.Sandbox）非空且入口未声明强制沙箱能力时，按 §7.2 在启动前拒绝（ErrSandboxUnsupported）。
-//   - 审批：req.Approval > req.Role.Approval > Config.ApprovalPolicy；每轮构造专属 Host 实例，互不污染。
+//   - 审批：req.Approval > req.Role.Approval > Config.ApprovalPolicy（缺省按 ask）；每轮构造专属 Host 实例，互不污染。
+//     受限沙箱（read-only/workspace-write）下不安全的交互审批组合（effective approval=ask）在启动会话前按 ErrApprovalUnsupported 拒绝。
 //   - 新会话：initialize -> session/new -> session/prompt；续跑：校验绑定 cwd 一致且 Caps.Resume 后 session/load 或 session/resume。
 func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Event) (res agent.Result, err error) {
 	// 同实例串行 Run，同时保证 Cancel 只作用于当前 active runSession。
@@ -595,6 +608,19 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		// 纵深防御：即便未来协商到沙箱能力，也只读角色在宿主侧同样关闭写文件与终端。
 		runPolicy.WriteFiles = false
 		runPolicy.Terminal = false
+	}
+	// 受限沙箱不能与交互审批安全组合：ACP 审批的实际工具执行不受沙箱/写根约束（实测批准后在
+	// read-only 可写文件、在 workspace-write 可写到 WritableRoots 之外）。在启动子进程/发任何
+	// wire 请求前拒绝，不能把“用户批准”当成越出冻结沙箱的许可。
+	if sandboxRestricted(effSandbox) && effApproval == "ask" {
+		err := fmt.Errorf("%w: sandbox %q cannot be combined with approval=ask; ACP permission approval is not bounded to the frozen sandbox or writable roots", ErrApprovalUnsupported, effSandbox)
+		res.Err = err
+		return res, err
+	}
+	if sandboxRestricted(effSandbox) {
+		// 纵深防御：受限沙箱下不广告/不接受 request_permission 批准通道；即使未来有人绕过上面的
+		// 组合检查，Approver 也只能拒绝或取消，绝不会把 allow_once 当作越出冻结沙箱的许可。
+		runPolicy.RequestPermission = false
 	}
 
 	// 续跑前置校验：在启动子进程/发送任何 wire 请求之前拒绝跨 cwd 或未知绑定。
