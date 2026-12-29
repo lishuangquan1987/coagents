@@ -189,8 +189,15 @@ type PublicationRequest struct {
 	// 直到各自包合并落盘才释放。
 	PeerAutoClosedWriteIntents []string
 	PeerAutoClosedWriteKeys    []string
-	ManualEvidence             *ManualReviewEvidence
-	ExpectedMissionHead        string // 可选：期望的合并前 mission HEAD（用于钉住基点）
+	// PeerInFlightReviewIntents/PeerInFlightReviewKeys 列出同 run 其它包的自动只读审阅步骤在飞时持有的
+	// outbox 写预留（Engine 已核验步骤 Kind=Review、ReadOnly、仅 outbox 白名单写键、状态 Running、无 Unknown/
+	// 取消/失败，且这些键与当前包 owns/ClosedWriteKeys 不相交）。只读审阅只能写自己的 outbox，不是候选
+	// 代码写者；它们与 PeerAutoClosedWrite* 一样只用于发布写域屏障/未决汇总的忽略，不并入当前包闭合集合，
+	// 不授权 owns 覆盖，也不释放或转移任何 tombstone。直接调用 PublicationManager 时由调用方自证。
+	PeerInFlightReviewIntents []string
+	PeerInFlightReviewKeys    []string
+	ManualEvidence            *ManualReviewEvidence
+	ExpectedMissionHead       string // 可选：期望的合并前 mission HEAD（用于钉住基点）
 	// Actor/Reason 可选：人工合并命令的本地审计算子标签与用户理由（由 Engine 从 Command/Payload 填入并写入
 	// merge 审计事件；自动路径为空，不写入事件以免改变既有自动事件字段）。
 	Actor  string
@@ -383,7 +390,7 @@ func ownDomainKeys(repo string, owns []string) []DomainKey {
 // 写键与本包 owns/ClosedWriteKeys 不相交时，用于忽略 forbidden/other-reserved 扫描中的这些 peer 预留；
 // 不把它们当成当前包 own 可覆盖的闭合写者，也不在本包合并后释放。
 func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDecision {
-	if len(req.ClosedWriteIntents) == 0 && len(req.PeerAutoClosedWriteIntents) == 0 {
+	if len(req.ClosedWriteIntents) == 0 && len(req.PeerAutoClosedWriteIntents) == 0 && len(req.PeerInFlightReviewIntents) == 0 {
 		return m.scope.Admit(ScopeRequest{
 			Kind: "publish", RunID: m.runID, Member: "publication",
 			Write:  DomainSet{Complete: true, Keys: ownDomainKeys(m.repo, req.Owns)},
@@ -467,6 +474,52 @@ func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDeci
 			peerClosed[id] = true
 		}
 	}
+	peerReviewClosed := map[string]bool{}
+	if len(req.PeerInFlightReviewKeys) > 0 || len(req.PeerInFlightReviewIntents) > 0 {
+		if len(req.PeerInFlightReviewKeys) == 0 || len(req.PeerInFlightReviewIntents) == 0 {
+			return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它包在飞只读审阅 outbox 允许键/预留未成对声明"}}
+		}
+		inFlightKeys := make(map[string]bool, len(req.PeerInFlightReviewKeys))
+		currentKeys := append([]agent.DomainKey(nil), ownKeys...)
+		for _, ref := range req.ClosedWriteKeys {
+			k, ok := parseDomainScopeRef(ref)
+			if !ok {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"本包 ClosedWriteKeys 无法解析，不能证明与在飞只读审阅 outbox 写键不相交: " + ref}}
+			}
+			currentKeys = append(currentKeys, k)
+		}
+		for _, ref := range req.PeerInFlightReviewKeys {
+			k, ok := parseDomainScopeRef(ref)
+			if !ok || k.Kind != "path" || NormalizeScopePath(k.Resource) == "" || peerPathKeyConflictsCurrent(currentKeys, k) {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它包在飞只读审阅 outbox 写键与当前包重叠或不可判定: " + ref}}
+			}
+			inFlightKeys[ref] = true
+		}
+		for _, id := range req.PeerInFlightReviewIntents {
+			ts, ok, err := m.scope.Tombstone(id)
+			if err != nil {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取同 run 其它包在飞只读审阅 outbox 预留失败: " + err.Error()}}
+			}
+			if !ok {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"声明的同 run 其它包在飞只读审阅 outbox 预留不存在: " + id}}
+			}
+			if ts.RunID != "" && ts.RunID != req.RunID {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"同 run 其它包在飞只读审阅 outbox 预留不属于当前 run: " + id}}
+			}
+			if ts.Phase != ScopePhaseReserved && ts.Phase != ScopePhaseRunning {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"在飞只读审阅 outbox 预留处于非活动状态: " + id}}
+			}
+			if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+				return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"在飞只读审阅 outbox 预留带 Unknown 屏障: " + id}}
+			}
+			for _, k := range unreleasedWriteKeys(ts) {
+				if !inFlightKeys[DomainScopeRef(k)] {
+					return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"在飞只读审阅 outbox 写键未列入已验证允许集合: " + DomainScopeRef(k)}}
+				}
+			}
+			peerReviewClosed[id] = true
+		}
+	}
 	tombstones, err := m.scope.Store().LoadTombstones()
 	if err != nil {
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"读取持久化 tombstone 失败: " + err.Error()}}
@@ -489,7 +542,7 @@ func (m *PublicationManager) admitPublishScope(req PublicationRequest) ScopeDeci
 		if len(unreleasedWriteKeys(ts)) == 0 {
 			continue
 		}
-		if closed[ts.IntentID] || peerClosed[ts.IntentID] {
+		if closed[ts.IntentID] || peerClosed[ts.IntentID] || peerReviewClosed[ts.IntentID] {
 			continue
 		}
 		return ScopeDecision{Allowed: false, Status: ScopeBlocked, Reasons: []string{"存在其它未闭合写域预留: " + ts.IntentID}}
@@ -1736,6 +1789,7 @@ func (e *Engine) prepareAutoMergeRequest(ctx context.Context, st *RunState, pkg 
 	}
 	_, closedIntents, closedKeys := e.packageClosableWriterSteps(st, pkg)
 	peerClosedIntents, peerClosedKeys := e.coMergeClosedAutoScopeIntents(st, pkg, closedIntents)
+	inFlightReviewIntents, inFlightReviewKeys := e.coMergeInFlightReviewOutboxScopes(st, pkg, closedIntents)
 	req := PublicationRequest{
 		RunID: st.ID, PackageID: pkg.ID,
 		CandidateSHA: head, ApprovedSHA: approved,
@@ -1751,8 +1805,11 @@ func (e *Engine) prepareAutoMergeRequest(ctx context.Context, st *RunState, pkg 
 		ClosedWriteKeys:            closedKeys,
 		PeerAutoClosedWriteIntents: peerClosedIntents,
 		PeerAutoClosedWriteKeys:    peerClosedKeys,
+		PeerInFlightReviewIntents:  inFlightReviewIntents,
+		PeerInFlightReviewKeys:     inFlightReviewKeys,
 	}
 	closedForUnresolved := append(append([]string(nil), closedIntents...), peerClosedIntents...)
+	closedForUnresolved = append(closedForUnresolved, inFlightReviewIntents...)
 	req.UnresolvedScopes, req.StopFacts = e.collectUnresolvedAutoScopes(st, sess, closedForUnresolved)
 	return req, ""
 }
@@ -1908,6 +1965,132 @@ func (e *Engine) coMergeClosedAutoScopeIntents(st *RunState, pkg *PackageState, 
 	sort.Strings(peerIntents)
 	sort.Strings(peerKeys)
 	return peerIntents, peerKeys
+}
+
+// coMergeInFlightReviewOutboxScopes 为当前 AutoReview 包的自动合并计算“可忽略的同 run 其它包在飞只读审阅
+// outbox 写预留”。只读审阅步骤在写 review.json 期间持有 outbox 键的 Reserved/Running tombstone；它绝不
+// 能写候选代码（ActionPlan 空写、ReadOnly、白名单仅 outbox），但若另一包先收齐分片触发自动合并时它仍
+// 在飞，保守的“存在其它未闭合写域”屏障会把可合并的包误标 needs-human。仅当以下全部成立才纳入忽略：
+//   - 同 run、非当前包、步骤 Kind=Review/ReadOnly/Status=Running/未取消，且其 ScopeIntentID 即该 tombstone；
+//   - tombstone 处于 Reserved/Running，非 Cancelling/Abandoned/Settled，无 Unknown 写/副作用屏障；
+//   - 步骤 ActionPlan 无任何代码写键（Complete=true 且 Keys 为空），所有 tombstone 写键都在该步骤 outbox
+//     白名单键内，且未释放写键非空；
+//   - 这些 outbox 键与当前包 owns/当前闭包允许键全部可解析为 path 且路径不重叠（保守忽略 identity）。
+//
+// 任一不可判定/不满足即不纳入；这些预留继续按未决阻断，不被释放或转移。
+func (e *Engine) coMergeInFlightReviewOutboxScopes(st *RunState, pkg *PackageState, closedIntents []string) (reviewIntents, reviewKeys []string) {
+	if st == nil || pkg == nil || !pkg.AutoReview || e.scopes == nil {
+		return nil, nil
+	}
+	_, _, currentAllowed := e.packageClosableWriterSteps(st, pkg)
+	current := make([]agent.DomainKey, 0, len(pkg.Owns)+len(currentAllowed))
+	for _, own := range pkg.Owns {
+		norm := NormalizeScopePath(own)
+		if norm == "" {
+			return nil, nil
+		}
+		current = append(current, agent.DomainKey{Kind: "path", Identity: canonicalRepoIdentity(st), Resource: norm})
+	}
+	for _, ref := range currentAllowed {
+		k, ok := parseDomainScopeRef(ref)
+		if !ok || k.Kind != "path" {
+			return nil, nil
+		}
+		current = append(current, k)
+	}
+	if len(current) == 0 {
+		return nil, nil
+	}
+	closed := make(map[string]bool, len(closedIntents))
+	for _, id := range closedIntents {
+		closed[id] = true
+	}
+	runningReviews := make(map[string]*Step)
+	for _, id := range st.StepOrder {
+		s := st.Steps[id]
+		if s == nil || s.Kind != StepKindReview || !s.ReadOnly || s.Status != StepRunning || s.CancelRequested {
+			continue
+		}
+		if s.WorkPackageID == "" || s.WorkPackageID == pkg.ID {
+			continue
+		}
+		runningReviews[scopeIntentID(s)] = s
+	}
+	if len(runningReviews) == 0 {
+		return nil, nil
+	}
+	tsList, err := e.scopes.Store().LoadTombstones()
+	if err != nil {
+		return nil, nil
+	}
+	seenIntent := map[string]bool{}
+	seenKey := map[string]bool{}
+	for _, ts := range tsList {
+		s := runningReviews[ts.IntentID]
+		if s == nil || closed[ts.IntentID] || (ts.RunID != "" && ts.RunID != st.ID) {
+			continue
+		}
+		if ts.Phase != ScopePhaseReserved && ts.Phase != ScopePhaseRunning {
+			continue
+		}
+		if ts.UnknownWrite || len(ts.UnknownKinds) > 0 || len(ts.UnknownScopes) > 0 {
+			continue
+		}
+		if ts.Member != "" && ts.Member != string(s.MemberID) {
+			continue
+		}
+		if !s.ActionPlan.WriteKeys.Complete || len(s.ActionPlan.WriteKeys.Keys) != 0 {
+			continue
+		}
+		outbox := outboxDomainKeys(st, s)
+		unreleased := unreleasedWriteKeys(ts)
+		if len(outbox) == 0 || len(unreleased) == 0 {
+			continue
+		}
+		ok := true
+		for _, k := range ts.WriteKeys {
+			if !outboxKeyMatches(outbox, k) {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		for _, k := range unreleased {
+			if !outboxKeyMatches(outbox, k) || peerPathKeyConflictsCurrent(current, k) {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		for _, k := range outbox {
+			if peerPathKeyConflictsCurrent(current, k) {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		if !seenIntent[ts.IntentID] {
+			seenIntent[ts.IntentID] = true
+			reviewIntents = append(reviewIntents, ts.IntentID)
+		}
+		for _, k := range unreleased {
+			ref := DomainScopeRef(k)
+			if ref == "" || seenKey[ref] {
+				continue
+			}
+			seenKey[ref] = true
+			reviewKeys = append(reviewKeys, ref)
+		}
+	}
+	sort.Strings(reviewIntents)
+	sort.Strings(reviewKeys)
+	return reviewIntents, reviewKeys
 }
 
 // coMergePeerAllowedScopesDisjoint 严格证明 other AutoReview 包的 allowed 写键与当前包 owns/当前闭包 allowed

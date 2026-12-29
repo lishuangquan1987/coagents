@@ -35,6 +35,41 @@ type autoReviewMeta struct {
 	Toolchain  string   `json:"toolchain"`
 }
 
+// reviewSessionRecordedWorktree 返回 reviewer 成员当前后端会话最近一次**实际完成步骤**（Status=StepDone）
+// 所绑定的 worktree。只认 Done 步骤的 ResultSessionID：失败/取消步骤即使回传了请求所用的 SessionID
+// （DSH 失败回执会带回已被其他 worktree 记录的旧 session），其工作树只是尝试/请求位置，不能当成该
+// 会话的真实记录位；queued 请求里的 BackendSessionID 同样不算。找不到 Done 记录返回空。
+func reviewSessionRecordedWorktree(st *RunState, member agent.MemberID, sessionID, excludeStepID string) string {
+	if st == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	for i := len(st.StepOrder) - 1; i >= 0; i-- {
+		s := st.Steps[st.StepOrder[i]]
+		if s == nil || s.ID == excludeStepID || s.MemberID != member || s.Status != StepDone {
+			continue
+		}
+		if s.ResultSessionID == sessionID {
+			return firstNonEmpty(s.Worktree, s.Cwd)
+		}
+	}
+	return ""
+}
+
+// reviewSessionReusableForWorktree 判断审阅步骤是否可继承成员当前的后端会话。DSH 只读 outbox 根模式把
+// 进程 cwd 设为 <worktree>/.coagents/outbox/<member> 并绑定会话；同一 reviewer 成员跨不同包的 coder worktree
+// 审阅时续用旧会话会被拒绝（session was recorded in <old worktree outbox>, not <new>）。只有找不到会话的
+// 真实使用记录（例如会话由冻结绑定预置、尚未跑过步骤）或记录的 worktree 与本次一致（同包 re-review）才可复用。
+func reviewSessionReusableForWorktree(st *RunState, member agent.MemberID, sessionID, worktree, excludeStepID string) bool {
+	if strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	used := reviewSessionRecordedWorktree(st, member, sessionID, excludeStepID)
+	if used == "" || strings.TrimSpace(worktree) == "" {
+		return true
+	}
+	return sameDirPath(used, worktree)
+}
+
 // dispatchAutoReviews 在写者步骤把包转入 AwaitingReview 之后、persistRun 之前调用（finishStep default / rework
 // Done 分支）。仅 AutoReview 包参与；只对真实写入已证实的写者步骤派发只读审阅 step。WriteNone/Unknown 或无效
 // 分片/审阅成员一律 fail-closed needs-human（不审未证实候选、不部分派、不假通过）。同一 CodeVersion 任一 review
@@ -151,13 +186,18 @@ func (e *Engine) dispatchAutoReviews(st *RunState, pkg *PackageState, writer *St
 	lastReviewStep := ""
 	for _, pr := range prepared {
 		mb := pr.mb
+		// 跨包的 reviewer 成员不能把上一包 worktree 的会话带到本包；不兼容时新开后端会话。
+		backendSession := mb.BackendSessionID
+		if backendSession != "" && !reviewSessionReusableForWorktree(st, pr.shard.Member, backendSession, wt, "") {
+			backendSession = ""
+		}
 		spec := StepSpec{
 			ID: pr.stepID, RunID: st.ID, SessionID: st.SessionID,
 			MemberID: pr.shard.Member, RoleID: roleIDForMember(sess, pr.shard.Member),
 			Cwd: wt, Worktree: wt, WorkPackageID: pkg.ID, Round: pkg.CodeVersion,
 			AgentID: mb.AgentID, Driver: mb.Driver, Entry: mb.Entry, EntryVersion: mb.EntryVersion,
-			BackendSessionID: mb.BackendSessionID,
-			Prompt:           pr.prompt, Kind: StepKindReview, Origin: originForSession(mb.BackendSessionID),
+			BackendSessionID: backendSession,
+			Prompt:           pr.prompt, Kind: StepKindReview, Origin: originForSession(backendSession),
 			ActionPlan: agent.ActionPlan{
 				ID: "ap-" + pr.stepID, MemberID: string(pr.shard.Member),
 				WriteKeys: agent.DomainSet{Complete: true},

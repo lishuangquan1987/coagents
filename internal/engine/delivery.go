@@ -202,11 +202,27 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	// 检查当前工作树 outbox 下是否有其它成员目录（用于拒绝跨成员目录/错误 worktree 写入）
 	foreignBefore, _ := snapshotForeignOutboxes(workDir, step.MemberID)
 
-	// 冻结步骤绑定到成员当前后端会话（冷启动新建会话绝不回填旧 BackendSessionID）
-	if step.BackendSessionID == "" && !step.ColdStarted && step.Kind != StepKindColdStart {
-		if mb, ok := sess.Bindings[string(step.MemberID)]; ok {
-			step.BackendSessionID = mb.BackendSessionID
-			step.Origin = originForSession(step.BackendSessionID)
+	// 冻结步骤绑定到成员当前后端会话（冷启动新建会话绝不回填旧 BackendSessionID）。
+	// 审阅步骤无论会话来自预置/持久 queued 重放还是成员当前绑定，都在 launch 前按本步 worktree 再核验：
+	// 审阅成员跨工作包工作时，前一次审阅会话可能创建/记录在另一个 coder worktree（DSH 只读 outbox 根
+	// = <worktree>/.coagents/outbox/<member> 被记录为会话 cwd）。跨 worktree 续跑会被 DSH 拒绝
+	// （session recorded in ... not ...），不能把它当作本 worktree 会话；此步新开后端会话。
+	if !step.ColdStarted && step.Kind != StepKindColdStart {
+		reviewWt := firstNonEmpty(step.Worktree, step.Cwd)
+		if step.Kind == StepKindReview && step.BackendSessionID != "" &&
+			!reviewSessionReusableForWorktree(st, step.MemberID, step.BackendSessionID, reviewWt, step.ID) {
+			step.BackendSessionID = ""
+			step.Origin = originForSession("")
+		}
+		if step.BackendSessionID == "" {
+			if mb, ok := sess.Bindings[string(step.MemberID)]; ok {
+				step.BackendSessionID = mb.BackendSessionID
+				if step.Kind == StepKindReview && step.BackendSessionID != "" &&
+					!reviewSessionReusableForWorktree(st, step.MemberID, step.BackendSessionID, reviewWt, step.ID) {
+					step.BackendSessionID = ""
+				}
+				step.Origin = originForSession(step.BackendSessionID)
+			}
 		}
 	}
 	if step.FrozenRulesDigest == "" {
