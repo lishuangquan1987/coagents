@@ -1328,4 +1328,17 @@ runs/<run-id>/
 
 ---
 
+## 80. Round 67：有界审批切口研究（Codex permission 形态）+ Handshake IntermediateAsk 对齐 + auto-review 不可映射回归锁定（仍未产证书）
+
+- **研究结论**：代码/CLI help 与 app-server schema 只读检查表明：workspace-write 仍 on-request；`agent` auto-review 已在 Round66 负结果中越出 WritableRoots；`agent-full-access`/danger-full-access 无受限边界；CODEX_CONFIG/permission-profile 面无可验证的安全无审批 workspace-write 配置，本轮不实现。无安全捷径。
+- **permission 形态探针（临时实验）**：临时绕过已推送的 ask guard/RequestPermission 关闭以观察请求形态，随后立即还原（最终代码无 bypass）。真实 Codex workspace-write：`Read file '<abs path>'` 的 Approval.Action=`execute`；`Edit files` 的 Action=`edit`（Approval 无路径/rawInput）；工具调用还含 `node_repl: js`；最终 existing.txt=EDITED。`Agent.Approval` 元数据无法安全界定仅工作区内编辑；有界审批需协议/经核验路径范围扩展，本轮不实现。日志 `round67-codex-edit-approval-shape.log`、源 `round67-edit-approval-shape-source.txt`、说明 `round67-edit-approval-shape-note.txt`。
+- **Handshake 对齐**：`internal/agent/acp` `Handshake` 复制 cfg.HostPolicy 并强制 `RequestPermission=false` 传给 startSession/initialize，因此即使配置 RequestPermission=true，`Caps.IntermediateAsk` 亦 false，与 Run 全路径拒 ask/强制关闭 permission 通道一致；fs/terminal 声明仍按配置。`TestACPDeclaredHostCapabilityAndApprovalBinding` 相应改为断言 Handshake 不广告 IntermediateAsk。
+- **负结果回归锁定**：新 `TestSandboxModeIDNeverSelectsAutoReviewMode`：RO→read-only、WW→workspace-write、full→agent-full-access，均不得映射 `agent`；会话仅含 `{read-only, agent, agent-full-access}` 而无精确 workspace-write 时 `availableSandboxMode(workspace-write)` 必须 false，绝不回落 auto-review。
+- **验证/统计**：code/test **3 files +32/-4**（agent.go +6/-2、acp_test.go +4/-2、approval_sandbox_test.go +22）；docs **4 files +34/-2**；总 **7 files +66/-6**。全量 acp/driverboot/ui/calibrate **309 top/540 sub PASS，0 FAIL**（acp 20.804s、driverboot 7.676s、ui 28.008s、calibrate 6.528s）；vet/build/gofmt/diffcheck exit0；未跑全量 engine/workbench。Run 的 fail-closed 行为未变，Round66 真实 11 场景证据仍适用（本轮未重跑真实模型；只新增 edit-shape 研究探针）。详见 HANDOFF §15.61、m3 Round67、m1 当前状态。
+- **边界**：未产 ACP real-entry 证书、calibrate 仍 protocol-only；ACP 仍 pending-driver、未进 Engine/UI；m1.real-entry/window/install BLOCKED。有界审批/安全无审批 workspace-write + HostPolicy 生产接线仍未实现；Round67 仅研究、能力对齐、负结果锁定。下一候选：协议/审批元数据扩展（带经核验路径范围）或 OS/厂商层限制已批准工具执行，再推进 HostPolicy 接线与 ACP real-entry 校准。
+- **证据/计数**：主目录 `round67-acp-approval-research-caps` 终核时 **7 文件 = 5 logs + 2 非 logs**；提交/推送后增 6 `.txt` → 预期 **13 文件 = 5 logs + 8 非 logs**；`cmd/round67probe` 已删。
+- **终核**：task-181 独立审核**不通过（0C/2I，均文档）**：I-1 H §15.61 统计占位未填；I-2 把会写临时文件的 permission 形态探针称“只读实验”。均修：填 docs 4 +34/-2/总 7 files +66/-6；改“仅用于观察请求形态的临时研究探针（只在临时目录写入，随后立即还原）”。task-182 极小复核**通过（0C/0I）**：代码/Handshake 对齐/回归测试/研究证据/无 bypass 残留均核真；计数 7 files +66/-6（code/test 3 +32/-4、docs 4 +34/-2）、H=1905/D=1344/M=127/m1=41、占位 0、证据终核 7=5 logs+2 非 logs（提交/推送后 13=5 logs+8 非 logs）全部核真；非阻断：CLI help/schema 输出未归档（负向研究可接受）。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
