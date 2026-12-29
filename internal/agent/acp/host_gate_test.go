@@ -282,7 +282,8 @@ func TestDriverRunReportsScopeBlockedOnHostDenial(t *testing.T) {
 	// 这里要验证的是「宿主动作被准入门拒绝」的驱动级上报路径。
 	req := agent.Request{
 		Cwd: root, Prompt: "try blocked write", MemberID: "coder.c1",
-		Gate: gate, RunID: "run-1", IntentID: "scope-step-1",
+		Approval: agent.ApprovalPolicy("never"),
+		Gate:     gate, RunID: "run-1", IntentID: "scope-step-1",
 	}
 	res, err := d.Run(context.Background(), req, evCh)
 	close(evCh)
@@ -337,7 +338,8 @@ func TestDriverRunCarriesRepoIdentityIntoHostToolGateRequests(t *testing.T) {
 	evCh := make(chan agent.Event, 8)
 	req := agent.Request{
 		Cwd: root, Prompt: "identity probe", MemberID: "coder.c1",
-		Gate: gate, RunID: "run-1", IntentID: wantIntent, RepoIdentity: wantRepo,
+		Approval: agent.ApprovalPolicy("never"),
+		Gate:     gate, RunID: "run-1", IntentID: wantIntent, RepoIdentity: wantRepo,
 	}
 	res, err := d.Run(context.Background(), req, evCh)
 	close(evCh)

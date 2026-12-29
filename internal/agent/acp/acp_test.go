@@ -817,7 +817,8 @@ func TestACPUnsupportedCapabilityNotGuessed(t *testing.T) {
 	ev := make(chan agent.Event, 64)
 	res, err := d.Run(context.Background(), agent.Request{
 		Cwd: tmp, Prompt: "say hello",
-		Schema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+		Approval: agent.ApprovalPolicy("never"),
+		Schema:   json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
 	}, ev)
 	if err != nil {
 		t.Fatalf("Run failed on minimal capabilities: %v (res=%+v)", err, res)
@@ -883,6 +884,7 @@ func TestACPResumeRejectsMismatchedCwd(t *testing.T) {
 
 		res, err := d.Run(context.Background(), agent.Request{
 			SessionID: "sess-bound", Cwd: cwdB, Prompt: "wrong place",
+			Approval: agent.ApprovalPolicy("never"),
 		}, nil)
 		if err == nil && res.Err == nil {
 			t.Fatalf("cross-cwd resume must fail, got res=%+v err=%v", res, err)
@@ -917,6 +919,7 @@ func TestACPResumeRejectsMismatchedCwd(t *testing.T) {
 		ev := make(chan agent.Event, 64)
 		res, err := d.Run(context.Background(), agent.Request{
 			SessionID: "sess-bound", Cwd: equiv, Prompt: "continue",
+			Approval: agent.ApprovalPolicy("never"),
 		}, ev)
 		if err != nil {
 			t.Fatalf("same-cwd resume failed: %v (res=%+v)", err, res)
@@ -979,6 +982,7 @@ func TestACPResumeExcludesLoadedHistoryFromFinal(t *testing.T) {
 	ev := make(chan agent.Event, 64)
 	res, err := d.Run(context.Background(), agent.Request{
 		SessionID: "sess-bound", Cwd: tmp, Prompt: "continue",
+		Approval: agent.ApprovalPolicy("never"),
 	}, ev)
 	if err != nil {
 		t.Fatalf("resume with replay failed: %v (res=%+v)", err, res)
@@ -1048,11 +1052,13 @@ func TestACPDeclaredHostCapabilityAndApprovalBinding(t *testing.T) {
 		t.Fatalf("RequestPermission=true should enable IntermediateAsk, got %+v", caps)
 	}
 
-	_, err = d.Run(context.Background(), agent.Request{
-		Cwd: tmp, Prompt: "use host fs and permission", Approval: agent.ApprovalPolicy("ask"),
+	// Run 不再接受 approval=ask（全部沙箱/ModeSandbox 组合均 fail-closed）；这里用显式 never
+	// 验证宿主 fs 能力仍按 HostPolicy 工作，同时 Run 把 request-permission 通道关闭，permission 只能拒绝。
+	res, err := d.Run(context.Background(), agent.Request{
+		Cwd: tmp, Prompt: "use host fs and permission", Approval: agent.ApprovalPolicy("never"),
 	}, nil)
-	if err != nil {
-		t.Fatalf("Run host-bridge failed: %v", err)
+	if err != nil || res.Err != nil {
+		t.Fatalf("Run host-bridge with explicit never failed: err=%v res=%+v", err, res)
 	}
 
 	recs := readLogRecords(t, logPath)
@@ -1112,15 +1118,30 @@ func TestACPDeclaredHostCapabilityAndApprovalBinding(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(tmp, "written-by-agent.txt")); err != nil || string(b) != "from-agent" {
 		t.Fatalf("written file content mismatch: %q err=%v", b, err)
 	}
+	if len(permOutcomes) != 2 {
+		t.Fatalf("expected two permission results under never, got %v", permOutcomes)
+	}
 	for _, p := range permOutcomes {
-		if !strings.Contains(p, "allow-1") {
-			t.Fatalf("user approved answer=true should select allow_once option, got %s", p)
+		if strings.Contains(p, "allow-") || !strings.Contains(p, "reject-1") {
+			t.Fatalf("Run with never approval and disabled permission channel must reject, got %s", p)
 		}
+	}
+
+	// approval=ask 在 Run 开始前 fail-closed：不得再发 session/new/host/permission 帧或调用回调。
+	before := len(readLogRecords(t, logPath))
+	askRes, askErr := d.Run(context.Background(), agent.Request{
+		Cwd: tmp, Prompt: "ask must be refused", Approval: agent.ApprovalPolicy("ask"),
+	}, nil)
+	if !errors.Is(askErr, ErrApprovalUnsupported) || askRes.Err == nil || !errors.Is(askRes.Err, ErrApprovalUnsupported) {
+		t.Fatalf("Run with approval=ask must be refused before session: err=%v res=%+v", askErr, askRes)
+	}
+	if after := len(readLogRecords(t, logPath)); after != before {
+		t.Fatalf("refused ask Run wrote %d new log records", after-before)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(approvalIDs) != 2 || approvalIDs[0] == approvalIDs[1] {
-		t.Fatalf("ApprovalID must be non-empty and bound to distinct params, got %v", approvalIDs)
+	if len(approvalIDs) != 0 {
+		t.Fatalf("approval callback must not be called for never or refused ask, got %v", approvalIDs)
 	}
 }
 
@@ -1257,7 +1278,7 @@ func TestACPCancelSendsNotificationAndReapsWithoutStopProof(t *testing.T) {
 
 	runRes := make(chan error, 1)
 	go func() {
-		_, err := d.Run(ctx, agent.Request{Cwd: tmp, Prompt: "long running task"}, nil)
+		_, err := d.Run(ctx, agent.Request{Cwd: tmp, Prompt: "long running task", Approval: agent.ApprovalPolicy("never")}, nil)
 		runRes <- err
 	}()
 
@@ -1932,7 +1953,7 @@ func TestDriverModelConfigOptionNegotiation(t *testing.T) {
 	d := newHelperDriver(t, "load-and-events", logPath, func(c *Config) {
 		c.Env = append(c.Env, "GO_ACP_MODEL_CONFIG=1")
 	})
-	res, err := d.Run(context.Background(), agent.Request{Cwd: tmp, Prompt: "hi", Model: "m-alt"}, nil)
+	res, err := d.Run(context.Background(), agent.Request{Cwd: tmp, Prompt: "hi", Model: "m-alt", Approval: agent.ApprovalPolicy("never")}, nil)
 	if err != nil {
 		t.Fatalf("Run with negotiated model failed: %v (res=%+v)", err, res)
 	}
@@ -2043,7 +2064,7 @@ func TestRunEventQueueDoesNotBlockReadLoop(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	res, err := d.Run(ctx, agent.Request{Cwd: tmp, Prompt: "flood"}, ev)
+	res, err := d.Run(ctx, agent.Request{Cwd: tmp, Prompt: "flood", Approval: agent.ApprovalPolicy("never")}, ev)
 	if err != nil {
 		t.Fatalf("Run with congested ev channel failed: %v (res=%+v)", err, res)
 	}
