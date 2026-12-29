@@ -41,6 +41,15 @@ type Config struct {
 	// true 时 Run 在 session/new|load 后、session/prompt 前用 session/set_mode 选择精确模式，
 	// 找不到精确模式或 set_mode 失败都在发送 prompt 前按 ErrSandboxUnsupported 拒绝。
 	ModeSandbox bool
+	// ClaudeRestricted 开启 Claude ACP 的 opt-in restricted 会话约定：
+	// session/new|load 的 _meta.claudeCode.options 强制 allowDangerouslySkipPermissions=false、
+	// extraArgs.restricted=null（SDK 生成 --restricted），并可携带 ClaudeProviderEnv。
+	// 该模式下只接受 read-only/workspace-write 两种沙箱，分别映射到 vendor 的 default/acceptEdits；
+	// full/unrestricted/empty 在启动子进程前拒绝。默认 false，不改变既有精确模式映射。
+	ClaudeRestricted bool
+	// ClaudeProviderEnv 仅在 ClaudeRestricted=true 时经 _meta.claudeCode.options.env 传给适配器
+	// （restricted 忽略 user/project/local settings，provider 配置需另行提供）。值不得写入日志或事件。
+	ClaudeProviderEnv map[string]string
 }
 
 // runSession 是一次独立运行的全部可变状态；每次 Run/Handshake 各自持有实例，互不共享进程字段。
@@ -445,6 +454,61 @@ func availableSandboxMode(policy agent.SandboxPolicy, modes sessionModes) (strin
 	return "", false
 }
 
+// sandboxModeID 返回本次 Driver 的沙箱模式映射。默认沿用精确厂商模式；仅当显式开启
+// ClaudeRestricted 时，才在 --restricted 约定下把 read-only/workspace-write 映射到 Claude
+// 适配器的 default/acceptEdits，full 返回空（不支持，绝不映射 bypassPermissions 等绕过模式）。
+func (d *Driver) sandboxModeID(policy agent.SandboxPolicy) string {
+	if d.cfg.ClaudeRestricted {
+		switch policy {
+		case agent.SandboxPolicy("read-only"):
+			return "default"
+		case agent.SandboxPolicy("workspace-write"):
+			return "acceptEdits"
+		default:
+			return ""
+		}
+	}
+	return sandboxModeID(policy)
+}
+
+// availableSandboxMode 是 Driver 级版本：按 d.sandboxModeID 精确匹配会话实际暴露的模式。
+func (d *Driver) availableSandboxMode(policy agent.SandboxPolicy, modes sessionModes) (string, bool) {
+	id := d.sandboxModeID(policy)
+	if id == "" {
+		return "", false
+	}
+	for _, m := range modes.AvailableModes {
+		if m.ID == id {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// claudeRestrictedMeta 构造 restricted 会话的 _meta.claudeCode.options。
+// 未开启时返回 nil，不向任何会话注入 Claude 专属字段。返回副本，调用方修改不影响配置。
+func (d *Driver) claudeRestrictedMeta() map[string]any {
+	if !d.cfg.ClaudeRestricted {
+		return nil
+	}
+	opts := map[string]any{
+		"allowDangerouslySkipPermissions": false,
+		"extraArgs":                       map[string]any{"restricted": nil},
+	}
+	if len(d.cfg.ClaudeProviderEnv) > 0 {
+		env := make(map[string]string, len(d.cfg.ClaudeProviderEnv))
+		for name, value := range d.cfg.ClaudeProviderEnv {
+			if name != "" {
+				env[name] = value
+			}
+		}
+		if len(env) > 0 {
+			opts["env"] = env
+		}
+	}
+	return map[string]any{"claudeCode": map[string]any{"options": opts}}
+}
+
 func findModelConfigOption(opts []configOption) (string, []string, bool) {
 	for _, o := range opts {
 		if o.Category != "model" || o.ID == "" || len(o.Options) == 0 {
@@ -621,6 +685,13 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	// 纵深防御：Run 不再支持 ask（任何沙箱/ModeSandbox 组合），不广告/不接受 request_permission
 	// 批准通道；即使未来有人绕过上面的检查，Approver 也只能拒绝或取消。
 	runPolicy.RequestPermission = false
+	// Claude restricted 会话只覆盖 read-only/workspace-write；其余策略无法映射到受限模式，
+	// 在启动子进程/发送任何 wire 请求前按不支持拒绝（绝不把 full/unrestricted 当成受限）。
+	if d.cfg.ClaudeRestricted && effSandbox != "read-only" && effSandbox != "workspace-write" {
+		err := fmt.Errorf("%w: Claude restricted mode only supports sandbox \"read-only\" or \"workspace-write\", got %q", ErrSandboxUnsupported, effSandbox)
+		res.Err = err
+		return res, err
+	}
 
 	// 续跑前置校验：在启动子进程/发送任何 wire 请求之前拒绝跨 cwd 或未知绑定。
 	resuming := req.SessionID != ""
@@ -845,16 +916,21 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	modelOptID := ""
 	var modelValues []string
 	var modes sessionModes
+	restrictedMeta := d.claudeRestrictedMeta()
 	if resuming {
 		resumeMethod := "session/load"
 		if !canLoad && canResumeMethod {
 			resumeMethod = "session/resume"
 		}
-		raw, loadErr := cli.Call(ctx, resumeMethod, map[string]any{
+		loadParams := map[string]any{
 			"sessionId":  req.SessionID,
 			"cwd":        cwdAbs,
 			"mcpServers": mcpServers,
-		})
+		}
+		if restrictedMeta != nil {
+			loadParams["_meta"] = restrictedMeta
+		}
+		raw, loadErr := cli.Call(ctx, resumeMethod, loadParams)
 		if loadErr != nil {
 			err := fmt.Errorf("%s failed: %w", resumeMethod, loadErr)
 			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
@@ -868,10 +944,14 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		modelOptID, modelValues, _ = findModelConfigOption(sr.ConfigOptions)
 		modes = sr.Modes
 	} else {
-		newRaw, newErr := cli.Call(ctx, "session/new", map[string]any{
+		newParams := map[string]any{
 			"cwd":        cwdAbs,
 			"mcpServers": mcpServers,
-		})
+		}
+		if restrictedMeta != nil {
+			newParams["_meta"] = restrictedMeta
+		}
+		newRaw, newErr := cli.Call(ctx, "session/new", newParams)
 		if newErr != nil {
 			err := fmt.Errorf("session/new failed: %w", newErr)
 			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
@@ -941,9 +1021,9 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 	// mode 沙箱：证书可能声明支持，但本次会话必须实际暴露精确模式并成功 set_mode；
 	// 否则在 session/prompt 之前拒绝，绝不降级成 HostPolicy 写开关或默认放行。
 	if effSandbox != "" && effSandbox != "unrestricted" && d.cfg.ModeSandbox {
-		modeID, ok := availableSandboxMode(effSandbox, modes)
+		modeID, ok := d.availableSandboxMode(effSandbox, modes)
 		if !ok {
-			err := fmt.Errorf("%w: requested sandbox %q but ACP session did not expose mode %q", ErrSandboxUnsupported, effSandbox, sandboxModeID(effSandbox))
+			err := fmt.Errorf("%w: requested sandbox %q but ACP session did not expose mode %q", ErrSandboxUnsupported, effSandbox, d.sandboxModeID(effSandbox))
 			pushEvent(agent.Event{Kind: agent.EventError, Text: err.Error()})
 			finishEvents()
 			res.Err = err
@@ -961,8 +1041,8 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		}
 		// 单个 mode 成功只证明该策略可用；布尔 Caps.Sandbox 只有在本次会话同时暴露
 		// read-only 与 workspace-write（内置角色所需）时才置 true，避免过度宣称其它策略。
-		if _, roOK := availableSandboxMode(agent.SandboxPolicy("read-only"), modes); roOK {
-			if _, wwOK := availableSandboxMode(agent.SandboxPolicy("workspace-write"), modes); wwOK {
+		if _, roOK := d.availableSandboxMode(agent.SandboxPolicy("read-only"), modes); roOK {
+			if _, wwOK := d.availableSandboxMode(agent.SandboxPolicy("workspace-write"), modes); wwOK {
 				caps.Sandbox = true
 				d.mu.Lock()
 				d.caps.Sandbox = true

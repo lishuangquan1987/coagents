@@ -375,13 +375,21 @@ func runFakeACPAgent() int {
 					{"id": "workspace-write", "name": "Workspace access"},
 					{"id": "agent-full-access", "name": "Full access"},
 				}
-				if modesEnv == "read-only-only" {
+				current := "agent"
+				if modesEnv == "claude" {
+					avail = []map[string]any{
+						{"id": "default", "name": "Manual"},
+						{"id": "acceptEdits", "name": "Accept edits"},
+						{"id": "plan", "name": "Plan"},
+					}
+					current = "default"
+				} else if modesEnv == "read-only-only" {
 					avail = avail[:1]
 				}
 				replyResult(pr.idKey, map[string]any{
 					"sessionId": "s-new-1",
 					"modes": map[string]any{
-						"currentModeId":  "agent",
+						"currentModeId":  current,
 						"availableModes": avail,
 					},
 				})
@@ -405,9 +413,18 @@ func runFakeACPAgent() int {
 					{"id": "workspace-write", "name": "Workspace access"},
 					{"id": "agent-full-access", "name": "Full access"},
 				}
+				current := "agent"
+				if os.Getenv("GO_ACP_MODES") == "claude" {
+					avail = []map[string]any{
+						{"id": "default", "name": "Manual"},
+						{"id": "acceptEdits", "name": "Accept edits"},
+						{"id": "plan", "name": "Plan"},
+					}
+					current = "default"
+				}
 				replyResult(pr.idKey, map[string]any{
 					"modes": map[string]any{
-						"currentModeId":  "agent",
+						"currentModeId":  current,
 						"availableModes": avail,
 					},
 				})
