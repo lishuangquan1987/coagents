@@ -399,6 +399,20 @@ func runFakeACPAgent() int {
 				replyResult(pr.idKey, map[string]any{"sessionId": "s-new-1"})
 			}
 		case "session/load", "session/resume", "session/set_config_option":
+			if (pr.method == "session/load" || pr.method == "session/resume") && os.Getenv("GO_ACP_MODES") != "" {
+				avail := []map[string]any{
+					{"id": "read-only", "name": "Read-only"},
+					{"id": "workspace-write", "name": "Workspace access"},
+					{"id": "agent-full-access", "name": "Full access"},
+				}
+				replyResult(pr.idKey, map[string]any{
+					"modes": map[string]any{
+						"currentModeId":  "agent",
+						"availableModes": avail,
+					},
+				})
+				continue
+			}
 			if mode == "load-replay" && pr.method == "session/load" {
 				pm := paramsMap(pr.obj["params"])
 				var sid string

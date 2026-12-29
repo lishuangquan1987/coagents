@@ -567,7 +567,13 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	} else {
 		// 同一 UI 会话固定复用同一个 *acp.Driver 实例，保留其内部 sessions(cwd) 映射。
 		if s.acp == nil || s.driverID != driverID {
-			s.acp = e.cachedACPDriverLocked(sid, driverID, acpArgv)
+			modeSandbox := false
+			if cert := e.boot.CertFor(driverID, acpArgv[0]); cert != nil {
+				if c, ok := cert.Capabilities[calibration.CapSandbox]; ok && c.Tested && c.State == calibration.StateSupported {
+					modeSandbox = true
+				}
+			}
+			s.acp = e.cachedACPDriverLocked(sid, driverID, acpArgv, modeSandbox)
 		}
 		acpDrv = s.acp
 		drv = acpDrv
@@ -642,12 +648,12 @@ func (e *LocalEngine) startRun(cmd Command) error {
 	return nil
 }
 
-func (e *LocalEngine) cachedACPDriverLocked(key, driverID string, argv []string) *acp.Driver {
-	cacheKey := key + "|" + driverID + "|" + strings.Join(argv, "\x00")
+func (e *LocalEngine) cachedACPDriverLocked(key, driverID string, argv []string, modeSandbox bool) *acp.Driver {
+	cacheKey := key + "|" + driverID + "|" + strings.Join(argv, "\x00") + fmt.Sprintf("|modeSandbox=%t", modeSandbox)
 	if d := e.acpDrivers[cacheKey]; d != nil {
 		return d
 	}
-	d := acp.NewDriver(acp.Config{Command: argv})
+	d := acp.NewDriver(acp.Config{Command: argv, ModeSandbox: modeSandbox})
 	e.acpDrivers[cacheKey] = d
 	return d
 }

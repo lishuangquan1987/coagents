@@ -22,6 +22,11 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	// 仅测试子进程使用：让测试二进制冒充最小 ACP 入口，验证证书匹配后的 initialize Handshake。
+	// 正常测试进程不带该变量，不会触发此分支。
+	if os.Getenv("DRIVERBOOT_FAKE_ACP") == "1" {
+		os.Exit(runFakeDriverbootACPAgent())
+	}
 	root, err := os.MkdirTemp("", "driverboot-home-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "driverboot tests: create isolated home root: %v\n", err)

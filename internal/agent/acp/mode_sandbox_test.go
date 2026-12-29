@@ -175,3 +175,37 @@ func TestRunModeSandboxSingleModeDoesNotOverclaimCaps(t *testing.T) {
 		t.Fatal("Caps.Sandbox must stay false unless both read-only and workspace-write modes are exposed")
 	}
 }
+
+func TestRunModeSandboxResumeUsesLoadedModes(t *testing.T) {
+	t.Setenv("GO_ACP_MODES", "both")
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "mode-wire.jsonl")
+	d := newHelperDriver(t, "mode-sandbox", logPath, func(c *Config) {
+		c.ModeSandbox = true
+	})
+	d.BindSession("s-old", tmp)
+	res, err := d.Run(context.Background(), agent.Request{
+		SessionID: "s-old",
+		Cwd:       tmp,
+		Prompt:    "resume with mode sandbox",
+		Sandbox:   agent.SandboxPolicy("read-only"),
+		Approval:  agent.ApprovalPolicy("never"),
+	}, nil)
+	if err != nil || res.Err != nil {
+		t.Fatalf("resume with loaded modes failed: res=%+v err=%v", res, err)
+	}
+	recs := readLogRecords(t, logPath)
+	if !hasMethod(recs, "session/load") {
+		t.Fatal("resume should use session/load when loadSession is negotiated")
+	}
+	modeIDs, setModeIdx, promptIdx := modeSandboxWireFacts(t, logPath)
+	if len(modeIDs) != 1 || modeIDs[0] != "read-only" {
+		t.Fatalf("resume set_mode modeIds = %v, want [read-only]", modeIDs)
+	}
+	if setModeIdx < 0 || promptIdx < 0 || setModeIdx >= promptIdx {
+		t.Fatalf("resume session/set_mode must precede session/prompt: setModeIdx=%d promptIdx=%d", setModeIdx, promptIdx)
+	}
+	if !d.Caps().Sandbox {
+		t.Fatal("Caps.Sandbox should be true after successful resume set_mode with both modes exposed")
+	}
+}

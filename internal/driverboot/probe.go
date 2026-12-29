@@ -9,10 +9,15 @@ import (
 	"time"
 
 	"coagents/internal/agent"
+	"coagents/internal/agent/acp"
+	"coagents/internal/agent/calibration"
+	"coagents/internal/agent/discovery"
 	"coagents/internal/agent/dsh"
 )
 
 // ProbeCandidate 对单个候选做只读版本/入口探测，绝不启动模型任务或读取凭据。
+// ACP 只有在该 driver 的匹配 real-entry 校准证书存在时才执行 initialize Handshake；
+// 无证书时仍只做只读 --version/--help/桥接存在探测并保持 pending-driver。
 func (b *Boot) ProbeCandidate(ctx context.Context, vendor, driverID, path string) (agent.ProbeResult, error) {
 	if vendor == "dsh" || driverID == dsh.Name {
 		cert := b.CertFor(dsh.Name, path)
@@ -38,15 +43,18 @@ func (b *Boot) ProbeCandidate(ctx context.Context, vendor, driverID, path string
 	res.Found = true
 	res.Version = strings.TrimSpace(string(out))
 	bridgeName := bridgeExecutableForVendor(vendor)
-	bridgePath, lookErr := exec.LookPath(bridgeName)
-	builtin := false
-	if lookErr != nil && vendor == "reasonix" && builtinACPHelpAvailable(ctx, path) {
-		// Reasonix 自带 stdio ACP 子命令（实测 reasonix acp）；只做只读 --help 识别，
-		// 不启动模型任务、不凭版本号猜测，也不因此跳过真实校准证书要求。
-		builtin = true
-	}
 	cliEntry := agent.EntryInfo{Kind: "cli", Version: res.Version, Exec: path, Required: false, Compatible: true}
-	if lookErr != nil && !builtin {
+	// 与 BuildAgents/LocalEngine 使用同一解析优先级：env → 受管 active → PATH 标准桥 → 内置 reasonix acp。
+	// instance.Bridge 不在候选探测输入内（BuildAgents/实际绑定仍用完整实例列表）。
+	argv, source := b.ACPCommandForInstance(discovery.Instance{DriverID: driverID, Path: path}, nil)
+	isBuiltin := strings.Contains(source, "built-in")
+	if len(argv) > 0 && isBuiltin && !builtinACPHelpAvailable(ctx, argv[0]) {
+		// ACPCommandForInstance 的内置回落按“厂商 + 文件存在”返回；候选探测必须用真实
+		// acp --help 确认该入口声明了 ACP 子命令，不能把普通 reasonix CLI 当桥。
+		argv = nil
+		isBuiltin = false
+	}
+	if len(argv) == 0 {
 		res.RuntimeOK = false
 		res.Status = agent.AgentPendingDriver
 		res.Entries = []agent.EntryInfo{
@@ -56,26 +64,65 @@ func (b *Boot) ProbeCandidate(ctx context.Context, vendor, driverID, path string
 		res.Err = "missing acp bridge: " + bridgeName
 		return res, nil
 	}
-	if builtin {
+	if isBuiltin {
 		res.RuntimeOK = true
 		res.HandshakeOK = false
 		res.Status = agent.AgentPendingDriver
 		res.Entries = []agent.EntryInfo{
 			cliEntry,
-			{Kind: "acp", Version: res.Version, Exec: path + " acp", Required: true, Compatible: true},
+			{Kind: "acp", Version: res.Version, Exec: argv[0] + " acp", Required: true, Compatible: true},
 		}
 		res.Err = "已找到内置 ACP 入口（reasonix acp），尚未通过真实模型校准证书验证"
+	} else {
+		// 找到桥接也只证明程序存在；未经真实模型校准证书时不标 available。
+		res.RuntimeOK = true
+		res.HandshakeOK = false
+		res.Status = agent.AgentPendingDriver
+		res.Entries = []agent.EntryInfo{
+			cliEntry,
+			{Kind: "acp", Version: bridgeProbeVersion(ctx, argv[0]), Exec: argv[0], Required: true, Compatible: true},
+		}
+		res.Err = "已找到 ACP 桥接，尚未通过真实模型校准证书验证"
+	}
+
+	cert := b.CertFor(driverID, argv[0])
+	if cert == nil || cert.CertifiedAvailable() != nil {
 		return res, nil
 	}
-	// 找到桥接也只证明程序存在；未经真实模型校准证书时不标 available。
-	res.RuntimeOK = true
-	res.HandshakeOK = false
-	res.Status = agent.AgentPendingDriver
-	res.Entries = []agent.EntryInfo{
-		cliEntry,
-		{Kind: "acp", Version: bridgeProbeVersion(ctx, bridgePath), Exec: bridgePath, Required: true, Compatible: true},
+
+	// 证书匹配入口后才做只读 initialize 握手（不发送 session/prompt，不启动模型任务）。
+	// 握手失败只把候选留 pending-driver，绝不凭证书伪造 available。
+	const handshakeTimeout = 6 * time.Second
+	d := acp.NewDriver(acp.Config{
+		Command:          append([]string(nil), argv...),
+		ModeSandbox:      manifestCapabilitySupported(cert, calibration.CapSandbox),
+		HandshakeTimeout: handshakeTimeout,
+	})
+	hsCtx, hsCancel := context.WithTimeout(ctx, handshakeTimeout)
+	caps, hsErr := d.Handshake(hsCtx)
+	hsCancel()
+	_ = d.Close()
+	if hsErr != nil {
+		res.HandshakeOK = false
+		res.Status = agent.AgentPendingDriver
+		res.Err = "ACP handshake failed: " + hsErr.Error()
+		return res, nil
 	}
-	res.Err = "已找到 ACP 桥接，尚未通过真实模型校准证书验证"
+	res.HandshakeOK = true
+	res.RuntimeOK = true
+	res.Status = agent.AgentAvailable
+	res.Err = ""
+	res.Caps = caps
+	// 实例 Caps 只从匹配证书确认的 supported 能力开启；Sandbox 依赖校准证书的
+	// CapSandbox=supported（mode 沙箱），不能被 initialize 的默认 false 或猜测覆盖。
+	res.Caps.Sandbox = manifestCapabilitySupported(cert, calibration.CapSandbox)
+	res.Caps.OutputSchema = false
+	if c, ok := cert.Capabilities[calibration.CapJSONStream]; ok && c.Tested && c.State == calibration.StateUnsupported {
+		res.Caps.JSONStream = false
+	}
+	if c, ok := cert.Capabilities[calibration.CapResume]; ok && c.Tested && c.State == calibration.StateUnsupported {
+		res.Caps.Resume = false
+	}
 	return res, nil
 }
 
