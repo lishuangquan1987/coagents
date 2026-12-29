@@ -1305,4 +1305,15 @@ runs/<run-id>/
 
 ---
 
+## 78. Round 65：ACP 受限沙箱 + 交互审批组合的安全修复（真实 Codex 越界写；未产证书）
+
+- **发现/根因**：原计划推进 ACP real-entry 校准，真实 Codex 探针先发现：`read-only`/`workspace-write` + `approval=ask` + `RequestApproval` 批准时，Codex 把 `session/request_permission` 的 allow_once 当作沙箱升级，能写出 cwd 的 `probe.txt`（HostPolicy 的 ReadFiles/WriteFiles/Terminal 全关、仅 RequestPermission=true 且有回调批准时亦可）并写到 `WritableRoots` 之外的 `..\outside.txt`（两策略均复现，approvals=1）；`approval=never` 不写文件。审批回调只能核 ID/Answer，不能约束批准后的执行范围。日志 `round65-codex-approval-explore.log`、`round65-codex-readonly-isolation-diag.log`、`round65-codex-outside-root-escape.log`；探针源 `round65-prefix-outside-root-escape-source.txt`。
+- **修复（`internal/agent/acp`）**：新增 `ErrApprovalUnsupported`；`Run` 在既有沙箱能力检查后、启动会话前，对 `sandboxRestricted(effSandbox)`（read-only/workspace-write）且 effective approval=ask（含缺省 ask）返回 `ErrApprovalUnsupported`/`res.Err`，不调用回调、不发 wire 请求；受限沙箱另设 `runPolicy.RequestPermission=false` 纵深防御（Approver 仅能拒绝/取消，`Caps.IntermediateAsk=false`）。显式 never+verified ModeSandbox 仍运行；unrestricted/空沙箱+ask 的既有 host-bridge 行为不变。
+- **测试/真实复验**：新 `approval_sandbox_test.go`：`TestRunRefusesInteractiveApprovalWithRestrictedSandbox` 6 子测（RO/WW × req ask/role ask/默认 ask；默认子测断言 req/role/Config approval 均空）断言 ErrApprovalUnsupported、res.Err、回调 0、无 initialize/session/new/set_mode/prompt；`TestRunRestrictedSandboxNeverApprovalStillRuns` 2 子测断言 never 仍成功、回调 0、IntermediateAsk=false。全量 acp/driverboot/ui/calibrate **304 top/531 sub PASS，0 FAIL**（acp 22.363s、driverboot 8.799s、ui 30.896s、calibrate 6.741s）；vet/build/gofmt/diffcheck exit0；未跑全量 engine/workbench。最终代码真实 6 场景 `FAILED=0 CASES=6`：4 个受限 ask 1–2ms 拒绝、内外文件均 absent、approvals=0；ww never 运行（12.819s，cancelled、无文件、回调 0）；unrestricted ask 写 cwd PONG（22.533s）。日志 `round65-codex-postfix-approval-guard.log`、源 `round65-postfix-approval-guard-source.txt`。
+- **边界/残余**：未产 ACP real-entry 证书、未改 calibrate ACP protocol-only；ACP 仍 pending-driver、未进 Engine/UI；m1.real-entry/window/install 仍 BLOCKED。受限沙箱现明确不支持 approval=ask；有界审批（批准后仍受冻结沙箱/写根约束）或安全无审批工具路径 + HostPolicy 生产接线实现前，ACP approval/intermediateAsk 不能声明 supported。Engine 绑定原本拒绝 ACP ask、LocalEngine 无回调，故无既存产品路径可利用；直接 `acp.Driver`/未来审批接线此前不安全，已在驱动层 fail-closed。Round63 mode 沙箱真实证据仍仅 set_mode+PONG，本轮写/越界诊断只作安全证据不升级证书。详见 HANDOFF §15.59、m3 Round65、m1 当前状态。
+- **证据/计数**：主目录 `round65-acp-approval-sandbox-guard` 终核时 **12 文件 = 10 logs + 2 探针源留档**（完整清单见 HANDOFF §15.59/summary）；提交/推送后增 6 `.txt` → 预期 **18 文件 = 10 logs + 8 非 logs**；`cmd/round65probe` 临时探针已删。
+- **终核**：task-177 独立审核**不通过（0C/2I）**：I-1 文档“HostPolicy 全零”口径与真实探针不符（零的是 ReadFiles/WriteFiles/Terminal，RequestPermission=true 与回调批准仍在）；I-2 默认 ask 子测继承 Config ask，未覆盖 effectiveApprovalPolicy 全缺省回退。修正：①文档/摘要统一为“ReadFiles/WriteFiles/Terminal 全关、仅 RequestPermission=true 且有回调批准”；②测试移除共享 Config ask，6 个拒绝子测（RO/WW × req ask/role ask/default ask，default 断言 req/role/Config 均空）+2 个 never 子测。task-178 极小复核**通过（0C/0I）**：口径/真覆盖/统计核真；pre-fix/post-fix 真实日志与源一致（6/6 PASS）、计数 6 files +166/-3（code/test 2 +134/-1、docs 4 +32/-2）、H=1879/D=1319/M=119/m1=37、占位 0、证据终核 12=10 logs+2 源（提交/推送后 18=10 logs+8 非 logs）全部核真；边界仍无 ACP 证书、未进 Engine/UI、m1.real-entry BLOCKED。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
