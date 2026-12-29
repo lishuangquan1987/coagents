@@ -1519,4 +1519,17 @@ runs/<run-id>/
 
 ---
 
+## 94. Round 81：默认 work=manual 跨成员依赖链回归（人工 package.merge 后 WP-2 才启动并快进同步）+ Round80 推送重试成功 + Claude 402 余额探测仍阻塞
+
+- **目标/结论**：验证 Round80 sync 在默认人工合并路径（work=manual，M3 默认）也成立：P7 自动计划/AutoReview 两包停 PkgPassed/pending，WP-2 queued；公开 `package.merge` 发布 WP-1 后依赖门才放行 WP-2，且 WP-2 initial 启动前先 sync 到 WP-1 merge、读到上游；WP-2 审阅 pending 后第二次人工 merge 发布，mission 含两文件。新 Engine/git 回归 PASS；Round80 推送重试成功；Claude 仍 402（仅余额探测）。本轮无生产代码改动、无新真实 E2E。
+- **Round80 推送解除**：Round81 尝试 9、10 exit128（网络失败），尝试 11 成功 `a08a022..bf4e159`；`origin=HEAD=bf4e159`；`round80-push-status.txt` 追加 Round81 retry block。Round80 文档保留当时 8 次失败待重试历史；Round81 记录后续成功。Round80 证据 35=12 logs+23 非logs 不变。
+- **Claude 余额探测**：CLI 2.1.358，`claude -p 'Reply with exactly PONG and nothing else.'` exit1 → `API Error: 402 Insufficient Balance (request_id: a33debd9-3a4e-48ea-9638-5563ad2d6847)`（另有 unrecognized_model 提示）。仅探测，不是完整产品 E2E；未重建/重跑完整 Claude 路径；Round77 402 证据仍最新，不宣称 Claude 可用。
+- **新回归**：`internal/engine/p7_manual_cross_member_dep_test.go` +166/-0（1 top）`TestP7ManualMergeCrossMemberDependentWorktreeSync`：真实 Engine/git work=manual、AutoReview=true、reviewAll=true，WP-1 coder.c1 / WP-2 coder.c2 depends WP-1。断言 WP-1 pending 时 WP-2 queued/Runner 0；提交公开 `package.merge`（精确 pending candidate/digest/Confirmed/Actor）后 WP-1 published，WP-2 才启动并 sync 读到上游（Runner 1 次、上游已见）；WP-2 双审 pending 且候选以 WP-1 MergeCommit 为祖先；第二次 `package.merge` 后 WP-2 published，mission 含 src/a+src/b，恰好两次真实 merge（无自动偷跑）。PASS 21.40s（`round81-manual-cross-member-test.log`，ok 22.312s）。
+- **最终树回归/静态**：`round81-regression.log`＝新 manual 测 + Round80 四个新测（跨成员 auto 集成、7 边界子测、同成员自动链、I-1 resume 恢复）：**5 top/7 sub PASS、0 FAIL、ok 111.839s**；vet/build exit0（`round81-vet.log`/`round81-build.log`）、gofmt/diffcheck clean；无生产代码改动；未跑全量、无新真实 E2E。
+- **边界**：manual 路径仅 Engine/git+fake runner 集成验证，未跑真实 manual 模型 E2E/M3 真窗；Round80 真实 DSH E2E 为 auto 模式跨成员（coder.c1→coder.c2）、同 DSH 实例不同成员的历史证据（同成员 auto 链另有 fake 回归；Round79 另有真实同成员 DSH 证据）；修复仍限 P7 AutoReview 依赖包首启/候选前恢复型 writer；Claude 402 未解除、无 Claude completed；codex/reasonix pending；m1 三门 BLOCKED；M3 真窗未跑；真实自动 rework/人工终验未触发；未跑全量。
+- **统计/证据**：code/test **1 file +166/-0**；docs **4 files +33/-2**；总 **5 files +199/-2**；行数 H2106/D1535/M169/m1 60。`round81-manual-cross-member-sync`：写 summary 前 5=5 logs+0 非logs；加 summary 当前 **6=6 logs+0 非logs**；两笔 commit/push +6 txt → **最终 12=6 logs+6 非logs**。logs：manual-cross-member-test、regression、claude-balance-probe、vet、build、summary；非logs（0 前/6 后）：commit-1/2 staged-stat/output、final-git-log、push-status。无本轮 harness/TEMP 根；Round80 证据中 push-status 与 summary 追加/回填 Round81 成功及终核记录，计数仍 35 不变；其余旧证据未动。
+- **终核**：task-206 独立只读审核**通过（0C/0I）**。核实 fixture 确为 work=manual、P7 自动派发 AutoReview=true、manual gated pass 仅 pending；新测真走 WP-2 queued/Runner 0→public package.merge→WP-2 sync 读到上游→双审 pending→第二次 merge→mission 两文件/祖先/恰 2 次 merge，sync 缺失必失败；独立复跑 5 top/7 sub PASS（ok 142.343s；证据 111.839s），gofmt/diffcheck/vet/build clean。推送实查 HEAD=origin=bf4e159、reflog push、a08a022..bf4e159；Round80 8 次失败历史与 Round81 后续成功无矛盾；Claude 探测诚实限定非完整 E2E、402 request_id、无密钥；统计/行数/证据/占位一致，旧证据未动，密钥 0 命中。可选口径已修：H 推送当时 clean/跨成员表述/证据追加范围、D 跨成员+追加说明、push-status amend 注记。无 C/I；真实 manual 模型 E2E/M3 真窗/Claude/多厂商留后续。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
