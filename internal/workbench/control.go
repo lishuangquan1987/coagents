@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"coagents/internal/engine"
 	"coagents/internal/roles"
 	"coagents/internal/ui"
+	"coagents/internal/worktree"
 )
 
 // draftSession 是未冻结的本地草稿：只存在于 Backend 内存，不写入 Engine store/runs，也没有 Engine run。
@@ -271,42 +271,24 @@ func (b *Backend) firstEnabledRole(dir string) string {
 	return ""
 }
 
-// checkGitWorktree 只读校验 path 是 Git 工作树（git -C path rev-parse --is-inside-work-tree == true），
-// 设置 GIT_OPTIONAL_LOCKS=0 避免只读探测写 index.lock。绝不代为 git init。
-//
-// 共享 Windows 机器高负载下 git 可能以异常码（如 0xe06d7363 / R6016）在打印结果前后崩溃；这类非 128
-// 的异常退出做有限重试，避免把瞬时环境噪声误报成「非 Git 工作区」。git 正常退出但不是 "true"、或
-// 退出码 128（not a git repository）是确定性非 Git 答案，直接报错不重试。
+// gitWorktreeCheckFn 是 workbench 可替换的共享 Git 工作树校验入口（测试替换后须恢复），生产直接使用
+// worktree.CheckGitWorktree：err nil 且 stdout 有整行 true 为工作树；ExitError 128 或 err nil 且 stdout
+// 无 true 但有 false 为确定性非 Git（不重试）；其它（Git 启动失败、非 128 退出、err nil 但输出空/异常）
+// 最多 3 次、100ms/200ms 退避，耗尽返回 ErrGitCheckFailed。确定性非 Git 与无法校验由下面的
+// checkGitWorktree 分别映射为旧“非 Git 工作区”文案与“无法校验 Git 工作区”文案；绝不代为 git init。
+var gitWorktreeCheckFn = worktree.CheckGitWorktree
+
+// checkGitWorktree 把共享校验结果转换为 workbench 错误：确定性非 Git 保留旧“非 Git 工作区/git init”
+// 文案；其它无法校验错误明确为“无法校验 Git 工作区”、未修改状态、可重试，绝不误导成非 Git 或自动 git init。
 func checkGitWorktree(path string) error {
-	var lastErr error
-	lastOut := ""
-	for attempt := 0; attempt < 3; attempt++ {
-		cmd := exec.Command("git", "-C", path, "rev-parse", "--is-inside-work-tree")
-		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-		out, err := cmd.CombinedOutput()
-		text := strings.TrimSpace(string(out))
-		if err == nil && text == "true" {
-			return nil
-		}
-		lastErr, lastOut = err, text
-		if err == nil {
-			break // git 正常退出但答案不是 true：确定性非 Git 工作区
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 128 {
-			break // git 正常回答 not a git repository：确定性非 Git 工作区
-		}
-		if attempt < 2 {
-			time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
-		}
+	err := gitWorktreeCheckFn(path)
+	if err == nil {
+		return nil
 	}
-	if lastErr != nil {
-		if lastOut != "" {
-			return fmt.Errorf("workbench: 非 Git 工作区：%s（git rev-parse --is-inside-work-tree 失败：%v：%s；请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path, lastErr, lastOut)
-		}
-		return fmt.Errorf("workbench: 非 Git 工作区：%s（git rev-parse --is-inside-work-tree 失败：%v；请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path, lastErr)
+	if errors.Is(err, worktree.ErrNotGitWorktree) {
+		return fmt.Errorf("workbench: 非 Git 工作区：%s（请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path)
 	}
-	return fmt.Errorf("workbench: 非 Git 工作区：%s（请先在该目录手动运行 git init，Coagents 不会代为执行 git init）", path)
+	return fmt.Errorf("workbench: 无法校验 Git 工作区：%s（%v）；未修改任何状态，请重试或检查 Git 是否可用。", path, err)
 }
 
 // validateWorkspaceDir 校验路径存在且是目录、并且是 Git 工作树；open-workspace 与显式 cmd.Workspace 的

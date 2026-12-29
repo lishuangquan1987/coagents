@@ -254,7 +254,9 @@ func submitOpenWorkspace(t *testing.T, eng *LocalEngine, repo, role string) {
 		if err == nil {
 			return
 		}
-		if !strings.Contains(err.Error(), "非 Git 工作区") || time.Now().After(deadline) {
+		// 生产已通过 worktree.CheckGitWorktree 内部重试 3 次；瞬态无法校验时测试仍容忍 15s 内有限外部重试，
+		// 其它错误立即 Fatal。确定性非 Git 与瞬态“无法校验 Git 工作区”的消息语义不同，不可混淆。
+		if (!strings.Contains(err.Error(), "非 Git 工作区") && !strings.Contains(err.Error(), "无法校验 Git 工作区")) || time.Now().After(deadline) {
 			t.Fatalf("open-workspace: %v", err)
 		}
 		time.Sleep(50 * time.Millisecond)

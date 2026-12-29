@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 
 	"coagents/internal/agent"
+	"coagents/internal/worktree"
 )
 
 // ErrFrozenSession 表示会话规则已冻结，选择器修改被界面拒绝提交。
@@ -16,6 +16,10 @@ var ErrFrozenSession = errors.New("会话规则已冻结，不能原地修改默
 
 // ErrNoSession 表示当前没有可操作的工作会话。
 var ErrNoSession = errors.New("当前没有活动工作会话，请先打开一个 Git 工作区后再操作")
+
+// checkWorkspaceGitWorktree 是 UI 打开工作区前的共享只读 Git 工作树校验入口；测试可替换（须恢复），
+// 生产走 worktree.CheckGitWorktree，容忍瞬态噪声并区分确定性非 Git 与无法校验。
+var checkWorkspaceGitWorktree = worktree.CheckGitWorktree
 
 // Command 是 UI 发往唯一 Engine 的命令；UI 自身不执行状态迁移。
 type Command struct {
@@ -592,11 +596,12 @@ func (c *Controller) OpenWorkspace(path string) error {
 		c.localNoticeSet = true
 		return nil
 	}
-	cmd := exec.Command("git", "-C", path, "rev-parse", "--is-inside-work-tree")
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-	out, err := cmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "true" {
-		c.localNotice = fmt.Sprintf("非 Git 工作区：%s。请先在该目录手动运行 git init 后再打开（Coagents 不会代为执行 git init）。", path)
+	if err = checkWorkspaceGitWorktree(path); err != nil {
+		if errors.Is(err, worktree.ErrNotGitWorktree) {
+			c.localNotice = fmt.Sprintf("非 Git 工作区：%s。请先在该目录手动运行 git init 后再打开（Coagents 不会代为执行 git init）。", path)
+		} else {
+			c.localNotice = fmt.Sprintf("无法校验 Git 工作区：%s（%v）。未打开工作区；请重试或检查 Git 是否可用。", path, err)
+		}
 		c.localNoticeSet = true
 		return nil
 	}

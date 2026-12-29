@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,6 +20,7 @@ import (
 	"coagents/internal/driverinstall"
 	"coagents/internal/engine"
 	"coagents/internal/roles"
+	"coagents/internal/worktree"
 )
 
 // 在桌面/CLI 与 Task 11 internal/engine 对接前，本地 M1Engine 由 LocalEngine 提供；
@@ -365,9 +365,11 @@ func (e *LocalEngine) Submit(cmd Command) error {
 
 func (e *LocalEngine) openWorkspace(cmd Command) error {
 	path := filepath.Clean(strings.TrimSpace(cmd.Workspace))
-	out, err := exec.Command("git", "-C", path, "rev-parse", "--is-inside-work-tree").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "true" {
-		return fmt.Errorf("非 Git 工作区：%s（请手动运行 git init）", path)
+	if err := checkWorkspaceGitWorktree(path); err != nil {
+		if errors.Is(err, worktree.ErrNotGitWorktree) {
+			return fmt.Errorf("非 Git 工作区：%s（请手动运行 git init）", path)
+		}
+		return fmt.Errorf("无法校验 Git 工作区：%s（%v）", path, err)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
