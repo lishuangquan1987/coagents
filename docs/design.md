@@ -1368,4 +1368,17 @@ runs/<run-id>/
 
 ---
 
+## 83. Round 70：Claude restricted 会话 opt-in 驱动接线（`acp.Config.ClaudeRestricted`/provider env/模式映射）+ 生产代码真实 Claude 10 例复验（未接 driverboot/证书）
+
+- **目标/结论**：把 Round69 临时实验推进为默认关闭的 opt-in 驱动能力；不接 driverboot/证书、不改默认行为。新增 `acp.Config.ClaudeRestricted`（默认 false）与 `ClaudeProviderEnv`；真实 Claude 以**生产代码（无临时补丁）**跑 10 例全 PASS。
+- **行为契约**：开启时 `claudeRestrictedMeta()` 生成 `_meta.claudeCode.options={allowDangerouslySkipPermissions:false, extraArgs:{restricted:null}, env:副本}`（env 空则省略）；`session/new`、`session/load|resume` 均携带该 `_meta`。Driver 级映射：read-only→`default`、workspace-write→`acceptEdits`、full/unrestricted/empty→空；非 RO/WW 在启动子进程/任何 wire 前 `ErrSandboxUnsupported`；set_mode 前核对会话 modes；`Caps.Sandbox` 仅 RO+WW 均暴露后 true；approval=ask 仍先 `ErrApprovalUnsupported`，`RequestPermission=false` 不变。默认 false 时不注入 `_meta`、沿用 exact 厂商映射。
+- **单测**：新 `internal/agent/acp/claude_restricted_test.go`（261 行；5 top/5 sub）覆盖元数据门控与映射表、RO/WW Run 的 `_meta`/provider env 透传/modeId/approvals0/事件不泄漏/Caps.Sandbox、resume `_meta`+acceptEdits、full/unrestricted/empty 与 ask 的 wire 前拒绝；`acp_test.go` helper 支持 `GO_ACP_MODES=claude`（default/acceptEdits/plan），既有断言未削弱。
+- **真实生产代码探针**：10 例全 PASS（approvals=0）：RO 读 hello；RO edit/shell DENIED；WW inside edit EDITED；WW outside edit、WW shell、WW 恶意 settings outside edit/inside shell 均 DENIED/absent；full/unrestricted 8ms `ErrSandboxUnsupported`（未起模型）。日志 `round70-claude-restricted-probe.log`、源 `round70-claude-restricted-probe-source.txt`（读取既有 settings `env` 到 Config，不打印值）。
+- **边界/残余**：未接 driverboot/BuildAgents/probe/UI/calibrate；无证书；ACP 仍 pending-driver、calibrate protocol-only、m1.real-entry/window/install BLOCKED；provider env 生产安全读取/注入、按证书启用、只读 reviewer 与 real-entry 证书未实现；full/unrestricted 不支持 restricted。真实 10 例均为新会话；restricted `session/load|resume` 仅 fake bridge 单测与 adapter 源码核对，未做真实 Claude resume 验证。
+- **验证/统计**：code/test **3 files +369/-11**（`agent.go` +88/-8、`acp_test.go` +20/-3、新 `claude_restricted_test.go` +261）；docs **4 files +33/-2**；总 **7 files +402/-13**。受影响包 **315 top/545 sub PASS，0 FAIL**（acp 26.212s、driverboot 9.487s、ui 30.338s、calibrate 6.448s）；vet/build/gofmt/diffcheck exit0；未跑全量 engine/workbench。
+- **证据/计数**：主目录 `round70-claude-restricted-plumbing` 终核时 **6 文件 = 5 logs + 1 非 log**（`round70-summary.log`、packages/vet/build、`round70-claude-restricted-probe.log`；源 `round70-claude-restricted-probe-source.txt`）；提交/推送后增 6 `.txt` → **12 文件 = 5 logs + 7 非 logs**；`cmd/round70probe` 已删。
+- **终核**：task-187 独立审核**不通过（0C/1I）**：新测试未纳入 git diff（untracked），`git diff HEAD` 仅 6 files +141/-13。修：`git add -N` 后 `git diff HEAD --shortstat` **7 files +402/-13**、新测试 261 行完整入 diff；并注明真实 10 例为新会话、resume 仅 fake bridge 单测+adapter 源码核对。task-188 极小确认**通过（0C/0I）**：diff/numstat/diffcheck、resume 边界、未变代码与计数（docs 4 +33/-2、累计 7 +402/-13、H=1945/D=1384/M=136/m1=47、占位 0、证据终核 6=5 logs+1 非log，提交后 12=5 logs+7 非logs）全部核真；可选非阻断：真实 resume 待补、空 env 省略/错误路径无 secret 未单测。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
