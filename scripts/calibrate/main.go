@@ -35,8 +35,11 @@ import (
 const (
 	versionTimeout = 8 * time.Second
 	probeTimeout   = 5 * time.Second
-	modelTimeout   = 90 * time.Second
-	maxOutputBytes = 4 << 20
+	// Reasonix 等 ACP 桥在 session/new 时会加载技能/会话状态，实测可达 8–14s；
+	// 与 initialize 的 5s 分开给 30s，避免把慢启动误判为 canary 失败。
+	acpSessionNewTimeout = 30 * time.Second
+	modelTimeout         = 90 * time.Second
+	maxOutputBytes       = 4 << 20
 )
 
 type familySpec struct {
@@ -952,7 +955,7 @@ func probeACP(argv []string, driverID string, authorizeModel bool, _ string, sin
 			return res
 		}
 		defer os.RemoveAll(cwd)
-		sess, ok, _ := sendWithTimeout(context.Background(), probeTimeout, 2, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}}, false, nil)
+		sess, ok, _ := sendWithTimeout(context.Background(), acpSessionNewTimeout, 2, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}}, false, nil)
 		if !ok {
 			return res
 		}
