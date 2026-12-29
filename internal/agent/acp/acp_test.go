@@ -1048,8 +1048,10 @@ func TestACPDeclaredHostCapabilityAndApprovalBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Handshake: %v", err)
 	}
-	if !caps.IntermediateAsk {
-		t.Fatalf("RequestPermission=true should enable IntermediateAsk, got %+v", caps)
+	// Run 全路径拒绝 approval=ask 并强制关闭 permission 通道，因此 Handshake 即使配置了
+	// HostPolicy.RequestPermission=true 也不能宣称 IntermediateAsk。
+	if caps.IntermediateAsk {
+		t.Fatalf("Handshake must not advertise IntermediateAsk while Run rejects approval=ask, got %+v", caps)
 	}
 
 	// Run 不再接受 approval=ask（全部沙箱/ModeSandbox 组合均 fail-closed）；这里用显式 never

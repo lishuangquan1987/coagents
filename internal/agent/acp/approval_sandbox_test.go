@@ -294,3 +294,25 @@ func TestRunNeverApprovalDisablesPermissionChannelWithoutModeSandbox(t *testing.
 		t.Fatal("Run must not advertise the host request-permission channel when approval=ask is unsupported")
 	}
 }
+
+func TestSandboxModeIDNeverSelectsAutoReviewMode(t *testing.T) {
+	// Round66 真实负结果：Codex "agent"（Auto review）模式可在 approvals=0 时越出 WritableRoots，
+	// 因此沙箱策略映射绝不能被映射/回落到 "agent"。
+	for policy, want := range map[agent.SandboxPolicy]string{
+		"read-only":       "read-only",
+		"workspace-write": "workspace-write",
+		"full":            "agent-full-access",
+	} {
+		if got := sandboxModeID(policy); got != want {
+			t.Fatalf("sandboxModeID(%q) = %q, want %q", policy, got, want)
+		}
+		if sandboxModeID(policy) == "agent" {
+			t.Fatalf("sandboxModeID(%q) must never select the auto-review agent mode", policy)
+		}
+	}
+	// 即使会话暴露了 "agent" 模式但没有精确 "workspace-write"，也不得回落到 auto-review。
+	modes := sessionModes{AvailableModes: []modeInfo{{ID: "read-only"}, {ID: "agent"}, {ID: "agent-full-access"}}}
+	if id, ok := availableSandboxMode(agent.SandboxPolicy("workspace-write"), modes); ok {
+		t.Fatalf("workspace-write fell back to mode %q; must require exact workspace-write and never auto-review", id)
+	}
+}

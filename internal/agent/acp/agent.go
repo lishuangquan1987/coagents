@@ -332,8 +332,12 @@ func (d *Driver) initializeWithPolicy(ctx context.Context, cli *Client, policy a
 }
 
 // Handshake 启动入口执行一次 initialize 协商后回收该探测进程；不与 Run 共享子进程或 Client。
+// Run 已对任何 effective approval=ask 做 fail-closed 并强制关闭 request-permission 通道，
+// 因此 Handshake 也不广告 IntermediateAsk（即使 cfg.HostPolicy.RequestPermission=true），避免过度宣称。
 func (d *Driver) Handshake(ctx context.Context) (agent.Caps, error) {
-	sess, err := d.startSession(ctx, "", d.cfg.HostPolicy, d.effectiveApprovalPolicy("", ""), gateContext{})
+	hsPolicy := d.cfg.HostPolicy
+	hsPolicy.RequestPermission = false
+	sess, err := d.startSession(ctx, "", hsPolicy, d.effectiveApprovalPolicy("", ""), gateContext{})
 	if err != nil {
 		return agent.Caps{}, err
 	}
@@ -344,7 +348,7 @@ func (d *Driver) Handshake(ctx context.Context) (agent.Caps, error) {
 	}
 	hsCtx, hsCancel := context.WithTimeout(ctx, initTimeout)
 	defer hsCancel()
-	caps, _, _, err := d.initializeWithPolicy(hsCtx, sess.client, d.cfg.HostPolicy)
+	caps, _, _, err := d.initializeWithPolicy(hsCtx, sess.client, hsPolicy)
 	return caps, err
 }
 
