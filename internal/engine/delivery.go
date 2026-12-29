@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"coagents/internal/agent"
 	"coagents/internal/store"
@@ -162,6 +163,88 @@ func (e *reviewProtocolError) Error() string {
 
 func (e *reviewProtocolError) Unwrap() error { return e.feedErr }
 
+const dependentWorktreeSyncTimeout = 30 * time.Second
+
+// syncDependentMemberWorktreeBeforeLaunch 在 P7 自动计划依赖包首次启动前，把该成员的独立 worktree
+// 安全快进到 mission HEAD，使跨成员依赖包能真实看到上游依赖包已经审核通过并自动合并的改动。
+// P7d 为每个 coder 成员创建的 worktree 都从 run base 分叉；同成员后续包因共享 worktree 自然可见
+// 前序候选，但跨成员依赖包的 worktree 不会自动获得上游已发布改动（Round80 回归暴露的缺口）。
+//
+// 覆盖依赖包首次启动及“尚未产出候选”的显式恢复写者（step.resume 复制出的 StepKindResume，以及恢复提议
+// 可生成的 ColdStart/Continue）：它们都必须先看到上游已发布改动，否则清理现场后一键恢复就能绕过首启同步。
+// 已有候选/轮次（CodeVersion!=0 或 ReviewCandidateSHA/ApprovedSHA/MergeCommit 非空）的 rework/resume 不做
+// sync——那些 worktree 可能基于未合并候选，祖先检查会误拒。仅当所有声明依赖都已 PkgPublished 时执行。
+// 为不改写/丢失任何未合并候选，要求：成员 worktree 干净、检出规范成员分支、HEAD 是 mission HEAD 的祖先
+// （或已等于 mission HEAD）。只做 git merge --ff-only missionOID，不 cherry-pick、不 merge commit、不碰
+// mission/master 或写域预留。任一条件不满足就失败交人（fail-closed），绝不在缺少上游代码的旧 worktree 上启动依赖步骤。
+func (e *Engine) syncDependentMemberWorktreeBeforeLaunch(st *RunState, step *Step) error {
+	if st == nil || step == nil {
+		return nil
+	}
+	switch step.Kind {
+	case StepKindInitial, StepKindResume, StepKindColdStart, StepKindContinue:
+	default:
+		return nil
+	}
+	pkg := st.Packages[step.WorkPackageID]
+	if pkg == nil || !pkg.AutoReview || len(pkg.Depends) == 0 {
+		return nil
+	}
+	if step.Kind != StepKindInitial &&
+		(pkg.CodeVersion != 0 || pkg.ReviewCandidateSHA != "" || pkg.ApprovedSHA != "" || pkg.MergeCommit != "") {
+		// 依赖包已产出候选/进入审阅或发布后的恢复/重做不在首启同步范围：避免对 ahead 候选误做祖先快进。
+		return nil
+	}
+	for _, depID := range pkg.Depends {
+		dep := st.Packages[depID]
+		if dep == nil || dep.Status != PkgPublished {
+			return fmt.Errorf("依赖包 %s 尚未发布，拒绝启动依赖步骤 %s", depID, step.ID)
+		}
+	}
+	workDir := firstNonEmpty(step.Worktree, step.Cwd)
+	repo := firstNonEmpty(st.Repo, e.repo)
+	missionRef := firstNonEmpty(st.MissionRef, e.missionRef)
+	if workDir == "" || repo == "" || missionRef == "" {
+		return fmt.Errorf("依赖步骤 %s 缺少 worktree/repo/MissionRef，无法同步已发布上游改动", step.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dependentWorktreeSyncTimeout)
+	defer cancel()
+	head, err := gitRevParse(ctx, workDir, "HEAD")
+	if err != nil {
+		return fmt.Errorf("读取依赖步骤 %s 成员 worktree HEAD 失败: %w", step.ID, err)
+	}
+	missionOID, err := gitRevParse(ctx, repo, missionRef)
+	if err != nil {
+		return fmt.Errorf("读取 mission %s HEAD 失败，拒绝启动依赖步骤 %s: %w", missionRef, step.ID, err)
+	}
+	wantBranch := fmt.Sprintf("refs/heads/coagents/%s/%s", st.ID, step.MemberID)
+	actualBranch, berr := gitOutputRead(ctx, workDir, "symbolic-ref", "-q", "HEAD")
+	if berr != nil || strings.TrimSpace(actualBranch) != wantBranch {
+		return fmt.Errorf("依赖步骤 %s 的成员 worktree 未检出规范成员分支 %s（实际 %q）: %v；拒绝快进同步", step.ID, wantBranch, strings.TrimSpace(actualBranch), berr)
+	}
+	status, serr := gitOutputRead(ctx, workDir, "status", "--porcelain", "--untracked-files=all")
+	if serr != nil {
+		return fmt.Errorf("检查依赖步骤 %s 成员 worktree 是否干净失败: %w", step.ID, serr)
+	}
+	if strings.TrimSpace(status) != "" {
+		return fmt.Errorf("依赖步骤 %s 的成员 worktree 存在未提交/未跟踪改动，拒绝快进同步已发布依赖（保留现场交人）: %s", step.ID, status)
+	}
+	if head == missionOID {
+		return nil
+	}
+	if _, aerr := gitOutputRead(ctx, workDir, "merge-base", "--is-ancestor", head, missionOID); aerr != nil {
+		return fmt.Errorf("依赖步骤 %s 的成员 worktree HEAD %s 不是 mission %s 的祖先，不能安全快进同步已发布依赖（保留现场交人）: %w", step.ID, head, missionOID, aerr)
+	}
+	if _, merr := gitOutput(ctx, workDir, "merge", "--ff-only", "--no-edit", missionOID); merr != nil {
+		return fmt.Errorf("把已发布依赖快进同步到依赖步骤 %s 的成员 worktree 失败（保留现场）: %w", step.ID, merr)
+	}
+	newHead, nerr := gitRevParse(ctx, workDir, "HEAD")
+	if nerr != nil || newHead != missionOID {
+		return fmt.Errorf("依赖步骤 %s 快进同步后 worktree HEAD=%s，与 mission %s 不一致: %v", step.ID, newHead, missionOID, nerr)
+	}
+	return nil
+}
+
 func (e *Engine) launchStep(st *RunState, step *Step) error {
 	// 清除排队等待期间由 scheduler 写入的原因（成员在飞/写域冲突/依赖未发布等），
 	// 它不是本步的真实结果原因，不得被后续完成/失败 feed 当成终态说明。
@@ -181,6 +264,10 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	step.Cwd = firstNonEmpty(step.Cwd, workDir)
 	if step.Worktree == "" {
 		step.Worktree = workDir
+	}
+	// 跨成员依赖包启动前必须看到上游已发布改动；失败则绝不启动 Runner。
+	if serr := e.syncDependentMemberWorktreeBeforeLaunch(st, step); serr != nil {
+		return e.failStepLaunchAt(st, step, "sync-dependent-worktree", serr)
 	}
 	authDir := st.HandoffDir
 	if authDir == "" {
@@ -402,6 +489,11 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 // failStepLaunch 在 Runner 尚未启动时如实把步骤归约为 needs-human：不启动 Runner、不占写域/成员锁，
 // 记录 step.failed 审计与 system feed 消息并持久化。返回包装后的错误（feed 落盘失败已另行审计）。
 func (e *Engine) failStepLaunch(st *RunState, step *Step, err error) error {
+	return e.failStepLaunchAt(st, step, "seal-prompt", err)
+}
+
+// failStepLaunchAt 与 failStepLaunch 相同，但允许调用方如实标注未启动阶段（如 sync-dependent-worktree）。
+func (e *Engine) failStepLaunchAt(st *RunState, step *Step, stage string, err error) error {
 	reason := err.Error()
 	step.Status = StepNeedsHuman
 	step.Err = reason
@@ -421,7 +513,7 @@ func (e *Engine) failStepLaunch(st *RunState, step *Step, err error) error {
 	}
 	evRec, evErr := e.st.AppendEvent(st.ID, store.EventRecord{
 		Kind: "step.failed", StepID: step.ID, MemberID: string(step.MemberID), Body: reason, Origin: step.Origin,
-		Data: mustJSON(map[string]string{"stage": "seal-prompt", "error": err.Error()}),
+		Data: mustJSON(map[string]string{"stage": stage, "error": err.Error()}),
 	})
 	feedErr := e.feedStepStatus(st, step, evRec.Seq, "needs-human",
 		fmt.Sprintf("步骤 %s（成员 %s，类型 %s）未能启动，需人工处理：%s", step.ID, step.MemberID, step.Kind, reason))
