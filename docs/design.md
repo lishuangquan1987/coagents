@@ -1605,4 +1605,12 @@ runs/<run-id>/
 
 ---
 
+## 101. Round 88：Claude 最小重探仍 402（新 request_id）；CUA 真窗访问第三次超时 APP_ACCESS_TIMED_OUT；无代码/测试改动
+
+- **目标/结论**：Round87 全仓串行全绿后，本轮重探 Claude 余额并尝试补 M1 真窗证据。Claude CLI 2.1.358 最小直接 `claude -p` exit1 → `API Error: 402 Insufficient Balance (request_id: 9b2d5c0c-0f53-489e-b4d2-299bc0ea6b1e)`（新 id；Round86 7cbb...、Round84 ca4e...）；仅探测非完整 E2E，未跑完整 Claude coder+双 reviewer、无 Claude completed，Round77 完整路径 402 仍最新产品路径结果；未打印密钥/未改设置。CUA 能力可用（accessibility/screenRecording/systemInput=true、keyboard=['window']、sessionLocked=false），但 coagents 进程当前未运行；临时构建 `%TEMP%\coagents-r88.exe`（25,674,752B，exit0，不写仓库）后 `cua.getApp` 返回 **`APP_ACCESS_TIMED_OUT`**（用户未响应、访问未授予）；按规则不重试/不绕过，未启动窗口/未采集截图、可访问树或输入；删除临时 exe，无 coagents 残留。M1 real-window 仍 BLOCKED（第三次 CUA 审批超时）；real-entry/install BLOCKED、M3 真窗未跑。无生产/测试改动；Round87 干净全仓串行全绿保持最新验证。
+- **Claude/证据/边界**：`round88-claude-balance-probe.log` 记录 2.1.358、minimal `claude -p` exit1、402 新 request_id `9b2d5c0c-0f53-489e-b4d2-299bc0ea6b1e`、unrecognized_model 提示，无密钥/无 settings 改；`round88-cua-window-attempt.log` 记录 capabilities/listApps/无 coagents 进程/构建临时 exe/`cua.getApp` `APP_ACCESS_TIMED_OUT`/未启动/未重试/清理。无生产/测试改动；code/test **0**；docs **4 files +24/-3**（H+10、D+8、M3+2、m1+4/-3）；总 **4 files +24/-3**；行数 H2208/D1616/M186/m1 67。证据 `round88-blocker-reprobe` 当前 **4=4 logs+0 非logs**（2 probe logs + observation + summary）；计划一 docs 提交+有界 push 留证 +4 txt→最终 **8=4 logs+4 非logs**（以实际为准）；无本轮 harness/仓库外残留、旧证据未动、密钥 exact/pattern 0 命中。工作树外部指令更新 `AGENTS.md`（+2/-0）非本轮改动、保持独立未提交。Claude 402 未解除、无 completed；M1 三门/M3 真窗未跑保持；codex/reasonix pending；仍 DSH-only 同实例；非产品门 PASS。
+- **终核**：task-213 全新独立只读审核者 review-r88 **通过（0C/0I，2 条非阻断 O）**。独立核实 HEAD=origin `e2260d4...`；4 docs +24/-3（H+10/D+8/M3+2/m1+4/-3，H2208/D1616/M186/m1 67）+ 外部 AGENTS.md +2/-0 未暂存；Claude 日志 1094B SHA `CD2E9C05...A07A`（2.1.358、minimal exit1、402 新 request_id 9b2d5c0c...、无完整 E2E/completed/密钥/settings 改）；CUA 日志 2409B SHA `B9F8369D...DCFF`（capabilities/listApps 无 coagents、临时 exe 25,674,752B build exit0 不写仓库、APP_ACCESS_TIMED_OUT 未授权/不重试、未启动/未采集截图或可访问树/输入、当前 exe absent/无 coagents 进程/证据 4=4 logs 无伪造产物）；M1 三门/M3 边界、docs 统计/行数/占位/历史口径/AGENTS 披露、证据 4→计划 8=4+4、旧证据未动、密钥 credential 0（仅测试名 sk- 假阳性）、diffcheck/LF 均核。非阻断可选：O-1 m3 历史“两次”与 m1 累计“三次”属不同口径（无矛盾，可后续加限定）；O-2 Round87 历史“最新 Round86 402”为时点叙述（当前态已更新 Round88，无当前陈旧）。无 C/I；仍非产品门 PASS；提交/推送留证见 round88-final-git-log.txt/round88-push-status.txt。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
