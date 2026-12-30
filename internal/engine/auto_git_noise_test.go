@@ -1,6 +1,9 @@
 package engine
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 // TestAutoGitStripKnownWindowsNoise 锁定测试夹具对已登记 Windows git.exe 噪声的清洗：
 // 成功命令的输出只删除噪声行，绝不得改写/截断真实 OID 或提交摘要。
@@ -36,5 +39,19 @@ func TestAutoGitStripKnownWindowsNoise(t *testing.T) {
 		if !autoGitNoisyText(s) {
 			t.Fatalf("known Windows git noise %q must be recognized", s)
 		}
+	}
+}
+
+func TestT13RetryNoisyRetriesTransientKnownWindowsNoise(t *testing.T) {
+	calls := 0
+	t13RetryNoisy(t, "transient noise fixture", func() error {
+		calls++
+		if calls < 3 {
+			return errors.New("git worktree add failed: exit status 0xe06d7363")
+		}
+		return nil
+	})
+	if calls != 3 {
+		t.Fatalf("已知 Windows Git 瞬态噪声应重试直至成功，实际调用 %d 次", calls)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"coagents/internal/agent"
 	"coagents/internal/store"
@@ -52,6 +53,38 @@ func t13Write(t *testing.T, dir, rel, content string) {
 	}
 }
 
+// t13RetryNoisy 只对测试夹具里已登记的 Windows git.exe 瞬态噪声（见 autoGitNoisyText）做有限重试；
+// 其它错误立即 t.Fatal，避免掩盖真实的分支/worktree/Git 错误。
+// 生产 worktree.Manager 在 attach 失败时已自行回滚本次新建的分支/worktree，这里不改生产语义。
+func t13RetryNoisy(t *testing.T, what string, op func() error) {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		err := op()
+		if err == nil {
+			return
+		}
+		if !autoGitNoisyText(err.Error()) {
+			t.Fatalf("%s: %v", what, err)
+		}
+		lastErr = err
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("%s failed after retries (Windows git noise persists): %v", what, lastErr)
+}
+
+// t13CreateMemberWorktree 是测试夹具创建成员 worktree 的唯一入口：仅对已登记 Windows Git 噪声重试。
+func t13CreateMemberWorktree(t *testing.T, wm *worktree.Manager, memberID, baseOID string) worktree.MemberWorktree {
+	t.Helper()
+	var mw worktree.MemberWorktree
+	t13RetryNoisy(t, "create member worktree "+memberID, func() error {
+		var err error
+		mw, err = wm.CreateMemberWorktreeAt(context.Background(), memberID, baseOID)
+		return err
+	})
+	return mw
+}
+
 func t13Setup(t *testing.T, runID string) *t13Env {
 	t.Helper()
 	ctx := context.Background()
@@ -71,19 +104,13 @@ func t13Setup(t *testing.T, runID string) *t13Env {
 		t.Fatal(err)
 	}
 	missionDir := filepath.Join(t.TempDir(), "mission-wt")
-	if err := wm.CreateMissionWorktree(ctx, missionDir); err != nil {
-		t.Fatal(err)
-	}
+	t13RetryNoisy(t, "create mission worktree", func() error { return wm.CreateMissionWorktree(ctx, missionDir) })
 	return &t13Env{repo: repo, base: base, runID: runID, wm: wm, missionDir: missionDir}
 }
 
 func (e *t13Env) candidate(t *testing.T, memberID, rel, content string) (string, string) {
 	t.Helper()
-	ctx := context.Background()
-	mw, err := e.wm.CreateMemberWorktree(ctx, memberID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mw := t13CreateMemberWorktree(t, e.wm, memberID, "")
 	t13Write(t, mw.Path, rel, content)
 	t13Git(t, mw.Path, "add", rel)
 	t13Git(t, mw.Path, "commit", "-m", "candidate "+memberID)

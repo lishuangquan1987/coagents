@@ -87,10 +87,7 @@ func TestManualApproveDoesNotOverridePermissionsOrConflict(t *testing.T) {
 	t13Write(t, env.missionDir, "conflict-shared.txt", "mission line\n")
 	t13Git(t, env.missionDir, "add", "conflict-shared.txt")
 	t13Git(t, env.missionDir, "commit", "-m", "mission conflict base")
-	mwC, err := env.wm.CreateMemberWorktreeAt(ctx, "coder-conf", env.base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mwC := t13CreateMemberWorktree(t, env.wm, "coder-conf", env.base)
 	t13Write(t, mwC.Path, "conflict-shared.txt", "candidate line\n")
 	t13Git(t, mwC.Path, "add", "conflict-shared.txt")
 	t13Git(t, mwC.Path, "commit", "-m", "cand conflict edit")
