@@ -730,8 +730,9 @@ func TestBackendP7MissingMetaBlocksMergeCard(t *testing.T) {
 // TestBackendP7SameMemberDependentPackagesMergeThroughM3 覆盖同成员两包（depends 链）的真实 Backend/M3 流程：
 // 仅配置一个 coder 成员 coder.c1；plan 两个包都指派 coder.c1、WP-2 depends WP-1（P7d 校验要求同成员多包有 depends）。
 // analyst(fake Runner 写真实 outbox) → 真实 P7b 自动派发 → WP-1 在 coder.c1 唯一成员 worktree 提交/自动审阅(pass)/
-// pending → M3 危险确认真实 package.merge → WP-2 放行并在同一 worktree 的 WP-1 候选之上提交（git merge-base 审计基点
-// 应为 cand1 而非 run base）→ 自动审阅(pass)/pending → M3 第二次真实合并。断言真实 Git parents/内容/审计基点/
+// pending → M3 危险确认真实 package.merge → WP-2 放行时同一 worktree 先按 Round80 依赖包首启同步快进到 WP-1
+// 人工 merge（merge1），再在 merge1 之上提交 src/b.txt（autoAuditBase=merge-base(missionHead=merge1,cand2)=merge1，
+// 不能复用 run 初始 base 或过时的 cand1 审计基点）→ 自动审阅(pass)/pending → M3 第二次真实合并。断言真实 Git parents/内容/审计基点/
 // 调用序列与 M3 卡；脚本 Runner 不经过 AgentRunner Admit 门，也不调用真实模型/DSH 自动提交（那是真实 E2E 范围）。
 func TestBackendP7SameMemberDependentPackagesMergeThroughM3(t *testing.T) {
 	plan := p7ePlanJSON(
@@ -803,7 +804,7 @@ func TestBackendP7SameMemberDependentPackagesMergeThroughM3(t *testing.T) {
 		t.Fatalf("WP-2 尚未合并，mission 不应出现 src/b.txt：err=%v", err)
 	}
 
-	// 2) WP-2 放行：同一 coder.c1 共享 worktree 在 cand1 之上提交 src/b.txt。
+	// 2) WP-2 放行：同一 coder.c1 共享 worktree 先快进同步到 WP-1 merge1，再在其上提交 src/b.txt。
 	pkg2 := p7eWaitPending(t, e, "WP-2")
 	rr = e.run()
 	if rr.NeedsHuman || rr.Reason != "" || rr.PlanRejectedReason != "" {
@@ -820,10 +821,11 @@ func TestBackendP7SameMemberDependentPackagesMergeThroughM3(t *testing.T) {
 	}
 	cand2 := p7eGitOut(t, wt, "rev-parse", "HEAD")
 	if cand2 == e.base || cand2 == cand1 || cand2 != pkg2.PendingCandidateSHA || cand2 != pkg2.ApprovedSHA {
-		t.Fatalf("WP-2 候选应是在 cand1 之上的新提交且等于 pending：cand2=%s cand1=%s base=%s", cand2, cand1, e.base)
+		t.Fatalf("WP-2 候选应是在 WP-1 merge1 之上的新提交且等于 pending：cand2=%s merge1=%s cand1=%s base=%s", cand2, merge1, cand1, e.base)
 	}
-	// cand2 必须包含 WP-1 的提交内容（同一共享 worktree 链式提交）。
-	p7eGitOut(t, wt, "merge-base", "--is-ancestor", cand1, cand2) // 无输出；失败时 p7eGitOut 会 Fatal。
+	// WP-2 候选必须基于已人工发布的 merge1（Round80 依赖包首启快进同步，同成员同样生效），因此包含 WP-1 内容。
+	p7eGitOut(t, wt, "merge-base", "--is-ancestor", merge1, cand2) // 无输出；失败时 p7eGitOut 会 Fatal。
+	p7eGitOut(t, wt, "merge-base", "--is-ancestor", cand1, cand2)
 	p7eGitOut(t, wt, "cat-file", "-e", cand2+":src/a.txt")
 	rv2 := p7eStepsOf(rr, "WP-2", engine.StepKindReview)
 	if len(rv2) != 1 || rv2[0].Status != engine.StepDone || rv2[0].MemberID != "reviewer.r2" ||
@@ -834,11 +836,11 @@ func TestBackendP7SameMemberDependentPackagesMergeThroughM3(t *testing.T) {
 	if !ok || pc2.Published || pc2.CandidateSHA != cand2 || pc2.Digest != pkg2.PendingDigest || pc2.MergeCommit != "" {
 		t.Fatalf("WP-2 pending 应绑定精确候选 cand2/摘要且未发布：ok=%v pc=%+v", ok, pc2)
 	}
-	// 关键：同成员第二包的审计/审批基点必须是 cand1（merge-base(missionHead=merge1, cand2)），不能复用 run 初始 base；
-	// 否则 AuditDiff 会把 WP-1 的 src/a.txt 误判越界，或把审批证据错配到 base。
-	if pc2.ReviewedBase != cand1 {
-		t.Fatalf("WP-2 pending 的审计基点应为 WP-1 候选 cand1（同成员链 merge-base），got=%q want=%q (runBase=%s)",
-			pc2.ReviewedBase, cand1, e.base)
+	// 关键：同成员第二包的审计/审批基点必须是当前审计基点 merge1（merge-base(missionHead=merge1, cand2)），
+	// 不能复用 run 初始 base 或旧的 cand1；否则 AuditDiff 会把 WP-1 的 src/a.txt 误判越界，或把审批证据错配。
+	if pc2.ReviewedBase != merge1 {
+		t.Fatalf("WP-2 pending 的审计基点应为 WP-1 人工 merge1（merge-base(missionHead=merge1, cand2)），got=%q want=%q runBase=%s",
+			pc2.ReviewedBase, merge1, e.base)
 	}
 	// WP-2 pending 时仅 WP-2 merge 动作 enabled；WP-1 卡为只读 published。
 	view = e.m3.View()
