@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,26 +55,33 @@ func t13Write(t *testing.T, dir, rel, content string) {
 }
 
 // t13RetryNoisy 只对测试夹具里已登记的 Windows git.exe 瞬态噪声（见 autoGitNoisyText）做有限重试；
-// 其它错误立即 t.Fatal，避免掩盖真实的分支/worktree/Git 错误。
+// 其它错误立即失败，避免掩盖真实的分支/worktree/Git 错误。
 // 生产 worktree.Manager 在 attach 失败时已自行回滚本次新建的分支/worktree，这里不改生产语义。
 func t13RetryNoisy(t *testing.T, what string, op func() error) {
 	t.Helper()
+	if err := t13RetryNoisyErr(what, op); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// t13RetryNoisyErr 是 t13RetryNoisy 的错误返回核心，便于直接断言非噪声立即失败与噪声耗尽两个分支。
+func t13RetryNoisyErr(what string, op func() error) error {
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		err := op()
 		if err == nil {
-			return
+			return nil
 		}
 		if !autoGitNoisyText(err.Error()) {
-			t.Fatalf("%s: %v", what, err)
+			return fmt.Errorf("%s: %w", what, err)
 		}
 		lastErr = err
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("%s failed after retries (Windows git noise persists): %v", what, lastErr)
+	return fmt.Errorf("%s failed after retries (Windows git noise persists): %w", what, lastErr)
 }
 
-// t13CreateMemberWorktree 是测试夹具创建成员 worktree 的唯一入口：仅对已登记 Windows Git 噪声重试。
+// t13CreateMemberWorktree 是 t13 测试夹具创建成员 worktree 的唯一入口：仅对已登记 Windows Git 噪声重试。
 func t13CreateMemberWorktree(t *testing.T, wm *worktree.Manager, memberID, baseOID string) worktree.MemberWorktree {
 	t.Helper()
 	var mw worktree.MemberWorktree

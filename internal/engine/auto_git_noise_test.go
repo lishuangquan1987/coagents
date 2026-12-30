@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +54,63 @@ func TestT13RetryNoisyRetriesTransientKnownWindowsNoise(t *testing.T) {
 	})
 	if calls != 3 {
 		t.Fatalf("已知 Windows Git 瞬态噪声应重试直至成功，实际调用 %d 次", calls)
+	}
+}
+
+// 非噪声错误必须第一次就失败：重试只会掩盖真实的分支/worktree/Git 错误。
+func TestT13RetryNoisyFailsImmediatelyOnNonNoiseError(t *testing.T) {
+	calls := 0
+	err := t13RetryNoisyErr("non-noise fixture", func() error {
+		calls++
+		return errors.New("git worktree add failed: exit status 128")
+	})
+	if err == nil {
+		t.Fatal("非噪声错误不得被吞掉")
+	}
+	if calls != 1 {
+		t.Fatalf("非噪声错误应立即失败，实际调用 %d 次", calls)
+	}
+	if got, want := err.Error(), "non-noise fixture: git worktree add failed: exit status 128"; got != want {
+		t.Fatalf("非噪声错误文案 = %q, want %q", got, want)
+	}
+}
+
+// 已登记噪声重试前先遇到真实错误时，不得继续重试到上限。
+func TestT13RetryNoisyStopsOnRealErrorAfterNoise(t *testing.T) {
+	calls := 0
+	err := t13RetryNoisyErr("mixed fixture", func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("runtime error R6016 - not enough space for thread data")
+		}
+		return errors.New("git worktree add failed: exit status 128")
+	})
+	if err == nil || !strings.Contains(err.Error(), "exit status 128") {
+		t.Fatalf("噪声后的真实错误应原样返回，实际 err=%v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("遇到真实错误后应停止重试，实际调用 %d 次", calls)
+	}
+	if strings.Contains(err.Error(), "failed after retries") {
+		t.Fatalf("真实错误不得被报成重试耗尽: %v", err)
+	}
+}
+
+// 已登记噪声连续出现时最多尝试 4 次，耗尽后返回明确的重试耗尽错误。
+func TestT13RetryNoisyFailsAfterFourNoiseAttempts(t *testing.T) {
+	calls := 0
+	noise := errors.New("git worktree add failed: exit status 0xe06d7363")
+	err := t13RetryNoisyErr("persistent noise fixture", func() error {
+		calls++
+		return noise
+	})
+	if err == nil {
+		t.Fatal("持续噪声耗尽后必须返回错误")
+	}
+	if calls != 4 {
+		t.Fatalf("持续噪声应恰好尝试 4 次，实际调用 %d 次", calls)
+	}
+	if !strings.Contains(err.Error(), "persistent noise fixture failed after retries (Windows git noise persists):") || !errors.Is(err, noise) {
+		t.Fatalf("重试耗尽错误应包含说明与最后错误，实际 err=%v", err)
 	}
 }
