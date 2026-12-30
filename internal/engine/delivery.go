@@ -290,13 +290,14 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 	foreignBefore, _ := snapshotForeignOutboxes(workDir, step.MemberID)
 
 	// 冻结步骤绑定到成员当前后端会话（冷启动新建会话绝不回填旧 BackendSessionID）。
-	// 审阅步骤无论会话来自预置/持久 queued 重放还是成员当前绑定，都在 launch 前按本步 worktree 再核验：
-	// 审阅成员跨工作包工作时，前一次审阅会话可能创建/记录在另一个 coder worktree（DSH 只读 outbox 根
-	// = <worktree>/.coagents/outbox/<member> 被记录为会话 cwd）。跨 worktree 续跑会被 DSH 拒绝
-	// （session recorded in ... not ...），不能把它当作本 worktree 会话；此步新开后端会话。
+	// 审阅步骤与 P7f 终验步骤无论会话来自预置/持久 queued 重放还是成员当前绑定，都在 launch 前按本步
+	// worktree 再核验：跨 worktree 时旧会话可能记录在另一个 outbox 根（DSH 只读 outbox 根
+	// = <worktree>/.coagents/outbox/<member> 被记录为会话 cwd；终验步骤固定跨到 MissionDir）。跨 worktree
+	// 续跑会被 DSH 拒绝（session recorded in ... not ...），必须丢弃该会话、以 fresh session 启动。
 	if !step.ColdStarted && step.Kind != StepKindColdStart {
 		reviewWt := firstNonEmpty(step.Worktree, step.Cwd)
-		if step.Kind == StepKindReview && step.BackendSessionID != "" &&
+		checkSessionWorktree := step.Kind == StepKindReview || e.isFinalVerdictStep(st, step)
+		if checkSessionWorktree && step.BackendSessionID != "" &&
 			!reviewSessionReusableForWorktree(st, step.MemberID, step.BackendSessionID, reviewWt, step.ID) {
 			step.BackendSessionID = ""
 			step.Origin = originForSession("")
@@ -304,7 +305,7 @@ func (e *Engine) launchStep(st *RunState, step *Step) error {
 		if step.BackendSessionID == "" {
 			if mb, ok := sess.Bindings[string(step.MemberID)]; ok {
 				step.BackendSessionID = mb.BackendSessionID
-				if step.Kind == StepKindReview && step.BackendSessionID != "" &&
+				if checkSessionWorktree && step.BackendSessionID != "" &&
 					!reviewSessionReusableForWorktree(st, step.MemberID, step.BackendSessionID, reviewWt, step.ID) {
 					step.BackendSessionID = ""
 				}

@@ -55,10 +55,11 @@ func reviewSessionRecordedWorktree(st *RunState, member agent.MemberID, sessionI
 	return ""
 }
 
-// reviewSessionReusableForWorktree 判断审阅步骤是否可继承成员当前的后端会话。DSH 只读 outbox 根模式把
+// reviewSessionReusableForWorktree 判断审阅/终验步骤是否可继承成员当前的后端会话。DSH 只读 outbox 根模式把
 // 进程 cwd 设为 <worktree>/.coagents/outbox/<member> 并绑定会话；同一 reviewer 成员跨不同包的 coder worktree
-// 审阅时续用旧会话会被拒绝（session was recorded in <old worktree outbox>, not <new>）。只有找不到会话的
-// 真实使用记录（例如会话由冻结绑定预置、尚未跑过步骤）或记录的 worktree 与本次一致（同包 re-review）才可复用。
+// 审阅时续用旧会话会被拒绝（session was recorded in <old worktree outbox>, not <new>）；P7f 自动 analyst 终验
+// 步骤从初始 worktree 跨到 MissionDir 时同理。只有找不到会话的真实使用记录（例如会话由冻结绑定预置、尚未跑过
+// 步骤）或记录的 worktree 与本次一致（同包 re-review/同 worktree 续跑）才可复用。
 func reviewSessionReusableForWorktree(st *RunState, member agent.MemberID, sessionID, worktree, excludeStepID string) bool {
 	if strings.TrimSpace(sessionID) == "" {
 		return false

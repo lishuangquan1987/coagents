@@ -143,15 +143,23 @@ func (e *Engine) advanceFinalVerdictForRun(st *RunState) bool {
 	authority := mustLoadAuthorityHandoff(e.st.RunDir(st.ID))
 	cwd := firstNonEmpty(st.MissionDir, mb.Cwd, sess.Dir)
 	worktree := firstNonEmpty(st.MissionDir, mb.Worktree, mb.Cwd, sess.Dir)
+	// P7f 终验步骤固定在 MissionDir（已合并 mission worktree）运行；analyst 初始会话记录在初始 worktree
+	// （真实 DSH 为 <初始 worktree>/.coagents/outbox/<member>）。若所绑定的会话已在一个不同的 worktree
+	// 实际完成过步骤，续用会被 DSH 以 "session ... was recorded in <old outbox>, not <new>" 拒绝，
+	// 导致终验步启动失败/needs-human。此类不可复用会话必须丢弃、以 fresh session 执行只读终验。
+	verdictSession := mb.BackendSessionID
+	if verdictSession != "" && !reviewSessionReusableForWorktree(st, member, verdictSession, worktree, "") {
+		verdictSession = ""
+	}
 	spec := StepSpec{
 		ID: stepID, RunID: st.ID, SessionID: st.SessionID,
 		MemberID: member, RoleID: role.RoleID,
 		Cwd: cwd, Worktree: worktree,
 		AgentID: mb.AgentID, Driver: mb.Driver, Entry: mb.Entry, EntryVersion: mb.EntryVersion,
-		BackendSessionID: mb.BackendSessionID,
+		BackendSessionID: verdictSession,
 		Prompt:           buildFinalVerdictPrompt(st, sess, authority),
 		Kind:             StepKindContinue,
-		Origin:           originForSession(mb.BackendSessionID),
+		Origin:           originForSession(verdictSession),
 		ReadOnly:         true,
 		ActionPlan: agent.ActionPlan{
 			ID: "ap-final-verdict-" + st.ID, MemberID: string(member),

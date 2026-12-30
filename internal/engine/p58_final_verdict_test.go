@@ -309,7 +309,9 @@ func TestP58AutoFinalVerdictPassFullChain(t *testing.T) {
 	if sess := f.e.Projection().Sessions[f.sid]; fs.FrozenRulesDigest == "" || fs.FrozenRulesDigest != sess.RulesDigest {
 		t.Fatalf("终验步 FrozenRulesDigest 不符: %q vs %q", fs.FrozenRulesDigest, sess.RulesDigest)
 	}
-	if !p58ContainsString(fs.OutboxOwns, "outbox/verdict.json") || fs.Kind != StepKindContinue || fs.Origin != "resume" {
+	// 初始 analyst 会话记录在夹具的 initDir，终验步固定运行在 MissionDir（两者不同）；跨 worktree 不得续用
+	// 旧会话（真实 DSH 会拒绝），应以 fresh session 启动，故 Origin=new、BackendSessionID 为空。
+	if !p58ContainsString(fs.OutboxOwns, "outbox/verdict.json") || fs.Kind != StepKindContinue || fs.Origin != "new" || fs.BackendSessionID != "" {
 		t.Fatalf("终验步 OutboxOwns/Kind/Origin 不符: %+v", fs.StepSpec)
 	}
 	if len(fs.HandoffInput["spec.md"]) == 0 || len(fs.HandoffInput["plan.json"]) == 0 {
@@ -434,6 +436,43 @@ func TestP58AutoFinalVerdictPassFullChain(t *testing.T) {
 	}
 	if final := p7Run(f.e, runID); !final.Finished {
 		t.Fatalf("显式 run.finish 后应 Finished: %+v", final)
+	}
+}
+
+// TestP58FinalVerdictFreshSessionWhenAnalystWorktreeDiffers 是 Round85 真实 P7f 缺陷的回归：
+// 真实 DSH 只读 outbox 根模式会把 analyst 初始会话记录在 <初始 worktree>/.coagents/outbox/analyst.dsh；
+// 终验步骤固定运行在 MissionDir（已合并 mission worktree），若仍携带初始会话，DSH 会以
+// "session ... was recorded in <old outbox>, not <mission-wt outbox>" 拒绝启动导致终验 failed/needs-human。
+// 因此跨 worktree 的自动终验必须丢弃不可复用会话、以 fresh session 启动（Origin=new），不能把旧会话传下去。
+func TestP58FinalVerdictFreshSessionWhenAnalystWorktreeDiffers(t *testing.T) {
+	const runID = "run-p58-fresh-verdict-session"
+	plan := p58PlanJSON(true,
+		p7PkgSpec{ID: "WP-1", Goal: "实现 A 模块", Owns: []string{"src/a.txt"}, ACs: []string{"AC-1"}},
+		p7PkgSpec{ID: "WP-2", Goal: "实现 B 模块", Owns: []string{"src/b.txt"}, Depends: []string{"WP-1"}, ACs: []string{"AC-2"}},
+	)
+	var verdictCalls int
+	script := &p58VerdictScript{fn: func(_ int, spec StepSpec) (string, bool) {
+		verdictCalls++
+		if spec.BackendSessionID != "" {
+			t.Errorf("终验跨 worktree 不得续用已记录在旧 worktree 的 analyst 会话: BackendSessionID=%q", spec.BackendSessionID)
+		}
+		if spec.Origin != "new" {
+			t.Errorf("终验跨 worktree 应使用 fresh session (Origin=new)，实际 Origin=%q", spec.Origin)
+		}
+		return p58PassVerdict("AC-1", "AC-2"), true
+	}}
+	runner := newP58Runner(p7SpecTwoAC, plan, script)
+	f := startP58Fixture(t, runID, p58Roles([]string{"c1"}, []string{"r1"}), runner)
+	rr := p58WaitFinalVerdict(t, f, runID, "pass")
+	if rr.NeedsHuman {
+		t.Fatalf("跨 worktree 终验应使用 fresh session 正常 pass，不应 needs-human: reason=%q", rr.Reason)
+	}
+	if rr.FinalVerdictOverall != "pass" || rr.FinalVerdictDigest == "" || verdictCalls != 1 {
+		t.Fatalf("fresh-session 终验未正常 pass: overall=%q digest=%q calls=%d", rr.FinalVerdictOverall, rr.FinalVerdictDigest, verdictCalls)
+	}
+	fs := rr.Steps[rr.FinalVerdictStepID]
+	if fs == nil || fs.Status != StepDone || fs.BackendSessionID != "" || fs.Origin != "new" {
+		t.Fatalf("终验步应丢弃不可复用旧会话并用 fresh session 完成: %+v", fs)
 	}
 }
 
