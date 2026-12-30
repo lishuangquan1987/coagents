@@ -323,10 +323,7 @@ func TestMergeConflictMarksNeedsHumanAndKeepsWork(t *testing.T) {
 	ctx := context.Background()
 	env := t13Setup(t, "r-conflict")
 	// 候选分支基于 base 把 shared.txt 改为 candidate 版本。
-	mw, err := env.wm.CreateMemberWorktree(ctx, "coder-c")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mw := t13CreateMemberWorktree(t, env.wm, "coder-c", "")
 	t13Write(t, mw.Path, "shared.txt", "candidate version\n")
 	t13Git(t, mw.Path, "commit", "-am", "candidate edit shared")
 	candSHA := t13Git(t, mw.Path, "rev-parse", "HEAD")
