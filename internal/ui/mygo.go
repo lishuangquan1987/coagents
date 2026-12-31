@@ -964,7 +964,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 				// 放在群聊/卡片区之后而非规则选择器之后：完整角色团队（3 个模板 + 新建入口 + 每行编辑/恢复）
 				// 会在 1584×1067 首屏把待确认合并的“确认合并（需确认）”推到固定 footer 下，破坏既有首击可达；
 				// 与“本机 Agent CLI”总览同理，配置类长内容让位于当前会话/卡片，滚动区仍可随时滚到。
-				ui.Dynamic(func() {
+				// 用 DynamicOn 只跟随角色团队签名：周期 rev 刷新群聊/进度时不重建本区 ant.Select，
+				// 否则其内部 hover/focus/open 信号会被重置，悬停边框闪烁且下拉刚打开就收起。
+				ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
 					v := snapshot()
 					renderM3RoleTeams(v, actions, roleSigs)
 				})

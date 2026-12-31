@@ -67,6 +67,26 @@ type RoleDeleteView struct {
 	Workspace string
 }
 
+// m3RoleTeamsSignature 是角色团队区的重绘 key：只覆盖本区实际读取的视图字段（目录可编辑标记、
+// 角色模板、发现实例、删除确认、当前角色编辑草稿），不包含群聊气泡、卡片、运行按钮、详情等无关内容。
+// 若不从整页 rev 的无条件重建中隔离，每次周期刷新都会重建 ant.Select：其内部 hover/focus/open 信号
+// 被新实例替换，表现为悬停边框闪烁、下拉刚展开就被收起。签名随本区数据变化，仍会及时更新。
+func m3RoleTeamsSignature(v M3View) string {
+	key := struct {
+		RoleCatalogEditable bool
+		RoleTemplates       []RoleTemplateSummary
+		DiscoveryInstances  []DriverInstance
+		RoleDelete          *RoleDeleteView
+		RoleEdit            *RoleEditView
+	}{v.RoleCatalogEditable, v.RoleTemplates, v.DiscoveryInstances, v.RoleDelete, v.RoleEdit}
+	b, err := json.Marshal(key)
+	if err != nil {
+		// 这些字段都是普通数据，实际不可达；未来若出现不可序列化字段，用包含值与错误的保守字符串（不保证每次变化）。
+		return fmt.Sprintf("!marshal:%v|%d|%d|%v|%v", err, len(v.RoleTemplates), len(v.DiscoveryInstances), v.RoleDelete, v.RoleEdit)
+	}
+	return string(b)
+}
+
 // cloneDriverInstances 深拷贝发现实例切片（含 Missing/Models），M3View.DiscoveryInstances 不与投影共享底层数组。
 func cloneDriverInstances(in []DriverInstance) []DriverInstance {
 	if in == nil {
