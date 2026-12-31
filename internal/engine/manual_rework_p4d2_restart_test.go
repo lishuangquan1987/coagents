@@ -509,9 +509,10 @@ func TestManualReworkRestartRecoveryAndDisableAutoResumeQueued(t *testing.T) {
 		// scopeIntentID，而不是 "scope-"+rework step ID（该独立 intent 已不存在）。并断言它确实是初始写者 intent。
 		runForIntent := e.Projection().Runs[runID]
 		autoReworkScopeIntent := scopeIntentID(runForIntent.Steps[autoReworkID])
-		initialWriterID := manualReworkSteps(runForIntent, pkgID, StepKindInitial)[0].ID
-		if autoReworkScopeIntent != "scope-"+initialWriterID {
-			t.Fatalf("自动打回必须继承初始写者共享写域预留：got=%q initial=%q want=%q", autoReworkScopeIntent, initialWriterID, "scope-"+initialWriterID)
+		initialWriter := manualReworkSteps(runForIntent, pkgID, StepKindInitial)[0]
+		wantInitialIntent := scopeIntentID(&initialWriter)
+		if autoReworkScopeIntent != wantInitialIntent {
+			t.Fatalf("自动打回必须继承初始写者共享写域预留：got=%q initialStep=%q want=%q", autoReworkScopeIntent, initialWriter.ID, wantInitialIntent)
 		}
 		// 模拟崩溃点：停证已持久化、step 仍 cancelling（finishStep/advance 尚未运行）；随后落盘修改为 step=cancelled，并收口 Scope 为 Settled。
 		root := e.Store().Root()

@@ -1569,6 +1569,16 @@ func scopeIntentID(s *Step) string {
 	return "scope-" + s.ID
 }
 
+// runScopedScopeIntentID 为新步骤生成含 runID 的 IntentID：默认数据根用 scope-<runID>-<stepID>，
+// 显式共享 ScopeDir 时再加数据根命名空间前缀。包步骤/审阅/打回等 ID 可能在不同 run 间重复
+// （如重启后 e.seq 重置又生成 step-pkg-WP-1-3），旧 run 遗留的 active 预留不应被新 run 的步骤认领。
+func runScopedScopeIntentID(namespace, runID, stepID string) string {
+	if namespace != "" {
+		return "scope-" + namespace + "-" + runID + "-" + stepID
+	}
+	return "scope-" + runID + "-" + stepID
+}
+
 // scopeIntentNamespaceForStore 为“显式共享 ScopeDir”的 Engine 派生数据根命名空间。
 // 桌面/CLI engine 后端把 ScopeDir 指向 <GlobalDir>/scope-barriers，与 LocalEngine 的只读准入门共享墓碑；
 // 但不同 -data-dir 的数据根各自生成 ws-1-run-1 与相同 step ID，新数据根会误撞旧数据根遗留的
@@ -1720,21 +1730,54 @@ func (e *Engine) reserveScopeTombstone(st *RunState, s *Step) error {
 	if s.ActionPlan.WriteKeys.Complete && len(s.ActionPlan.WriteKeys.Keys) == 0 && len(outboxDomainKeys(st, s)) == 0 {
 		return nil
 	}
-	// 显式共享 ScopeDir 的 Engine：首次预留时把数据根命名空间固化进 Step.ScopeIntentID（见字段注释）。
-	// 兼容旧版本持久化的未命名空间预留：只有本 Engine 启动时从本 store 载入的既有步骤（legacyScopeSteps）
-	// 才可沿用旧 ID（s.ScopeIntentID 留空 → scopeIntentID 仍返回 "scope-"+s.ID），否则重启旧 run 的取消/收口
-	// 会看不到旧墓碑而重复新建同键预留，随后被旧墓碑以“未释放写域重叠”误阻断。本进程新建的 run/step
-	// （即使同一仓库、同 step ID）一律 salted：否则另一数据根（同 repo）的 legacy 墓碑会被新根误采用/阻断。
-	if s.ScopeIntentID == "" && e.scopeIntentNamespace != "" {
-		legacy := "scope-" + s.ID
+	// 新步骤 IntentID 的唯一性：历史只按 stepID（默认）或 数据根命名空间+stepID（共享）派生，而包步骤等
+	// ID 含进程内重置的 e.seq；同一数据根重启后的新 run 会再次生成 step-pkg-WP-1-3 等 ID，旧 run 尚未
+	// 释放的 active 预留与新步骤撞同一 IntentID，scope gate 会拿旧 run 写键核对本 run 动作并误拒
+	// （真实窗口：ws-1 needs-human 未释放 → ws-2 新 run 的 WP-1 在模型回合开始前被 scope-blocked）。
+	// 修复：本进程新建的步骤一律分配含 runID 的 IntentID；已持久化的非空 ScopeIntentID 保持不变。
+	// 仅本 Engine 启动时从本 store 载入的旧步骤（legacyScopeSteps）且存在同仓库旧墓碑时，沿用旧 ID：
+	// 未命名空间旧墓碑继续用 "scope-"+stepID（s.ScopeIntentID 留空），旧共享 salted 墓碑沿用其旧 salted 值；
+	// 这样旧 run 重启后的取消/收口仍能找到旧预留。新数据根/新 run 不会采用别的 run 的同 stepID 墓碑。
+	// 已启动（StartedAt 非零）旧步骤按既有同仓库判定即可；尚未启动的 queued 步骤只有处于 launchStep
+	// “已 reserve 旧 ID、尚未 persist Running/StartedAt”的崩溃窗口时，旧预留仍与步骤同 run/同成员，必须沿用
+	// 同一旧 ID，否则会再预留一个 run-scoped 新 ID、留下两个 reserved 且模型回合被自己的旧预留守卫自阻。
+	// queued 步骤的沿用额外要求旧墓碑 RunID/Member 与本体一致且仍活跃，跨 run/他数据根/已释放旧墓碑不采用。
+	// 共享 ScopeDir 的 queued 步骤只沿用本根命名空间的旧 salted；bare 不含数据根信息，他根同 run/成员/repo 的
+	// active 旧 bare 也满足上述匹配，若在 shared 下查 bare 会破坏跨数据根隔离，故零 StartedAt 时 shared 不查 bare。
+	if s.ScopeIntentID == "" {
 		keepLegacy := false
 		if e.legacyScopeSteps[st.ID+"\x00"+s.ID] {
-			if ts, ok, terr := e.scopes.Tombstone(legacy); terr == nil && ok && sameDomainLocation(ts.RepoIdentity, canonicalRepoIdentity(st)) {
-				keepLegacy = true
+			var legacyMatches func(ScopeTombstone) bool
+			if s.StartedAt.IsZero() {
+				legacyMatches = func(ts ScopeTombstone) bool {
+					return ts.RunID == st.ID && ts.Member == string(s.MemberID) &&
+						ts.Phase != ScopePhaseSettled && ts.Phase != ScopePhaseAbandoned && ts.Phase != ScopePhaseCancelling &&
+						!allTombstoneKeysReleased(ts)
+				}
+			} else {
+				legacyMatches = func(ScopeTombstone) bool { return true }
+			}
+			matches := func(ts ScopeTombstone) bool {
+				return sameDomainLocation(ts.RepoIdentity, canonicalRepoIdentity(st)) && legacyMatches(ts)
+			}
+			legacy := "scope-" + s.ID
+			// 零 StartedAt 崩溃窗口只可能由本数据根的旧版本留下：默认 ScopeDir 用 bare；共享 ScopeDir 必须只认
+			// 带本根命名空间的旧 salted（bare 无数据根信息，他根同 run/member/repo 的 active 旧 bare 会误匹配）。
+			if e.scopeIntentNamespace == "" || !s.StartedAt.IsZero() {
+				if ts, ok, terr := e.scopes.Tombstone(legacy); terr == nil && ok && matches(ts) {
+					keepLegacy = true
+				}
+			}
+			if !keepLegacy && e.scopeIntentNamespace != "" {
+				oldSalted := "scope-" + e.scopeIntentNamespace + "-" + s.ID
+				if ts, ok, terr := e.scopes.Tombstone(oldSalted); terr == nil && ok && matches(ts) {
+					s.ScopeIntentID = oldSalted
+					keepLegacy = true
+				}
 			}
 		}
 		if !keepLegacy {
-			s.ScopeIntentID = "scope-" + e.scopeIntentNamespace + "-" + s.ID
+			s.ScopeIntentID = runScopedScopeIntentID(e.scopeIntentNamespace, st.ID, s.ID)
 		}
 	}
 	in := scopeIntentForStep(st, s)

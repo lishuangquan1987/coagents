@@ -1909,8 +1909,9 @@ func memberOutboxWhitelist(owns []string, memberID agent.MemberID) (map[string]b
 }
 
 type fileFingerprint struct {
-	sha  string
-	size int64
+	sha     string
+	size    int64
+	modTime time.Time
 }
 
 func snapshotOutbox(workDir string, memberID agent.MemberID) (map[string]fileFingerprint, error) {
@@ -1934,7 +1935,11 @@ func snapshotOutbox(workDir string, memberID agent.MemberID) (map[string]fileFin
 		if rerr != nil {
 			return rerr
 		}
-		out[filepath.ToSlash(rel)] = fileFingerprint{sha: store.DigestBytes(b), size: int64(len(b))}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		out[filepath.ToSlash(rel)] = fileFingerprint{sha: store.DigestBytes(b), size: int64(len(b)), modTime: info.ModTime()}
 		return nil
 	})
 	if errors.Is(err, os.ErrNotExist) {
@@ -2021,8 +2026,11 @@ func collectStepOutbox(
 	sortStrings(names)
 	for _, rel := range names {
 		fp := after[rel]
-		if prev, ok := before[rel]; ok && prev.sha == fp.sha {
-			continue // 非本步产出/更新，不拿旧文件或别人留下的文件
+		// 旧文件/别人留下的文件不得当作本步产出；但本步重写相同字节（sha/size 相同、mtime 已更新）仍是
+		// 本步交付：例如 analyst 读取上一 run 遗留的 plan.json 并原样重新写出，若只看 sha 会漏收导致
+		// 计划未派发、run 停在 idle。mtime 未变的纯遗留文件仍跳过。
+		if prev, ok := before[rel]; ok && prev.sha == fp.sha && prev.size == fp.size && prev.modTime.Equal(fp.modTime) {
+			continue
 		}
 		src := filepath.Join(memberDir, filepath.FromSlash(rel))
 		b, err := os.ReadFile(src)

@@ -878,10 +878,11 @@ func TestEngineHardeningColdStartCarriesOriginalReservation(t *testing.T) {
 			cold = *s
 		}
 	}
-	if cold.ScopeIntentID != "scope-h-cs1" {
-		t.Fatalf("冷启动必须承接原写域 IntentID，实际 %q", cold.ScopeIntentID)
+	wantColdIntent := runScopedScopeIntentID(e.scopeIntentNamespace, runID, "h-cs1")
+	if cold.ScopeIntentID != wantColdIntent {
+		t.Fatalf("冷启动必须承接原写域 IntentID，实际 %q，期望 %q", cold.ScopeIntentID, wantColdIntent)
 	}
-	if _, ok, err := e.scopes.Tombstone("scope-" + cold.ID); err == nil && ok {
+	if _, ok, err := e.scopes.Tombstone(runScopedScopeIntentID(e.scopeIntentNamespace, runID, cold.ID)); err == nil && ok {
 		t.Fatal("冷启动不得再生成第二份孤立写域预留")
 	}
 	resumeRes, err := e.Submit(Command{
@@ -892,18 +893,24 @@ func TestEngineHardeningColdStartCarriesOriginalReservation(t *testing.T) {
 		t.Fatalf("显式 resume 冷启动步骤应接受: res=%+v err=%v", resumeRes, err)
 	}
 	resumed := stepByID(e.Projection(), runID, resumeRes.StepID)
-	if resumed.ScopeIntentID != "" {
-		t.Fatalf("resume 新步骤不得继承已共享/释放的旧 IntentID: %q", resumed.ScopeIntentID)
+	coldIntent := scopeIntentID(&cold)
+	if scopeIntentID(&resumed) == coldIntent {
+		t.Fatalf("resume 新步骤不得复用冷启动承接的旧 IntentID: %q", scopeIntentID(&resumed))
 	}
 	if resumed.Origin != "resume" || resumed.BackendSessionID != "fresh-cs-session" {
 		t.Fatalf("resume 冷启动后应接续当前新后端会话并标 resume: origin=%q backend=%q", resumed.Origin, resumed.BackendSessionID)
 	}
-	if resumed.ScopeIntentID == "scope-h-cs1" || scopeIntentID(&resumed) == "scope-h-cs1" {
-		t.Fatal("resume 必须生成新写域预留，不能复用冷启动承接的旧 IntentID")
-	}
 	waitCond(t, 2*time.Second, "resume 新步骤领取独立预留并完成", func() bool {
 		return stepByID(e.Projection(), runID, resumeRes.StepID).Status == StepDone
 	})
+	resumedDone := stepByID(e.Projection(), runID, resumeRes.StepID)
+	wantResumeIntent := runScopedScopeIntentID(e.scopeIntentNamespace, runID, resumeRes.StepID)
+	if resumedDone.ScopeIntentID != wantResumeIntent || wantResumeIntent == coldIntent {
+		t.Fatalf("resume 必须领取独立的新 run-scoped IntentID: got=%q want=%q cold=%q", resumedDone.ScopeIntentID, wantResumeIntent, coldIntent)
+	}
+	if _, ok, terr := e.scopes.Tombstone(wantResumeIntent); terr != nil || !ok {
+		t.Fatalf("resume 新写域预留 missing: ok=%v err=%v id=%q", ok, terr, wantResumeIntent)
+	}
 	submitReview(t, e, runID, "WP-CS", "reviewer.main", "h-cs-pass", passReviewJSON())
 	if _, err := e.Submit(Command{
 		ID: "h-cs-publish", RunID: runID, Kind: CmdPublishPackage,

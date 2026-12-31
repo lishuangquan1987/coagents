@@ -163,10 +163,11 @@ type Engine struct {
 	// -data-dir 各自生成 ws-1-run-1 等相同 step ID 时误撞其它数据根遗留的墓碑。默认 ScopeDir 留在
 	// Store.Root()/scope-barriers（目录本身按数据根隔离）时为空，IntentID 保持旧的 "scope-"+step.ID。
 	scopeIntentNamespace string
-	// legacyScopeSteps 记录本次 NewEngine 从本 store 磁盘载入的既有步骤（runID+"\x00"+stepID）。只有这些
-	// 升级前已启动（StartedAt 非零，因而可能持有写域预留）的既有步骤才允许沿用未命名空间的旧 IntentID 墓碑；
-	// 本进程新建的 run/step（即使是同一仓库）以及载入时从未启动的旧 queued 步骤一律使用带数据根命名空间的
-	// 新 IntentID，避免新数据根误采用另一数据根的 legacy 墓碑。
+	// legacyScopeSteps 记录本次 NewEngine 从本 store 磁盘载入、ScopeIntentID 尚为空的既有步骤（runID+"\x00"+stepID）。
+	// 已启动（StartedAt 非零，可能持有写域预留）的旧步骤允许沿用同仓库的旧 bare/salted IntentID 墓碑；
+	// 载入时 StartedAt 为零的旧 queued 步骤只在 reserveScopeTombstone 发现同 run/同成员/同仓库且仍活跃的旧预留
+	// （launchStep 已 reserve 旧 ID 但尚未 persist StepRunning/StartedAt 的崩溃窗口）时沿用旧 ID，否则分配新
+	// run-scoped IntentID——绝不采用跨 run 或另一数据根的 legacy 墓碑。
 	legacyScopeSteps map[string]bool
 
 	// persistRunTestHook 仅供包内测试在 Submit 前注入确定性持久化失败（nil 时生产路径无行为）。
@@ -620,16 +621,16 @@ func (e *Engine) loadFromDisk() error {
 	// scheduleAfterChange）之前初始化：这些路径可能同步启动 Runner，并经由 reserveScopeTombstone/scopeIntentID
 	// 查询旧步骤是否可沿用无命名空间 IntentID。原实现放在 NewEngine loadFromDisk 之后，晚于这里的 startup
 	// 调度。此时 runs 已全部加载完成，统一初始化覆盖全部 run/step。
-	if e.scopeIntentNamespace != "" {
-		e.legacyScopeSteps = make(map[string]bool)
-		for runID, run := range e.runs {
-			if run == nil {
-				continue
-			}
-			for stepID, s := range run.Steps {
-				if s != nil && s.ScopeIntentID == "" && !s.StartedAt.IsZero() {
-					e.legacyScopeSteps[runID+"\x00"+stepID] = true
-				}
+	// legacyScopeSteps 不依赖是否显式共享 ScopeDir：默认数据根同样有旧版持久化的未命名空间预留，
+	// 载入的既有步骤在首次重新预留时也必须能沿用旧 "scope-"+stepID，而不是被误分到新 run-scoped ID。
+	e.legacyScopeSteps = make(map[string]bool)
+	for runID, run := range e.runs {
+		if run == nil {
+			continue
+		}
+		for stepID, s := range run.Steps {
+			if s != nil && s.ScopeIntentID == "" {
+				e.legacyScopeSteps[runID+"\x00"+stepID] = true
 			}
 		}
 	}

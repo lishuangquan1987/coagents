@@ -34,9 +34,10 @@ func sharedScopeNamespaceStep(t *testing.T, repo string) (*RunState, *Step) {
 // 桌面/CLI engine 后端显式把 ScopeDir 指向 <GlobalDir>/scope-barriers（与 LocalEngine 只读准入门共享）；
 // 不同 -data-dir 的数据根各自生成 ws-1-run-1 与相同 step ID，若 IntentID 不含数据根命名空间，第二个
 // 数据根会与旧数据根遗留的活跃/已释放墓碑撞 ID（reserve 报“已存在/拒绝复用旧 IntentID”）。
-// 修复：显式共享 ScopeDir 时首次预留把数据根短哈希写进 Step.ScopeIntentID；不同数据根（即使同 step ID、
-// 不同仓库）各有独立墓碑并可各自 Admit；同一数据根重开仍得到相同命名空间，不会绕过同根保护。
-// 默认 ScopeDir（Store.Root()/scope-barriers）不命名空间，IntentID 保持 "scope-"+step.ID。
+// 修复：显式共享 ScopeDir 时首次预留把数据根短哈希 + runID 写进 Step.ScopeIntentID；不同数据根（即使同
+// step ID、不同仓库）各有独立墓碑并可各自 Admit；同一数据根重开仍得到相同命名空间，不会绕过同根保护。
+// 同一数据根的不同 run 复用同一 stepID 时 runID 使 IntentID 不同（Round98 跨 run 撞车修复）；
+// 默认 ScopeDir（Store.Root()/scope-barriers）同样使用含 runID 的 "scope-<runID>-<stepID>"。
 func TestSharedScopeDirNamespacesIntentIDsPerDataRoot(t *testing.T) {
 	shared := filepath.Join(t.TempDir(), "global-scope-barriers")
 	rootA := filepath.Join(t.TempDir(), "engine-data-a")
@@ -75,7 +76,7 @@ func TestSharedScopeDirNamespacesIntentIDsPerDataRoot(t *testing.T) {
 	if err := eA.reserveScopeTombstone(runA, stepA); err != nil {
 		t.Fatalf("reserve data root A: %v", err)
 	}
-	if want := "scope-" + nsA + "-" + stepA.ID; stepA.ScopeIntentID != want {
+	if want := "scope-" + nsA + "-" + runA.ID + "-" + stepA.ID; stepA.ScopeIntentID != want {
 		t.Fatalf("data root A must namespace its intent id: got %q want %q", stepA.ScopeIntentID, want)
 	}
 	tsA, ok, err := eA.scopes.Tombstone(scopeIntentID(stepA))
@@ -107,7 +108,7 @@ func TestSharedScopeDirNamespacesIntentIDsPerDataRoot(t *testing.T) {
 	if err := eB.reserveScopeTombstone(runB, stepB); err != nil {
 		t.Fatalf("data root B must reserve its own namespaced intent even though A left an active tombstone: %v", err)
 	}
-	if want := "scope-" + nsB + "-" + stepB.ID; stepB.ScopeIntentID != want {
+	if want := "scope-" + nsB + "-" + runB.ID + "-" + stepB.ID; stepB.ScopeIntentID != want {
 		t.Fatalf("data root B must namespace its intent id: got %q want %q", stepB.ScopeIntentID, want)
 	}
 	if stepB.ScopeIntentID == scopeIntentID(stepA) {
@@ -152,12 +153,13 @@ func TestSharedScopeDirNamespacesIntentIDsPerDataRoot(t *testing.T) {
 	runB2, stepB2 := sharedScopeNamespaceStep(t, repoB)
 	if err := eB2.reserveScopeTombstone(runB2, stepB2); err == nil {
 		t.Fatalf("reopening the same data root must still hit its own active tombstone; got step intent %q", stepB2.ScopeIntentID)
-	} else if !strings.Contains(err.Error(), "scope-"+nsB+"-"+stepB.ID) {
+	} else if !strings.Contains(err.Error(), "scope-"+nsB+"-"+runB2.ID+"-"+stepB.ID) {
 		t.Fatalf("same-root rejection must name the namespaced intent: %v", err)
 	}
 	closeEngine(eB2, stB2)
 
-	// 默认 ScopeDir（空）→ Store.Root()/scope-barriers 已按数据根隔离，IntentID 保持旧的 "scope-"+step.ID。
+	// 默认 ScopeDir（空）→ Store.Root()/scope-barriers 也按 runID 派生新步骤 IntentID，防同根重开后新 run
+	// 复用旧 run 的 stepID 时撞上旧预留。
 	stC, err := store.Open(rootC)
 	if err != nil {
 		t.Fatalf("store.Open C: %v", err)
@@ -171,11 +173,12 @@ func TestSharedScopeDirNamespacesIntentIDsPerDataRoot(t *testing.T) {
 	if err := eC.reserveScopeTombstone(runC, stepC); err != nil {
 		t.Fatalf("reserve default-scope data root C: %v", err)
 	}
-	if stepC.ScopeIntentID != "" || scopeIntentID(stepC) != "scope-"+stepC.ID {
-		t.Fatalf("default per-store scope dir must keep legacy intent id: field=%q id=%q", stepC.ScopeIntentID, scopeIntentID(stepC))
+	wantC := "scope-" + runC.ID + "-" + stepC.ID
+	if stepC.ScopeIntentID != wantC {
+		t.Fatalf("default per-store scope dir must use run-scoped intent id: got=%q want=%q", stepC.ScopeIntentID, wantC)
 	}
-	if ts, ok, err := eC.scopes.Tombstone("scope-" + stepC.ID); err != nil || !ok || ts.Phase != ScopePhaseReserved {
-		t.Fatalf("default-scope legacy tombstone missing: ok=%v err=%v ts=%+v", ok, err, ts)
+	if ts, ok, err := eC.scopes.Tombstone(wantC); err != nil || !ok || ts.Phase != ScopePhaseReserved {
+		t.Fatalf("default-scope run-scoped tombstone missing: ok=%v err=%v ts=%+v", ok, err, ts)
 	}
 	closeEngine(eC, stC)
 }
@@ -431,7 +434,7 @@ func TestSharedScopeDoesNotAdoptLegacySameRepoFromAnotherDataRoot(t *testing.T) 
 			if err := e.reserveScopeTombstone(runNew, stepNew); err != nil {
 				t.Fatalf("new data root must not adopt another root's legacy same-repo tombstone: %v", err)
 			}
-			want := "scope-" + scopeIntentNamespaceForStore(rootNew) + "-" + stepNew.ID
+			want := "scope-" + scopeIntentNamespaceForStore(rootNew) + "-" + runNew.ID + "-" + stepNew.ID
 			if stepNew.ScopeIntentID != want {
 				t.Fatalf("new data root must use its own salted intent: got %q want %q", stepNew.ScopeIntentID, want)
 			}
@@ -486,7 +489,7 @@ func TestSharedScopeDoesNotAdoptLegacyForNeverStartedQueuedStep(t *testing.T) {
 	if err := e.reserveScopeTombstone(loaded, loadedStep); err != nil {
 		t.Fatalf("never-started loaded step must not adopt another root's legacy tombstone: %v", err)
 	}
-	want := "scope-" + scopeIntentNamespaceForStore(root) + "-" + stepQ.ID
+	want := "scope-" + scopeIntentNamespaceForStore(root) + "-" + loaded.ID + "-" + stepQ.ID
 	if loadedStep.ScopeIntentID != want {
 		t.Fatalf("never-started loaded step must use its own salted intent: got %q want %q", loadedStep.ScopeIntentID, want)
 	}
@@ -524,7 +527,7 @@ func TestSharedScopeNamespaceStableAcrossJunctionAlias(t *testing.T) {
 
 	shared := filepath.Join(t.TempDir(), "shared-scope")
 	repo := t.TempDir()
-	want := "scope-" + nsReal + "-step-pkg-WP-1-3"
+	want := "scope-" + nsReal + "-ws-1-run-1-step-pkg-WP-1-3"
 	st1, err := store.Open(realRoot)
 	if err != nil {
 		t.Fatalf("store.Open(real): %v", err)
@@ -768,7 +771,7 @@ func TestSharedScopeDoesNotAdoptLegacyReservationFromAnotherRepo(t *testing.T) {
 	if err := e.reserveScopeTombstone(runNew, stepNew); err != nil {
 		t.Fatalf("new data root must not be captured by another repo's legacy tombstone: %v", err)
 	}
-	if want := "scope-" + scopeIntentNamespaceForStore(rootNew) + "-" + stepNew.ID; stepNew.ScopeIntentID != want {
+	if want := "scope-" + scopeIntentNamespaceForStore(rootNew) + "-" + runNew.ID + "-" + stepNew.ID; stepNew.ScopeIntentID != want {
 		t.Fatalf("new data root must use its own namespaced intent: got %q want %q", stepNew.ScopeIntentID, want)
 	}
 	if scopeIntentID(stepNew) == "scope-"+stepNew.ID {
@@ -939,7 +942,7 @@ func TestCrossRootForeignReservedScopeOnlyIgnoresProvablyForeignReserved(t *test
 			t.Fatalf("%s: crossRootForeignReservedScope=%v want %v (tomb=%+v)", name, got, want, cand)
 		}
 	}
-	mutate("same data-root namespace", func(c *ScopeTombstone) { c.IntentID = "scope-" + nsB + "-" + stepB.ID }, false)
+	mutate("same data-root namespace", func(c *ScopeTombstone) { c.IntentID = "scope-" + nsB + "-" + runB.ID + "-" + stepB.ID }, false)
 	mutate("legacy unsalted intent", func(c *ScopeTombstone) { c.IntentID = "scope-" + stepB.ID }, false)
 	mutate("custom non-salted intent", func(c *ScopeTombstone) { c.IntentID = "custom-intent" }, false)
 	e.scopeIntentNamespace = ""

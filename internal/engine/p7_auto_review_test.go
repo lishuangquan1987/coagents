@@ -657,7 +657,7 @@ func TestP7AutoReviewFailureRoundTripsReworkAndNewReview(t *testing.T) {
 	if rw.MemberID != "coder.c1" || rw.RoleID != "coder" || rw.ReadOnly || rw.TargetReview {
 		t.Fatalf("rework step member/role flags mismatch: %+v", rw.StepSpec)
 	}
-	wantReworkScope := "scope-" + initials[0].ID
+	wantReworkScope := scopeIntentID(&initials[0])
 	if rw.ScopeIntentID != wantReworkScope {
 		t.Fatalf("rework must inherit the initial writer's active scope reservation: got %q want %q", rw.ScopeIntentID, wantReworkScope)
 	}

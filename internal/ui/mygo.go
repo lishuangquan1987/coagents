@@ -934,12 +934,16 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					return fmt.Sprintf("%s|%t", v.DetailPresentation, v.DetailOpen)
 				}, func(string) {
 					ui.Row().Style(style.Gap(12), style.Grow(1)).Children(func() {
-						ui.Dynamic(func() {
+						// 群聊/卡片区用 DynamicOn 跟随聊天签名：周期 rev 刷新只更新 ticker 其它区域，
+						// 未变的聊天/待确认合并卡不重建 ant.Button/ant.Select 等内部交互信号；
+						// 否则按压跨 tick 的重建会被丢掉（真实窗口“确认合并（需确认）”点不动），
+						// 卡片按钮/选择器也会出现与角色团队相同的悬停闪烁与状态重置。
+						ui.DynamicOn(func() string { return m3ChatPanelSignature(snapshot()) }, func(string) {
 							v := snapshot()
 							if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
 								return
 							}
-							renderM3ChatPanel(snapshot(), actions, cardSigs)
+							renderM3ChatPanel(v, actions, cardSigs)
 						})
 						ui.Dynamic(func() {
 							v := snapshot()

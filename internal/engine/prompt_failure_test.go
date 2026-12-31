@@ -14,6 +14,16 @@ import (
 	"coagents/internal/store"
 )
 
+// sealFailureForbiddenIntents 返回 prompt 封存失败时该步绝不应预留的 IntentID：新 run-scoped ID、
+// 旧 bare ID 以及共享 ScopeDir 下的旧 salted ID（review-r98 M-1：只查旧 bare 会假通过）。
+func sealFailureForbiddenIntents(e *Engine, runID, stepID string) []string {
+	out := []string{runScopedScopeIntentID(e.scopeIntentNamespace, runID, stepID), "scope-" + stepID}
+	if e.scopeIntentNamespace != "" {
+		out = append(out, "scope-"+e.scopeIntentNamespace+"-"+stepID)
+	}
+	return out
+}
+
 // TestEngineSealPromptFailureDoesNotStartRunner 用 store.BeforeRename 钩子可靠注入 prompt 封存失败：
 // Runner 不得启动（计数 0），步骤/包/run 如实 needs-human、不占写域墓碑，审计+feed.system 可查，重开一致。
 func TestEngineSealPromptFailureDoesNotStartRunner(t *testing.T) {
@@ -84,8 +94,12 @@ func TestEngineSealPromptFailureDoesNotStartRunner(t *testing.T) {
 		}
 
 		// 不占用写域：scope 屏障与 store run 墓碑均不应有本步预留。
-		if ts, ok, terr := e.ScopeManager().Tombstone("scope-" + stepID); terr != nil || ok {
-			t.Fatalf("seal 失败不得占用写域预留: ok=%v ts=%+v err=%v", ok, ts, terr)
+		// 不占用写域：既不能有本步应分配的 run-scoped 预留，也不能有旧 bare/salted 预留
+		// （只查旧 bare 会在新 ID 方案下假通过，review-r98 M-1）。
+		for _, intentID := range sealFailureForbiddenIntents(e, env.runID, stepID) {
+			if ts, ok, terr := e.ScopeManager().Tombstone(intentID); terr != nil || ok {
+				t.Fatalf("seal 失败不得占用写域预留 %q: ok=%v ts=%+v err=%v", intentID, ok, ts, terr)
+			}
 		}
 		if meta, merr := st.LoadMeta(env.runID); merr == nil && len(meta.Tombstones) != 0 {
 			t.Fatalf("seal 失败不得新增 run tombstone: %+v", meta.Tombstones)
@@ -230,8 +244,10 @@ func TestEngineSealPromptFailureDoesNotStartRunner(t *testing.T) {
 		if !runProj.NeedsHuman {
 			t.Fatalf("打回启动失败后 run 必须 needs-human: %+v", runProj)
 		}
-		if ts, ok, terr := e.ScopeManager().Tombstone("scope-" + reworkStepID); terr != nil || ok {
-			t.Fatalf("打回 seal 失败不得占用新写域预留: ok=%v ts=%+v err=%v", ok, ts, terr)
+		for _, intentID := range sealFailureForbiddenIntents(e, env.runID, reworkStepID) {
+			if ts, ok, terr := e.ScopeManager().Tombstone(intentID); terr != nil || ok {
+				t.Fatalf("打回 seal 失败不得占用新写域预留 %q: ok=%v ts=%+v err=%v", intentID, ok, ts, terr)
+			}
 		}
 		if _, serr := os.Stat(filepath.Join(root, "runs", env.runID, "prompts", reworkStepID+".txt")); !os.IsNotExist(serr) {
 			t.Fatalf("seal 失败后不应存在打回 prompt 原件: %v", serr)
