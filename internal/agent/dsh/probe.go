@@ -15,7 +15,15 @@ import (
 	"coagents/internal/agent/calibration"
 )
 
-const probeTimeout = 15 * time.Second
+const (
+	// probeVersionTimeout 用于 --version：轻量探针（实测约 1.4s），保留 15s 上界以快速识别无法执行入口。
+	probeVersionTimeout = 15 * time.Second
+	// probeHelpTimeout 用于 --help / --profile headless --help：R98 fresh 冷启动实测 headless help 约 10.7s，
+	// 原统一 15s 上界余量过小，超时会把可运行入口误标 broken 并缓存。Run 缓存未命中时直探的 ctx 无 deadline，
+	// 可实际获得 30s（约 3 倍余量）；桌面启动 discovery 默认 VersionTimeout=20s 包住整个 Probe，扫描路径
+	// 仍按 20s 总上限截断（对 10.7s 冷启动约 1.9 倍余量）。最坏直探同步耗时 15+30+30=75s（每条 WaitDelay≤2s，有界）。
+	probeHelpTimeout = 30 * time.Second
+)
 
 var versionRe = regexp.MustCompile(`\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?`)
 
@@ -28,7 +36,7 @@ func (d *Driver) Probe(ctx context.Context, req agent.ProbeRequest) (agent.Probe
 	entry := d.resolveEntry(req.Path, req.Entry)
 	out := agent.ProbeResult{Path: entry}
 
-	versionText, err := runReadOnly(ctx, entry, "--version")
+	versionText, err := runReadOnly(ctx, probeVersionTimeout, entry, "--version")
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 			out.Status = agent.AgentUninstalled
@@ -46,8 +54,8 @@ func (d *Driver) Probe(ctx context.Context, req agent.ProbeRequest) (agent.Probe
 	out.Path = resolvedPath(entry)
 
 	// 顶层 help 只作命令面佐证；原生 headless 选项以 --profile headless --help 为准。
-	_, topHelpErr := runReadOnly(ctx, entry, "--help")
-	helpText, headlessHelpErr := runReadOnly(ctx, entry, "--profile", "headless", "--help")
+	_, topHelpErr := runReadOnly(ctx, probeHelpTimeout, entry, "--help")
+	helpText, headlessHelpErr := runReadOnly(ctx, probeHelpTimeout, entry, "--profile", "headless", "--help")
 	if topHelpErr != nil {
 		out.Err = fmt.Sprintf("dsh --help 失败: %v", topHelpErr)
 	}
@@ -209,8 +217,8 @@ func applyManifestCapabilities(caps *agent.Caps, m *calibration.Manifest) {
 	}
 }
 
-func runReadOnly(ctx context.Context, entry string, args ...string) (string, error) {
-	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
+func runReadOnly(ctx context.Context, timeout time.Duration, entry string, args ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, entry, args...)
 	configureSysProc(cmd)

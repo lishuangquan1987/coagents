@@ -53,10 +53,20 @@ func main() {
 		record(args, nil)
 		helpFile := os.Getenv("COAGENTS_FAKE_DSH_HELP")
 		// 只有显式 --help 才是帮助；任务参数 "-" 或 prompt 内容不触发 help。
+		headlessHelp := false
 		for i, a := range args {
 			if a == "headless" || (a == "--profile" && i+1 < len(args) && args[i+1] == "headless") {
+				headlessHelp = true
 				if hf := os.Getenv("COAGENTS_FAKE_DSH_HEADLESS_HELP"); hf != "" {
 					helpFile = hf
+				}
+			}
+		}
+		// 仅测试用：模拟 fresh 冷启动 headless help 慢（如真实 10.7s）；不延迟 --version / 顶层 --help。
+		if headlessHelp {
+			if raw := os.Getenv("COAGENTS_FAKE_DSH_HEADLESS_HELP_DELAY"); raw != "" {
+				if d, err := time.ParseDuration(raw); err == nil {
+					time.Sleep(d)
 				}
 			}
 		}
