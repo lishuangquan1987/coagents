@@ -1005,28 +1005,31 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							actions.SetDraftInput(promptSig.Peek())
 						}
 					}))
+					// footer 动作区拆成三部分：禁用原因两段各自 DynamicOn（同签名），发送按钮保持静态 Row 子节点，
+					// 只有取消运行/完成本次运行按钮在 DynamicOn 内按签名重建。周期 rev 刷新不重建按钮（O-4）；
+					// 且动作状态变化（run 完成/禁用原因变化）会改签名——若把“发送”也放进 DynamicOn，按住发送期间
+					// 状态变化导致重建会丢一次点击（审核 M-2）；静态发送在旧版可跨该变化成功提交，必须保留。
+					ui.DynamicOn(func() string { return m3FooterActionsSignature(snapshot()) }, func(string) {
+						v := snapshot()
+						cancelBtn, cancelOK := detailActionButton(v.Buttons, DetailActionCancel)
+						cancelDisabled := !cancelOK || cancelBtn.Disabled
+						cancelReason := cancelBtn.Reason
+						if !cancelOK {
+							cancelReason = "当前没有正在运行的任务，未发送取消"
+						}
+						if cancelDisabled && cancelReason != "" {
+							ant.Paragraph("取消运行禁用："+cancelReason, ant.TextSecondary())
+						}
+					})
+					ui.DynamicOn(func() string { return m3FooterActionsSignature(snapshot()) }, func(string) {
+						v := snapshot()
+						finishBtn, finishOK := detailActionButton(v.Buttons, DetailActionFinish)
+						if finishOK && finishBtn.Disabled && finishBtn.Reason != "" {
+							ant.Paragraph("完成本次运行禁用："+finishBtn.Reason, ant.TextSecondary())
+						}
+					})
 					// 禁用原因放在按钮行上方：长原因可占满 footer 宽度并向上扩展，按钮行始终贴底；避免
 					// 1024×768 下多条多行原因把按钮行撑高后“发送/取消运行/完成本次运行”离底超过阈值。
-					ui.Dynamic(func() {
-						v := snapshot()
-						btn, ok := detailActionButton(v.Buttons, DetailActionCancel)
-						disabled := !ok || btn.Disabled
-						reason := btn.Reason
-						if !ok {
-							reason = "当前没有正在运行的任务，未发送取消"
-						}
-						if disabled && reason != "" {
-							ant.Paragraph("取消运行禁用："+reason, ant.TextSecondary())
-						}
-					})
-					ui.Dynamic(func() {
-						v := snapshot()
-						btn, ok := detailActionButton(v.Buttons, DetailActionFinish)
-						if !ok || !btn.Disabled || btn.Reason == "" {
-							return
-						}
-						ant.Paragraph("完成本次运行禁用："+btn.Reason, ant.TextSecondary())
-					})
 					ui.Row().Style(style.Gap(8)).Children(func() {
 						ant.Button("发送", ant.Primary(), ant.OnClick(func() {
 							text := promptSig.Peek()
@@ -1041,29 +1044,27 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 								}
 							}
 						}))
-						ui.Dynamic(func() {
+						ui.DynamicOn(func() string { return m3FooterActionsSignature(snapshot()) }, func(string) {
 							v := snapshot()
-							btn, ok := detailActionButton(v.Buttons, DetailActionCancel)
-							disabled := !ok || btn.Disabled
-							ant.Button("取消运行", ant.Danger(), ant.Disabled(disabled), ant.OnClick(func() {
-								if actions.RunAction != nil {
-									actions.RunAction(DetailActionCancel)
-								} else if actions.Cancel != nil {
-									actions.Cancel()
+							cancelBtn, cancelOK := detailActionButton(v.Buttons, DetailActionCancel)
+							cancelDisabled := !cancelOK || cancelBtn.Disabled
+							finishBtn, finishOK := detailActionButton(v.Buttons, DetailActionFinish)
+							ui.Row().Style(style.Gap(8)).Children(func() {
+								ant.Button("取消运行", ant.Danger(), ant.Disabled(cancelDisabled), ant.OnClick(func() {
+									if actions.RunAction != nil {
+										actions.RunAction(DetailActionCancel)
+									} else if actions.Cancel != nil {
+										actions.Cancel()
+									}
+								}))
+								if finishOK {
+									ant.Button("完成本次运行", ant.Disabled(finishBtn.Disabled), ant.OnClick(func() {
+										if actions.RunAction != nil {
+											actions.RunAction(DetailActionFinish)
+										}
+									}))
 								}
-							}))
-						})
-						ui.Dynamic(func() {
-							v := snapshot()
-							btn, ok := detailActionButton(v.Buttons, DetailActionFinish)
-							if !ok {
-								return
-							}
-							ant.Button("完成本次运行", ant.Disabled(btn.Disabled), ant.OnClick(func() {
-								if actions.RunAction != nil {
-									actions.RunAction(DetailActionFinish)
-								}
-							}))
+							})
 						})
 					})
 				})
