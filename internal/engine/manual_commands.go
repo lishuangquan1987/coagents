@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"coagents/internal/store"
 	"coagents/internal/worktree"
@@ -307,9 +308,19 @@ func (e *Engine) appendManualEvidenceEventOnce(st *RunState, pkg *PackageState, 
 	return nil
 }
 
+// manualMergeTimeout 是 package.merge 命令尝试真实 Git 合并（前置校验+合并+核验）的预算。
+// 默认与自动合并同一 60s 取舍；包内变量仅供测试缩短以确定性注入 merge 后预算耗尽。
+var manualMergeTimeout = autoMergeTimeout
+
+// manualMergeReconcileTimeout 是 merge 失败/预算耗尽后的独立对账预算：不复用可能已到期的合并 ctx，
+// 让「git 已产生 merge commit 但收尾被超时打断」的真实结果能在同一命令内对账补记发布，交人重试只是兜底。
+// 最坏同步占用 = 主预算 60s + 对账预算 30s = 90s；对账 ctx 基于 Background，不随 Engine.Close 取消，
+// Close 最多等待当前这 30s 对账结束（有界，不被 30s 之外的操作阻塞）。
+const manualMergeReconcileTimeout = 30 * time.Second
+
 // cmdPackageMerge 处理 work=manual 的人工确认合并：严格 Command.RunID、精确 pending 摘要/候选绑定、
 // 冻结 work=manual、真实 Git 祖先/对账、闭合写域/未决屏障，然后经 PublicationManager.ManualApproveWork
-// 执行唯一一次真实 Git 合并（60s 超时，loop 内同步，与自动合并同一取舍）。
+// 执行唯一一次真实 Git 合并（manualMergeTimeout 预算）；失败/预算耗尽后按独立对账预算收口，绝不重复 merge。
 // 分类：参数/绑定/状态/证据拒绝 → Accepted=false Status=rejected + ErrBadCommand（不缓存、零状态变更）；
 // 真实 Git/写域/未决/无法证明 → Accepted=false Status=needs-human，保留 pending/写域/现场；
 // 真实合并已产生但发布状态持久化失败 → error + persist-failed，绝不回滚 Git 或重复 merge，重放对账。
@@ -423,7 +434,7 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 		MissionDir: st.MissionDir, MissionRef: missionRef,
 		Actor: p.Actor, Reason: p.Reason,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), autoMergeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), manualMergeTimeout)
 	defer cancel()
 	// 已 published 且状态已 published：只能幂等返回或拒绝，绝不再次 merge。
 	if pkg.Status == PkgPublished {
@@ -510,7 +521,8 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 	if why := verifyMissionContext(ctx, repo, missionRef, st); why != "" {
 		return needs(req.CandidateSHA, "", "mission 上下文不可用，拒绝执行人工合并："+why)
 	}
-	// 8. PublicationManager.ManualApproveWork：精确 pending 摘要 + 真实 worktree merge（--no-ff），60s 上限。
+	// 8. PublicationManager.ManualApproveWork：精确 pending 摘要 + 真实 worktree merge（--no-ff），manualMergeTimeout 预算；
+	// 预算耗尽/收尾失败由第 9 步独立对账预算按真实 Git 事实收口。
 	dec, mergeErr := pm.ManualApproveWork(ctx, ManualWorkRequest{
 		PackageID: pkg.ID, CandidateSHA: p.CandidateSHA, ExpectedDigest: p.ExpectedDigest,
 		ActionID: cmd.ID, MissionDir: st.MissionDir, MissionRef: missionRef,
@@ -520,13 +532,19 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 		PeerAutoClosedWriteIntents: peerClosedIntents, PeerAutoClosedWriteKeys: peerClosedKeys,
 		Confirmed: true,
 	})
+	budgetExpired := ctx.Err() == context.DeadlineExceeded
 	if mergeErr == nil && dec.Merged && dec.MergeSHA != "" {
 		return e.completeManualMergeWithPending(pm, st, pkg, req, dec.MergeSHA, closedSteps, cmd.ID)
 	}
-	// 9. 真 merge 已产生但收尾/审计/待验收状态更新失败：按 durable pending/worktree 审计与 parents/tree 对账后补记；
-	// 无法证明属于本次动作的结果一律 needs-human，绝不重复 merge 或假称成功。
-	if dec.MergeSHA != "" || mergeErr != nil {
-		if mergeSHA, proofOK := e.reconcileManualMerge(ctx, st, pkg, req, pc, dec.MergeSHA); proofOK {
+	// 9. 真 merge 已产生但收尾/审计/待验收状态更新失败（含主预算在 merge 后收尾阶段耗尽）：
+	// 用独立对账预算按 durable pending/worktree 审计与 parents/tree 对账后补记，绝不复用可能已到期的合并 ctx，
+	// 也不重复 merge 或假称成功；独立对账仍无法证明才 needs-human。
+	reconcileAttempted := dec.MergeSHA != "" || mergeErr != nil
+	if reconcileAttempted {
+		reconcileCtx, reconcileCancel := context.WithTimeout(context.Background(), manualMergeReconcileTimeout)
+		mergeSHA, proofOK := e.reconcileManualMerge(reconcileCtx, st, pkg, req, pc, dec.MergeSHA)
+		reconcileCancel()
+		if proofOK {
 			return e.completeManualMergeWithPending(pm, st, pkg, req, mergeSHA, closedSteps, cmd.ID)
 		}
 	}
@@ -543,12 +561,25 @@ func (e *Engine) cmdPackageMerge(cmd Command) (CommandResult, error) {
 	if dec.MergeSHA != "" && !strings.Contains(reason, dec.MergeSHA) {
 		reason += "（已产生/疑似 merge commit: " + dec.MergeSHA + "，需人工对账）"
 	}
+	if manualMergeShouldAppendBudgetWording(budgetExpired, reconcileAttempted, dec) {
+		reason += fmt.Sprintf("；人工合并预算 %s 已耗尽，独立对账预算 %s 未能证明真实合并结果；保留现场待对账（不会重复 merge，请按同一动作重试）", manualMergeTimeout, manualMergeReconcileTimeout)
+	}
 	// 纯拒绝（无 Git 副作用、无需人工处理，如 pending 在调用内被拒绝）：不把状态改成 needs-human，零合并返回 rejected。
 	if mergeErr == nil && !dec.Merged && !dec.NeedsHuman && dec.MergeSHA == "" {
 		return rejectManualAction(base, ErrCandidateMismatch, "人工确认合并被拒绝（未执行 Git 合并）：%s", reason)
 	}
 	// 10. 冲突/needs-human/无法证明：标 pkg/run needs-human，保留 pending/写域/Git 现场，不释放写域。
 	return needs(req.CandidateSHA, dec.MergeSHA, reason)
+}
+
+// manualMergeShouldAppendBudgetWording 决定是否在人工合并失败原因追加“主预算耗尽/独立对账未能证明”文案：
+// 仅当主预算确已耗尽、确实执行了第 9 步独立对账（dec.MergeSHA 非空或 mergeErr 非 nil）、且 dec 无冲突证据时。
+// mergeHeadExists guard 等未尝试对账的 needs-human 不追加；Raw.Status=="conflict" 或 Conflicts 非空也不追加。
+func manualMergeShouldAppendBudgetWording(budgetExpired, reconcileAttempted bool, dec PublicationDecision) bool {
+	if !budgetExpired || !reconcileAttempted || len(dec.Conflicts) != 0 {
+		return false
+	}
+	return dec.Raw == nil || dec.Raw.Status != "conflict"
 }
 
 // cmdManualApprove 处理 manual.approve（人工复核接管）：只登记 ManualOnly 待验收候选，不合并、不置

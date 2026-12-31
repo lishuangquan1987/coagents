@@ -256,6 +256,10 @@ type PublicationConfig struct {
 
 // PublicationManager 负责受冻结合并配置约束的 work 与 main 合并。
 // 它是独立导出结构体，Engine 可持有它或经由命令处理函数调用，不依赖 UI 当前临时值。
+// mergeOptsHook 仅供包内测试在 executeMergeLocked 构造 worktree.MergeOptions 后注入测试钩子
+// （例如既有 HookAfterMerge 模拟 merge 后收尾失败）；生产路径 nil 时无行为。
+type mergeOptsHook func(*worktree.MergeOptions)
+
 type PublicationManager struct {
 	mu             sync.Mutex
 	repo           string
@@ -267,6 +271,9 @@ type PublicationManager struct {
 	scope          *ScopeManager
 	scopeNamespace string
 	usedActions    map[string]string // actionID -> 绑定的候选 SHA（同 actionID 重放防护）
+
+	// mergeOptsTestHook 仅供包内测试注入 MergeOptions 测试钩子（nil 时无行为）。
+	mergeOptsTestHook mergeOptsHook
 }
 
 // NewPublicationManager 按冻结配置创建 PublicationManager。
@@ -692,6 +699,9 @@ func (m *PublicationManager) executeMergeLocked(ctx context.Context, req Publica
 			Owns: req.Owns, RuleDigest: ruleDigest, Passed: true,
 		},
 	}
+	if m.mergeOptsTestHook != nil {
+		m.mergeOptsTestHook(&opts)
+	}
 	// 若候选基线与当前 mission 不同（例如 mission 已前进），worktree 审计用 base...head 三点区间；
 	// BaseOID 与 Approval.BaseOID 保持一致即可通过 worktree 的范围一致性检查。
 	// 若 mission 工作树已有未完成的冲突 merge，不盲目调用 git merge，直接保留现场交人。
@@ -720,9 +730,15 @@ func (m *PublicationManager) executeMergeLocked(ctx context.Context, req Publica
 		if reason == "" && mErr != nil {
 			reason = mErr.Error()
 		}
+		// 只有真实冲突（status=conflict 或存在未合并冲突文件）才写“冲突现场”；
+		// 预算超时、dirty/moved head、审计失败等其它失败保留现场待对账，避免 UI 误报为冲突。
+		prefix := "合并未完成，保留现场待对账："
+		if res.Status == "conflict" || len(res.Conflicts) > 0 {
+			prefix = "合并未完成，保留原修改与冲突现场："
+		}
 		dec := PublicationDecision{
 			Status: PublishNeedsHuman, NeedsHuman: true, CandidateSHA: req.CandidateSHA,
-			Reason:    "合并未完成，保留原修改与冲突现场：" + reason,
+			Reason:    prefix + reason,
 			Conflicts: res.Conflicts, Raw: &res,
 		}
 		if res.MergeSHA != "" {
@@ -2263,6 +2279,8 @@ func (e *Engine) publicationManagerForRun(st *RunState, sess *SessionState, fm F
 		e.publications = make(map[string]*PublicationManager)
 	}
 	if pm := e.publications[st.ID]; pm != nil {
+		// 测试钩子可能晚于 PublicationManager 的首次创建（创建/登记阶段无 merge）；每次取用同步，生产 nil 无行为。
+		pm.mergeOptsTestHook = e.mergeOptsTestHook
 		return pm, nil
 	}
 	missionBr, err := worktree.MissionBranch(st.ID)
@@ -2286,6 +2304,7 @@ func (e *Engine) publicationManagerForRun(st *RunState, sess *SessionState, fm F
 	if err != nil {
 		return nil, err
 	}
+	pm.mergeOptsTestHook = e.mergeOptsTestHook
 	e.publications[st.ID] = pm
 	return pm, nil
 }

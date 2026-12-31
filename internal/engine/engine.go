@@ -173,6 +173,9 @@ type Engine struct {
 	// persistRunTestHook 仅供包内测试在 Submit 前注入确定性持久化失败（nil 时生产路径无行为）。
 	// 只在 loop goroutine 内读取；测试设置/清除后经 cmdCh 发送命令建立 happens-before。
 	persistRunTestHook func(runID string) error
+	// mergeOptsTestHook 仅供包内测试在 worktree.Merge 前注入测试选项（例如既有 HookAfterMerge 模拟 merge 后收尾失败），
+	// nil 时生产路径无行为；只在 loop goroutine 内读取，测试设置后经命令提交建立 happens-before。
+	mergeOptsTestHook mergeOptsHook
 }
 
 type ledgerEntry struct {
