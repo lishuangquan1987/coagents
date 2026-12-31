@@ -137,6 +137,12 @@ func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEven
 		Err: finalErr, ErrKind: o.res.ErrKind, ExitCode: o.res.ExitCode,
 		WriteState: writeState, Cwd: spec.Cwd, StopFacts: o.facts,
 	}
+	// 驱动证明执行在任何进程/会话/工具启动前即被拒绝（如启动前 gate 拒绝）→ 确定零写入，映射 WriteNone 让
+	// finishStep 释放未使用的写域预留（否则 reserved 泄漏会用同成员级 tombstone 阻断后续 run）。只有驱动
+	// 显式给出该证明且本步没有任何写事件时才生效；启动后 ErrScopeBlocked 仍无此证明，保持保守 Unknown。
+	if resOut.WriteState == WriteUnknown && o.res.KnownNoWrites {
+		resOut.WriteState = WriteNone
+	}
 	if ctx.Err() != nil {
 		resOut.WriteState = WriteUnknown
 	}

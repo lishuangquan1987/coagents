@@ -58,6 +58,9 @@ func TestRunWithFactsGateDeniesModelTurnBeforeProcessStart(t *testing.T) {
 	if res.Err == nil || res.ErrKind != agent.ErrScopeBlocked {
 		t.Fatalf("结果必须为 scope-blocked 失败: %+v", res)
 	}
+	if !res.KnownNoWrites {
+		t.Fatalf("启动前准入门拒绝必须明确证明零写入（否则 Engine 会保留未使用墓碑）: %+v", res)
+	}
 	if !strings.Contains(err.Error(), "scope gate denied") {
 		t.Fatalf("错误必须结构化携带准入门拒绝原因: %v", err)
 	}

@@ -64,6 +64,7 @@ func (d *Driver) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- 
 		if !dec.Allowed {
 			res.Err = fmt.Errorf("dsh: scope gate denied model turn before process start (%s): %s", dec.Status, strings.Join(dec.Reasons, "; "))
 			res.ErrKind = agent.ErrScopeBlocked
+			res.KnownNoWrites = true // 门拒绝发生在入口解析/Probe/进程启动之前，确定没有发生任何写入
 			return res, facts, res.Err
 		}
 	}

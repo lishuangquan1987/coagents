@@ -665,6 +665,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		if !dec.Allowed {
 			res.ErrKind = agent.ErrScopeBlocked
 			res.Err = fmt.Errorf("acp: scope gate denied model turn before session start (%s): %s", dec.Status, strings.Join(dec.Reasons, "; "))
+			res.KnownNoWrites = true // 门拒绝发生在启动子进程/发送 wire 请求之前，确定没有发生任何写入
 			return res, res.Err
 		}
 	}

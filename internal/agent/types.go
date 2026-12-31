@@ -107,6 +107,10 @@ type Result struct {
 	ExitCode  int
 	Err       error
 	ErrKind   ErrKind
+	// KnownNoWrites 仅在驱动能证明本次尝试在任何进程/会话/工具启动前即被拒绝（例如启动前写域准入门
+	// 拒绝）时为 true：此时不可能发生任何写入副作用，Engine 可把结果归约为 WriteNone 并释放未使用的
+	// 写域预留。执行一旦开始（包括启动后工具级 scope-blocked）必须保持 false，写入状态仍按保守 Unknown。
+	KnownNoWrites bool
 }
 
 // Caps are independently negotiable protocol and execution capabilities.

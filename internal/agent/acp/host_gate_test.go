@@ -299,6 +299,9 @@ func TestDriverRunReportsScopeBlockedOnHostDenial(t *testing.T) {
 	if res.ErrKind != agent.ErrScopeBlocked {
 		t.Fatalf("ErrKind 应为 scope-blocked，实际 %q（err=%v）", res.ErrKind, res.Err)
 	}
+	if res.KnownNoWrites {
+		t.Fatalf("启动后宿主工具级拒绝不得声称零写入（执行已开始，写入状态必须保守 Unknown）: %+v", res)
+	}
 	if !strings.Contains(res.Err.Error(), "scope-blocked") {
 		t.Fatalf("整轮错误必须携带 scope-blocked 原因: %v", res.Err)
 	}
@@ -316,6 +319,45 @@ func TestDriverRunReportsScopeBlockedOnHostDenial(t *testing.T) {
 	}
 	if !denied {
 		t.Fatal("驱动会话（fake agent）必须收到结构化 scope-blocked 错误而不是成功结果")
+	}
+}
+
+// 模型回合在启动子进程/发送 wire 请求之前被写域准入门拒绝：结果必须明确证明零写入（KnownNoWrites），
+// 且不得启动 helper 进程。Engine 据此把步骤归约为 WriteNone 并释放未使用的写域预留（O-1）。
+func TestDriverPrestartGateDenialReportsKnownNoWrites(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "wire.jsonl")
+	gate := &fakeGate{denied: map[string]agent.GateDecision{
+		"model-turn": gateDeny("blocked", "存在 Cancelling 墓碑，禁止模型回合"),
+	}}
+	d := newHelperDriver(t, "host-gate-write", logPath, nil)
+	res, err := d.Run(context.Background(), agent.Request{
+		Cwd: tmp, Prompt: "should never start", MemberID: "coder.c1",
+		Approval: agent.ApprovalPolicy("never"), Gate: gate,
+		RunID: "run-1", IntentID: "scope-step-1",
+		Plan: agent.ActionPlan{ID: "ap-model", MemberID: "coder.c1", Tool: "model-turn"},
+	}, nil)
+	if err == nil || res.Err == nil {
+		t.Fatalf("启动前准入门拒绝必须返回错误: err=%v res=%+v", err, res)
+	}
+	if res.ErrKind != agent.ErrScopeBlocked {
+		t.Fatalf("ErrKind 应为 scope-blocked，实际 %q（err=%v）", res.ErrKind, res.Err)
+	}
+	if !res.KnownNoWrites {
+		t.Fatalf("启动前准入门拒绝必须证明零写入: %+v", res)
+	}
+	if !strings.Contains(res.Err.Error(), "before session start") {
+		t.Fatalf("拒绝必须发生在启动会话/进程之前: %v", res.Err)
+	}
+	if _, serr := os.Stat(logPath); !os.IsNotExist(serr) {
+		t.Fatalf("启动前被拒时不得启动 helper 进程（日志应不存在）: %v", serr)
+	}
+	calls := gate.snapshotCalls()
+	if len(calls) != 1 {
+		t.Fatalf("准入门应被恰好调用 1 次，实际 %d", len(calls))
+	}
+	if calls[0].Kind != "model" || calls[0].IntentID != "scope-step-1" || calls[0].Member != "coder.c1" {
+		t.Fatalf("启动前准入门请求上下文不正确: %+v", calls[0])
 	}
 }
 

@@ -691,6 +691,17 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 	var reasons []string
 	var conflicts []string
 
+	// 逐个墓碑独立聚合：每个墓碑的冲突仅比较本次请求与该墓碑，绝不把先前墓碑的冲突带入后续墓碑的
+	// reasons（真实窗口曾把无关/其他 repo 的预留全列进拒绝原因，误导排查）。只有该墓碑确有冲突才追加
+	// 对应 reason 与其冲突项。
+	appendTombstoneConflict := func(tsConflicts []string, reason string) {
+		if len(tsConflicts) == 0 {
+			return
+		}
+		conflicts = append(conflicts, tsConflicts...)
+		reasons = append(reasons, reason)
+	}
+
 	for _, ts := range tombstones {
 		if ts.Phase == ScopePhaseSettled {
 			continue
@@ -704,6 +715,7 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 		if len(unreleased) == 0 && !hasUnknownBarrier {
 			continue
 		}
+		var tsConflicts []string
 
 		if hasUnknownBarrier {
 			if kind == "publish" || kind == "model" || hasWriteKeys || isWriteToolName(req.ToolName) {
@@ -717,18 +729,19 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 			for _, rk := range req.Read.Keys {
 				for _, uk := range unreleased {
 					if domainKeysConflict(rk, uk) {
-						conflicts = append(conflicts, "read "+DomainScopeRef(rk)+" <-> "+DomainScopeRef(uk))
+						tsConflicts = append(tsConflicts, "read "+DomainScopeRef(rk)+" <-> "+DomainScopeRef(uk))
 					}
 				}
 			}
+			appendTombstoneConflict(tsConflicts, fmt.Sprintf("只读共享请求与预留 %s 未释放写域重叠（Unknown 写屏障）", ts.IntentID))
 			continue
 		}
 
 		if kind == "publish" {
 			for _, uk := range unreleased {
-				conflicts = append(conflicts, DomainScopeRef(uk))
+				tsConflicts = append(tsConflicts, DomainScopeRef(uk))
 			}
-			reasons = append(reasons, fmt.Sprintf("发布与未闭合写预留 %s 冲突", ts.IntentID))
+			appendTombstoneConflict(tsConflicts, fmt.Sprintf("发布与未闭合写预留 %s 冲突", ts.IntentID))
 			continue
 		}
 
@@ -736,12 +749,12 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 			for _, wk := range req.Write.Keys {
 				for _, uk := range unreleased {
 					if domainKeysConflict(wk, uk) {
-						conflicts = append(conflicts, DomainScopeRef(wk)+" <-> "+DomainScopeRef(uk))
+						tsConflicts = append(tsConflicts, DomainScopeRef(wk)+" <-> "+DomainScopeRef(uk))
 					}
 				}
 			}
-			if len(conflicts) > 0 {
-				reasons = append(reasons, fmt.Sprintf("写域与预留 %s 未释放写域重叠", ts.IntentID))
+			if len(tsConflicts) > 0 {
+				appendTombstoneConflict(tsConflicts, fmt.Sprintf("写域与预留 %s 未释放写域重叠", ts.IntentID))
 				continue
 			}
 		}
@@ -749,13 +762,11 @@ func (m *ScopeManager) Admit(req ScopeRequest) ScopeDecision {
 		for _, rk := range req.Read.Keys {
 			for _, uk := range unreleased {
 				if domainKeysConflict(rk, uk) {
-					conflicts = append(conflicts, "read "+DomainScopeRef(rk)+" <-> "+DomainScopeRef(uk))
+					tsConflicts = append(tsConflicts, "read "+DomainScopeRef(rk)+" <-> "+DomainScopeRef(uk))
 				}
 			}
 		}
-		if len(conflicts) > 0 {
-			reasons = append(reasons, fmt.Sprintf("只读共享请求与预留 %s 未释放写域重叠", ts.IntentID))
-		}
+		appendTombstoneConflict(tsConflicts, fmt.Sprintf("只读共享请求与预留 %s 未释放写域重叠", ts.IntentID))
 	}
 
 	if len(conflicts) > 0 {
