@@ -1805,4 +1805,15 @@ runs/<run-id>/
 
 ---
 
+## 121. Round 109：深色控制台切片 B1——阶段条、五页面签、阻塞问题常驻条与横向紧凑输入坞
+
+- **目标/结论**：在切片 A 壳层上实现 M3 运行页核心导航/进度/输入体验；切片 B2/C（规则抽屉、角色卡/实例表、详情抽屉、消息气泡、空/错/加载态、壳层导航、M1 换壳、终验数据面等）未实现并登记残余。Goal active；真窗/CUA/产品门未验，m3.real-window 与 m1 real-* 仍 BLOCKED。
+- **实现**：新 `internal/ui/console_pages.go` 516 行 18254B：阶段条只读当前活动 run 的卡（`m3ConsoleCurrentRunID/m3ConsoleRunCards`，历史 run 不冒充当前进度）；六阶段设置/计划/执行审阅/合并/终验/完成按真实字段与真实枚举派生（review 仅 `ReviewPassed=true` 算通过，incomplete→warning 未收齐、need-human→warning、unknown→wait、未确认 pass→warning 待确认；needs-human/interrupted/cancelling/failed/cancelled 与 closed+failed 显式 warning/error；合并仅 `Published && MergeCommit` 算已合并，发布未证实/部分合并/待登记/需人工不冒充完成；计划只看当前 run 非空 PackageID，abandon-only 不算计划；终验因无投影恒“未提供”）。五页面签 `ant.Tabs`+`tabSig`：对话默认保持全部卡片/消息流/动作可达，工作包=approval+abandon、审阅=review、合并=merge、终验空态；计数只来自真实卡；`CardConfirm/CardSubmitting` 所有签继续渲染；切签只本地过滤、零命令。阻塞问题常驻条统计 pending 问题卡阻塞子问题，在所有页签上方显示“待回答阻塞问题 N 个… + 查看问题”，点击仅切回对话。新 `internal/ui/console_composer.go` 113 行 6052B：横向输入坞（顶行 12px 标签+动态提示+禁用原因，主行 TextArea Rows(4) Grow/MinWidth240/MinHeight72 外包 + 右侧静态发送/DynamicOn 取消完成）；运行态提示 `placeholder!=initial || v.Running` 显示，TextArea 不重建、发送静态、禁用原因原文保留。`mygo.go` +23/-88 装配 stage/tab/banner/new composer；`layout.go` queuedPlaceholder 缩短；`console_shell_test.go` 同步常量；`m3_role_edit_delete_tester_test.go` 仅 helper 滚动安全区修复；规格 §3/§4.2.5 明确输入坞目标视口 1584/1280 维持 104–120，更窄视口或多条长禁用原因允许换行自适应增高不裁切不遮挡。未改 Engine/Backend/CLI/协议/命令。
+- **测试/审核**：新测试 `console_pages_test.go` 315 行 18700B、`console_composer_test.go` 128 行 5529B（真实枚举/多 run/needs-human/合并各桶/abandon-only/阻塞问题跨签与查看问题/多视口真实原因）。`TestConsole` 10 测 PASS+预览 SKIP；UI 全包 ok29.205s；cmd ok1.389s。reviewer-r109：task-255 首轮不通过（0C/6I/7M：I-1 历史 run 混入、I-2 枚举误判、I-3 needs-human/停止未证实缺失、I-4 合并误报、I-5 阻塞问题在非对话签不可见、I-6 输入坞 1280/1024 超目标、I-7 abandon 冒充计划、I-8 placeholder 低对比）；修 I-1..I-7 + 新测试 + 规格口径；task-256 delta 通过（0C/0I；I-8 接受为残余）；delta 后按 M-3/M-4/M-5 修多包已合并 done 色、待登记 merge 桶、真实长禁用原因测试，并更正 M-1/M-2 文档（两处旧测试适配：helper 与 shell_test 常量，均未弱化断言）。
+- **验证/证据**：`round109-validation.log` 3546B/`A4D34CFDA75EB46F`（gofmt/build/vet/diffcheck exit0；TestConsole 10 测 PASS+SKIP；UI ok29.205s；cmd ok1.389s；wall50.5s）；`round109-preview.log` 1119B/`09A33F0F1AE0C30B`；`preview-local-1584x1067.png` 152777B/`5FFA4DC7B92EB1A6`（真实 LocalEngine 默认首屏）；`preview-engine-1584x1067.png` 143581B/`2E74D95142C5A68B`（engine 形态夹具）；Tester 渲染非真窗/产品门，local 哈希随临时路径微变。目录 `round109-dark-console-slice-b`，最终 10 文件哈希见 summary/obs 终稿。未跑真窗/CUA/真实模型/产品门/-race/engine 全包。
+- **残余**：B2/C 未做项见计划；tabs 徽标含会话全量卡（M-6）；running+部分审阅通过可绿色 done（M-8）；非阻塞 pending 问题/长内容滚动后 banner 非粘性（M-7）；tabSig 跨会话保留；placeholder 上游 ant 低对比约 2.25:1（I-8 残余）；卡片标题 13px；1024 非目标视口长原因时输入坞自适应增至约 146px（规格已注明）；真窗/产品门仍 BLOCKED。
+- **统计**：tracked 5 raw +36/-97；新 2 生产 629 行 24306B；新 2 测试 443 行 24229B；计划 75 行 15084B；docs 4；本轮提交范围 14 文件（不含外部 AGENTS.md）。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*

@@ -32,8 +32,14 @@ func p46TesterClickScrolling(t *testing.T, tt *myui.Tester, bump func(), label s
 			return
 		}
 		var delta float32 = 300
-		if rect, ok := tt.Find(label); ok && rect.Y < 0 {
-			delta = -300
+		if rect, ok := tt.Find(label); ok {
+			if rect.Y < 80 {
+				// 固定顶栏 + 内容内边距覆盖窗口顶部（48px 顶栏 + 12px 内容 padding）；标签被滚到该区域时
+				// Tester.Find 仍可见但点击会被顶栏/滚动裁剪挡住。用较小步长向上滚回安全可视区。
+				delta = -120
+			} else if rect.Y > 560 {
+				delta = 200
+			}
 		}
 		tt.Scroll(myui.Point{X: 700, Y: 300}, 0, delta)
 		tt.Frame()

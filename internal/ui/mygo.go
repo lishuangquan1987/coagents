@@ -764,6 +764,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	workMergeSig := ui.NewSignal(initial.WorkMerge)
 	promptSig := ui.NewSignal(initial.DraftInput)
 	filterSig := ui.NewSignal("all")
+	tabSig := ui.NewSignal(consoleTabChat)
 	// 卡片输入信号在整棵控件树生命周期内复用（不是每次 snapshot 新建），避免 ui.Dynamic
 	// 重跑时丢失自由文本回答/确认原因；值由 View 的草稿/确认快照同步，变化经 M3Actions 回控制器。
 	cardSigs := newM3CardSignals()
@@ -845,6 +846,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							ant.Paragraph(v.Workspace, ant.TextSecondary())
 						})
 					})
+					// 阶段条：只读真实字段派生（无终验投影时如实显示未提供），位于标题/工作区之后、
+					// 规则与卡片之前，不改变下方既有滚动与固定 footer 结构。
+					renderConsoleStageStrip(snapshot)
 					ui.Dynamic(func() {
 						v := snapshot()
 						if v.StopBanner != "" {
@@ -946,12 +950,12 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							// 未变的聊天/待确认合并卡不重建 ant.Button/ant.Select 等内部交互信号；
 							// 否则按压跨 tick 的重建会被丢掉（真实窗口“确认合并（需确认）”点不动），
 							// 卡片按钮/选择器也会出现与角色团队相同的悬停闪烁与状态重置。
-							ui.DynamicOn(func() string { return m3ChatPanelSignature(snapshot()) }, func(string) {
+							ui.DynamicOn(func() string { return fmt.Sprintf("%d|%s", tabSig.Get(), m3ChatPanelSignature(snapshot())) }, func(string) {
 								v := snapshot()
 								if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
 									return
 								}
-								renderM3ChatPanel(v, actions, cardSigs)
+								renderM3ChatPanel(v, actions, cardSigs, tabSig, tabSig.Get())
 							})
 							ui.Dynamic(func() {
 								v := snapshot()
@@ -993,91 +997,8 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 
 				})
 
-				// 底部输入框：只有提交成功才清空输入框，失败保留草稿。
-				consoleCard("发送消息", func() {
-					ui.Column().Style(style.Gap(6)).Children(func() {
-						ui.Dynamic(func() {
-							v := snapshot()
-							if v.DraftInput != promptSig.Peek() {
-								promptSig.Set(v.DraftInput)
-							}
-							if len(v.QueuedInputs) > 0 {
-								ant.Paragraph(fmt.Sprintf("待发送 %d 条消息（运行中追加尚未接线，不会自动发送）", len(v.QueuedInputs)), ant.TextSecondary())
-							}
-							// 运行态与空闲态的输入提示不同，而 TextArea 的 placeholder 只能在构建期绑定
-							// initial（重建会丢焦点/草稿信号）；因此仅在当前真实提示与 initial 不同时
-							// 显示动态提示行：空闲初始不重复，运行中/运行结束后立即可见真实文案。
-							if v.Layout.InputPlaceholder != "" && v.Layout.InputPlaceholder != initial.Layout.InputPlaceholder {
-								ant.Paragraph(v.Layout.InputPlaceholder, ant.TextSecondary())
-							}
-						})
-						ant.TextArea(promptSig, ant.TextAreaRows(2), ant.Placeholder(initial.Layout.InputPlaceholder), ant.OnChange(func() {
-							if actions.SetDraftInput != nil {
-								actions.SetDraftInput(promptSig.Peek())
-							}
-						}))
-						// footer 动作区拆成三部分：禁用原因两段各自 DynamicOn（同签名），发送按钮保持静态 Row 子节点，
-						// 只有取消运行/完成本次运行按钮在 DynamicOn 内按签名重建。周期 rev 刷新不重建按钮（O-4）；
-						// 且动作状态变化（run 完成/禁用原因变化）会改签名——若把“发送”也放进 DynamicOn，按住发送期间
-						// 状态变化导致重建会丢一次点击（审核 M-2）；静态发送在旧版可跨该变化成功提交，必须保留。
-						ui.DynamicOn(func() string { return m3FooterActionsSignature(snapshot()) }, func(string) {
-							v := snapshot()
-							cancelBtn, cancelOK := detailActionButton(v.Buttons, DetailActionCancel)
-							if !cancelOK {
-								// 空闲无 run 时取消按钮仍保留禁用态；给一行短原因，避免无解释的灰按钮。
-								ant.Paragraph("当前没有正在运行的任务", ant.TextSecondary())
-							} else if cancelBtn.Disabled && cancelBtn.Reason != "" {
-								ant.Paragraph("取消运行禁用："+cancelBtn.Reason, ant.TextSecondary())
-							}
-						})
-						ui.DynamicOn(func() string { return m3FooterActionsSignature(snapshot()) }, func(string) {
-							v := snapshot()
-							finishBtn, finishOK := detailActionButton(v.Buttons, DetailActionFinish)
-							if finishOK && finishBtn.Disabled && finishBtn.Reason != "" {
-								ant.Paragraph("完成本次运行禁用："+finishBtn.Reason, ant.TextSecondary())
-							}
-						})
-						// 禁用原因放在按钮行上方：长原因可占满 footer 宽度并向上扩展，按钮行始终贴底；避免
-						// 1024×768 下多条多行原因把按钮行撑高后“发送/取消运行/完成本次运行”离底超过阈值。
-						ui.Row().Style(style.Gap(8)).Children(func() {
-							ant.Button("发送", ant.Primary(), ant.OnClick(func() {
-								text := promptSig.Peek()
-								ok := false
-								if actions.SubmitInput != nil {
-									ok = actions.SubmitInput(text)
-								}
-								if ok {
-									promptSig.Set("")
-									if actions.SetDraftInput != nil {
-										actions.SetDraftInput("")
-									}
-								}
-							}))
-							ui.DynamicOn(func() string { return m3FooterActionsSignature(snapshot()) }, func(string) {
-								v := snapshot()
-								cancelBtn, cancelOK := detailActionButton(v.Buttons, DetailActionCancel)
-								cancelDisabled := !cancelOK || cancelBtn.Disabled
-								finishBtn, finishOK := detailActionButton(v.Buttons, DetailActionFinish)
-								ui.Row().Style(style.Gap(8)).Children(func() {
-									ant.Button("取消运行", ant.Danger(), ant.Disabled(cancelDisabled), ant.OnClick(func() {
-										if actions.RunAction != nil {
-											actions.RunAction(DetailActionCancel)
-										} else if actions.Cancel != nil {
-											actions.Cancel()
-										}
-									}))
-									if finishOK {
-										ant.Button("完成本次运行", ant.Disabled(finishBtn.Disabled), ant.OnClick(func() {
-											if actions.RunAction != nil {
-												actions.RunAction(DetailActionFinish)
-											}
-										}))
-									}
-								})
-							})
-						})
-					})
-				})
+				// 底部输入坞：只有提交成功才清空输入框，失败保留草稿；布局与信号复用见 renderConsoleComposer。
+				renderConsoleComposer(initial, snapshot, actions, promptSig)
 			})
 		})
 	})
@@ -1101,8 +1022,22 @@ func m3SessionLabel(s SessionView) string {
 	return label
 }
 
-func renderM3ChatPanel(v M3View, actions M3Actions, cardSigs *m3CardSignals) {
+func renderM3ChatPanel(v M3View, actions M3Actions, cardSigs *m3CardSignals, tabSig *ui.Signal[int], tab int) {
 	ui.Column().Style(style.Grow(1), style.Gap(8)).Children(func() {
+		// 页面签：默认“对话”保持全部卡片/消息流不变；其余签只按真实卡片 Kind 过滤，
+		// 待确认动作（CardConfirm/CardSubmitting）在所有签都继续渲染，避免切换页签丢失确认。
+		renderConsoleBlockingQuestionBanner(v, tabSig)
+		renderConsoleTabs(tabSig, v)
+		if tab != consoleTabChat {
+			fv := v
+			fv.Cards = m3CardsForConsoleTab(v.Cards, tab)
+			if len(fv.Cards) > 0 || fv.CardConfirm != nil || fv.CardSubmitting != nil {
+				renderM3Cards(fv, actions, cardSigs)
+			} else {
+				renderConsoleTabEmpty(tab)
+			}
+			return
+		}
 		// 成员头像横条：点击头像打开该成员详情。
 		if len(v.Members) > 0 {
 			ui.Row().Style(style.Gap(10)).Children(func() {

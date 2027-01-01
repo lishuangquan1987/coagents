@@ -116,7 +116,7 @@ func TestConsoleComposerShowsRunningHintWhileRunActive(t *testing.T) {
 		rev.Update(func(n int) int { return n + 1 })
 		tt.Frame()
 	}
-	const runningHint = "任务进行中，暂不支持追加排队；请等本轮结束后发送"
+	const runningHint = "运行中 · 暂不支持追加排队，请本轮结束后再发送"
 	if v := c.View(); v.Running || v.Layout.InputPlaceholder == runningHint {
 		t.Fatalf("前置应为空闲态：running=%v placeholder=%q", v.Running, v.Layout.InputPlaceholder)
 	}
