@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"coagents/internal/agent/discovery"
 	"coagents/internal/driverboot"
 	"coagents/internal/roles"
 	"coagents/internal/ui"
@@ -231,7 +232,7 @@ func cmdProbe(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	eng := ui.NewLocalEngine(ui.LocalEngineOptions{})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), discovery.VendorProbeTimeout(*vendor))
 	defer cancel()
 	res, err := eng.ProbePath(ctx, *vendor, *path)
 	if *asJSON {

@@ -18,16 +18,33 @@ import (
 const (
 	// GlobalCacheFile 是全局 agents.json 缓存文件名。
 	GlobalCacheFile = "agents.json"
-	// BatchTimeout 是整批发现软期限。
-	BatchTimeout = 60 * time.Second
-	// VersionTimeout 是单家版本采集预算。
+	// BatchTimeout 是整批发现软期限；需覆盖 DSH 最坏整次探针 75s（15+30+30）+ 收尾余量 5s。
+	// 其它厂商单探针仍只用 VersionTimeout=20s，仅异常/损坏入口时整批等待上限由 60s 增至 80s。
+	BatchTimeout = 80 * time.Second
+	// VersionTimeout 是 DSH 以外厂商的单家版本采集预算。
 	// DSH 探针需连续执行 --version/--help/--profile headless --help 三次 CLI，
-	// 真实扫描（与多个 ACP 握手并发）下 8s 会误判探测超时；20s 仍受 BatchTimeout 总预算约束。
+	// 真实扫描（与多个 ACP 握手并发）下 8s 会误判探测超时；DSH 改走 DSHVersionTimeout。
 	VersionTimeout = 20 * time.Second
+	// DSHVersionTimeout 是 DSH 整次探针预算：--version 15s + --help 30s + --profile headless --help 30s = 75s，
+	// 与 internal/agent/dsh 的 probeVersionTimeout/probeHelpTimeout 对齐（dsh probe_budget_test 锁定不漂移）。
+	DSHVersionTimeout = 75 * time.Second
 	// ModelTimeout 是模型或发现握手采集预算。
 	ModelTimeout = 5 * time.Second
 	workerCount  = 4
 )
+
+// VendorVersionTimeout 返回单个厂商整次探针预算：DSH 75s（覆盖两次 30s help 与 15s version），其余 20s。
+func VendorVersionTimeout(vendor string) time.Duration {
+	if vendor == "dsh" {
+		return DSHVersionTimeout
+	}
+	return VersionTimeout
+}
+
+// VendorProbeTimeout 是调用方（UI 手动添加、CLI probe）包住单路径探针的外层预算：整次探针预算 + 2s 收尾余量。
+func VendorProbeTimeout(vendor string) time.Duration {
+	return VendorVersionTimeout(vendor) + 2*time.Second
+}
 
 // Instance 是 agents.json 中一条已登记实例；状态互斥，来源可追溯。
 type Instance struct {
@@ -120,9 +137,11 @@ type Options struct {
 	Certs          map[string]*calibration.Manifest
 	Now            func() time.Time
 	Sleep          func(ctx context.Context, d time.Duration) error
-	VersionTimeout time.Duration
-	ModelTimeout   time.Duration
-	BatchTimeout   time.Duration
+	VersionTimeout time.Duration // 0 表示按厂商默认（VendorVersionTimeout）；>0 表示统一覆盖所有厂商（测试/调用方）
+	// VendorVersionTimeouts 可选：按 vendor 覆盖整次探针预算，优先于 VersionTimeout 与厂商默认。
+	VendorVersionTimeouts map[string]time.Duration
+	ModelTimeout          time.Duration
+	BatchTimeout          time.Duration
 }
 
 // ScanReport 是单批扫描结果报告。
@@ -162,9 +181,6 @@ type Scanner struct {
 
 // NewScanner 创建扫描协调器并恢复磁盘上的 epoch、手动项与模型选择。
 func NewScanner(opts Options) *Scanner {
-	if opts.VersionTimeout <= 0 {
-		opts.VersionTimeout = VersionTimeout
-	}
 	if opts.ModelTimeout <= 0 {
 		opts.ModelTimeout = ModelTimeout
 	}
@@ -215,6 +231,17 @@ func (s *Scanner) StartupScan(ctx context.Context) (ScanReport, error) {
 		return ScanReport{Epoch: cf.Epoch, CachedHit: true, Instances: append([]Instance(nil), cf.Instances...)}, nil
 	}
 	return s.Scan(ctx, true)
+}
+
+// probeTimeoutFor 解析某厂商整次探针预算：按 vendor 覆盖 > 显式统一 VersionTimeout > 厂商默认。
+func (s *Scanner) probeTimeoutFor(vendor string) time.Duration {
+	if d := s.opts.VendorVersionTimeouts[vendor]; d > 0 {
+		return d
+	}
+	if s.opts.VersionTimeout > 0 {
+		return s.opts.VersionTimeout
+	}
+	return VendorVersionTimeout(vendor)
 }
 
 // ScanAsync 启动异步批次并返回 epoch 与完成通知 channel，供 Skip 或测试驱动取消。
@@ -549,7 +576,7 @@ func (s *Scanner) probeOne(ctx context.Context, c Candidate, prev *Instance) Ins
 		base.StatusReason = "未配置探针"
 		return base
 	}
-	vctx, cancel := context.WithTimeout(ctx, s.opts.VersionTimeout)
+	vctx, cancel := context.WithTimeout(ctx, s.probeTimeoutFor(c.Vendor))
 	defer cancel()
 	type outcome struct {
 		p   agent.ProbeResult

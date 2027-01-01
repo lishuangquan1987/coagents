@@ -1045,7 +1045,7 @@ func (e *LocalEngine) markBatchSkipped(b *scanBatch) {
 
 func (e *LocalEngine) addManual(cmd Command) error {
 	sc := e.newScannerLocked(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), discovery.VersionTimeout+2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), discovery.VendorProbeTimeout(cmd.Vendor))
 	defer cancel()
 	id := "manual-" + cmd.Vendor
 	inst, err := sc.AddManual(ctx, id, cmd.Vendor, cmd.Path)

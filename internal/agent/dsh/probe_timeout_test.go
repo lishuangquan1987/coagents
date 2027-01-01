@@ -50,14 +50,15 @@ func TestProbeColdHeadlessHelpBeyondLegacy15sTimeout(t *testing.T) {
 	}
 }
 
-// TestDiscoveryStartupScanSlowHeadlessHelp 覆盖真实桌面启动路径：discovery 默认选项用 VersionTimeout=20s
-// 包住整个 Probe（而非单个 help 的 30s）。15.5s 慢 headless help 已在旧 15s 边界之外，但低于启动扫描的 20s
-// 总上限；旧 probe.go 在 15s 内层超时→broken，新实现应经过默认 StartupScan 仍判 pending-driver。注意该路径
-// 有效上限仍是约 20s，>20s 的冷启动仍会被扫描判“探测超时”，30s help 上界只在 Run/直探且调用方 ctx 允许时生效。
+// TestDiscoveryStartupScanSlowHeadlessHelp 覆盖真实桌面启动路径：Round103 起 discovery 按厂商给预算——
+// DSH 默认 DSHVersionTimeout=75s 包住整个 Probe（BatchTimeout=80s），其它厂商仍 VersionTimeout=20s。
+// 20.5s 慢 headless help 越过旧 discovery 20s 外层总上限（也越过旧 probe 15s 边界）：旧 discovery+旧 probe
+// 在 15s 内层超时、仅旧 discovery 在 20s 外层“探测超时”，均 broken；新实现经真实默认 StartupScan 应完成
+// help 校验并判未校准 pending-driver。
 func TestDiscoveryStartupScanSlowHeadlessHelp(t *testing.T) {
 	exe := fakeCLIPath(t)
 	env := newFakeEnv(t, "")
-	env["COAGENTS_FAKE_DSH_HEADLESS_HELP_DELAY"] = "15500ms"
+	env["COAGENTS_FAKE_DSH_HEADLESS_HELP_DELAY"] = "20500ms"
 	applyEnv(t, env)
 
 	var got agent.ProbeResult
@@ -78,15 +79,15 @@ func TestDiscoveryStartupScanSlowHeadlessHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartupScan: %v", err)
 	}
-	if elapsed < 15*time.Second {
-		t.Fatalf("测试前置：headless help 延迟必须跨过旧 15s 边界，实际 elapsed=%s", elapsed)
+	if elapsed < 20*time.Second {
+		t.Fatalf("测试前置：headless help 延迟必须跨过旧 discovery 20s 外层上限，实际 elapsed=%s", elapsed)
 	}
 	if len(rep.Instances) != 1 {
 		t.Fatalf("instances=%d want 1: %+v", len(rep.Instances), rep.Instances)
 	}
 	inst := rep.Instances[0]
 	if inst.Status == agent.AgentBroken || strings.Contains(inst.StatusReason, "探测超时") {
-		t.Fatalf("默认启动扫描 15.5s 慢 help 不得被误标 broken/超时: status=%s reason=%q probeErr=%v", inst.Status, inst.StatusReason, probeErr)
+		t.Fatalf("默认启动扫描 20.5s 慢 help 不得被误标 broken/超时: status=%s reason=%q probeErr=%v", inst.Status, inst.StatusReason, probeErr)
 	}
 	if inst.Status != agent.AgentPendingDriver {
 		t.Fatalf("未校准入口应保持 pending-driver, got status=%s reason=%s", inst.Status, inst.StatusReason)

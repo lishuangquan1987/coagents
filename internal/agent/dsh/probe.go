@@ -19,9 +19,9 @@ const (
 	// probeVersionTimeout 用于 --version：轻量探针（实测约 1.4s），保留 15s 上界以快速识别无法执行入口。
 	probeVersionTimeout = 15 * time.Second
 	// probeHelpTimeout 用于 --help / --profile headless --help：R98 fresh 冷启动实测 headless help 约 10.7s，
-	// 原统一 15s 上界余量过小，超时会把可运行入口误标 broken 并缓存。Run 缓存未命中时直探的 ctx 无 deadline，
-	// 可实际获得 30s（约 3 倍余量）；桌面启动 discovery 默认 VersionTimeout=20s 包住整个 Probe，扫描路径
-	// 仍按 20s 总上限截断（对 10.7s 冷启动约 1.9 倍余量）。最坏直探同步耗时 15+30+30=75s（每条 WaitDelay≤2s，有界）。
+	// 旧统一 15s 余量过小会误标 broken 并缓存；Run 直探 ctx 无 deadline 可得 30s。Round103 discovery 按厂商给预算：
+	// DSH 整次探针默认 DSHVersionTimeout=75s（15+30+30）、BatchTimeout=80s；UI addManual/coagents-cli probe 外层
+	// VendorProbeTimeout=77s。健康 ≤30s help 各路径均可获 30s 上界；三条全挂 WaitDelay≤2s 极端 ~81s 会先到上述上界并仍 broken。
 	probeHelpTimeout = 30 * time.Second
 )
 
