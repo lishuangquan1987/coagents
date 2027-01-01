@@ -2,7 +2,7 @@
 
 **本地优先的多角色编程智能体编排台** — 不登录、不注册、没有云端。打开一个工作区，把你本机已装好的编码 Agent CLI（首轮：DeepSeek Harness、Claude Code、Codex、Reasonix，均可运行）编成一支队伍，各自并行干活，审查不合格就带着意见打回重做。
 
-> 状态：设计评审稿 v0.6，实现尚未开始。见 [路线图](#路线图) 和[设计文档](docs/design.md)。
+> 状态：核心实现已落地——M3 深色任务控制台、三角色编排、真实 DSH 协同、自动审阅/合并/终验与 main=auto 均已有实现与证据。真实三角色 × 每角色 1 个 DeepSeek Harness Agent 的计算器 E2E 已跑通并通过逐 AC 终验（见 [验收记录与复跑手册](docs/superpowers/real-calculator-e2e-runbook.md)）；M1 多厂商 real-entry、真窗等产品门仍 BLOCKED，详见[路线图](#路线图) 和[设计文档](docs/design.md)。
 
 ## 为什么是它
 

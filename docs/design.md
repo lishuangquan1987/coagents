@@ -1855,4 +1855,12 @@ runs/<run-id>/
 
 ---
 
+## 126. Round 114：真实三角色 × 每角色 1 个 DeepSeek Harness Agent 计算器 E2E 验收（CLI/Engine 真实路径）
+
+- **目标/结论**：用户最新优先级要求先停止权限/沙箱/UI 打磨，用本机 DSH 跑通三角色（需求分析师/代码编写者/代码审核者）各 1 个 DSH agent 联合开发计算器到最终验收。**已完成**：全新 Git 工作区、每角色恰好 1 个 DSH 成员（analyst.dsh/coder.dsh/reviewer.dsh），真实完成 analyst spec/plan（7 AC、单 WP-1、finalVerdict=true）→ coder 实现计算器/测试/README → reviewer 只读审阅 pass/0 issues → Engine 自动合并 mission → 自动终验 fresh analyst session 逐条 AC pass → main=auto 合回主分支 → run finished；CLI exit 0，约 12m21s。无 fake/脚本 Runner、无手写 state/手动 merge；未改 Coagents 生产源码/测试。Goal active 未 complete；M3 真窗/m1 多厂商等产品门未作为本轮结论、仍 BLOCKED。
+- **真实结果/证据**：`run=ws-1-run-1`、`session=ws-1`、steps=4 全 done；candidate `7f5ac90`（Engine 自动提交，author Coagents Engine）；mission merge `867fa33`；main merge/HEAD `316ff2a21db7a38916b640d992f18f142985e318`（main clean）；`verdict.json` 2901B，AC-1..AC-7 全 pass+非空证据，overall=pass，digest `2d21ae84…` = verdict SHA256。交付仓库（独立克隆 main 单分支 clean）`E:\Project2026\coagents-real-work\calculator-e2e-20270101-181411\repo`；证据 `E:\Project2026\coagents-real-evidence\calculator-e2e-20270101-181411\`（state/feed/events/handoff/prompts/artifacts、CLI 日志、独立验收、状态/git 核验、角色覆盖、复跑脚本与清单）。独立验收：gofmt/vet/go test 全过，18 合法+16 非法表达式矩阵全正确，state 12 项+git 12 项断言全 True；详情与精确复跑步骤见 `docs/superpowers/real-calculator-e2e-runbook.md`（HANDOFF §15.107）。
+- **实现/边界**：本轮无生产/测试代码改动；文档归档：README 过时状态行更新、新增 `docs/superpowers/real-calculator-e2e-runbook.md`、HANDOFF §15.107、design §126、m3/m1 记录。DSH Windows 沙箱不能写链接 worktree git 元数据 → 既有 Engine 自动提交；DSH 沙箱内 Go 缓存需工作区临时目录并清理（主控独立验收正常环境全过）。仅整数 CLI 计算器（非 GUI/小数）；仅 DSH、单包、reviewer 一次 pass（无 rework）；仅 CLI/Engine 路径非真窗；`AGENTS.md` 未纳入；R98–R113 证据冻结未改。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
