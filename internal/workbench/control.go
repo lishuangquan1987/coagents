@@ -28,7 +28,7 @@ type draftSession struct {
 	Model       string
 	DriverID    string
 	WorkMerge   string // 草稿级合并模式：manual（默认）或 auto（显式 opt-in）
-	MainMerge   string // 草稿级主分支合并模式：manual（默认）或 auto（显式 opt-in；仅 CLI -main/直传，UI 暂未暴露）
+	MainMerge   string // 草稿级主分支合并模式：manual（默认）或 auto（显式 opt-in；CLI -main/直传与 M3 选择器均写入）
 	Closed      bool
 }
 
@@ -408,7 +408,7 @@ func (b *Backend) newSession(cmd ui.Command) error {
 	return nil
 }
 
-// setDraftField 实现 set-default-role/set-model/set-driver/set-work-merge：target 为 Engine 冻结会话时返回
+// setDraftField 实现 set-default-role/set-model/set-driver/set-work-merge/set-main-merge：target 为 Engine 冻结会话时返回
 // ui.ErrFrozenSession；target 为未关闭草稿时只改本地草稿字段（不调 Engine）；未知/已关闭草稿报错。
 // set-work-merge/set-main-merge 先经对应 normalize 严格归一（空→manual，仅 auto|manual，非法值不改任何状态）。
 func (b *Backend) setDraftField(cmd ui.Command) error {

@@ -335,7 +335,7 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 
 // Submit 实现 ui.M1Engine，把 P2 已接线的命令映射到真实 Engine（submit-input/start → session.start/
 // session.continue，cancel → step.cancel，finish-run → run.finish）或本地控制面（open-workspace/new-session/
-// set-default-role/set-model/set-driver/set-work-merge/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
+// set-default-role/set-model/set-driver/set-work-merge/set-main-merge/close-draft）；P7a 起 set-role-members/restore-role-default 只写/删角色模板，
 // save-role-template 仅创建新的自定义角色模板（9 字段、可选 schema/owns、默认 none/[] 且创建恒启用），update-role-template 仅编辑
 // 既有自定义角色模板（可选 enabled 启停、schema/owns 高级字段；approval 固定不改），delete-role-template 仅删除既有自定义角色模板，
 // update-builtin-role-template 仅编辑内置角色的 Name/Prompt/启用停用；
@@ -441,9 +441,13 @@ func (b *Backend) Projection() ui.Projection {
 		if workMerge == "" {
 			workMerge = "manual"
 		}
+		mainMerge := d.MainMerge
+		if mainMerge == "" {
+			mainMerge = "manual"
+		}
 		p.Sessions = append(p.Sessions, ui.SessionProjection{
 			ID: d.ID, Dir: d.Dir, Frozen: false, DefaultRole: d.DefaultRole,
-			Model: d.Model, DriverID: d.DriverID, DefaultInstanceID: d.DriverID, WorkMerge: workMerge, Closed: d.Closed,
+			Model: d.Model, DriverID: d.DriverID, DefaultInstanceID: d.DriverID, WorkMerge: workMerge, MainMerge: mainMerge, Closed: d.Closed,
 		})
 	}
 
@@ -776,6 +780,7 @@ func mapSession(id string, sess engine.SessionState, runs map[string]engine.RunS
 		DriverID:          driverID,
 		DefaultInstanceID: defaultInstanceID,
 		WorkMerge:         sess.Merge,
+		MainMerge:         sessionMainMerge(sess),
 		FrozenSummary:     frozenSummary(sess),
 		BackendSessID:     backendSessID,
 		Closed:            sess.Closed,
@@ -784,6 +789,16 @@ func mapSession(id string, sess engine.SessionState, runs map[string]engine.RunS
 		out.Run = mapRun(run)
 	}
 	return out
+}
+
+// sessionMainMerge 读取冻结会话的主分支合回模式（FrozenRules.Merge 的 main 部分）；旧会话无该字段时
+// ParseFrozenMerge 返回默认 manual。损坏/无法解析时返回空串让 UI 不渲染/不伪造模式（fail-closed）。
+func sessionMainMerge(sess engine.SessionState) string {
+	fm, err := engine.FrozenMergeFromRules(sess.FrozenRules)
+	if err != nil {
+		return ""
+	}
+	return fm.Main
 }
 
 // sessionRun 选择会话当前 run：优先 SessionState.CurrentRunID（必须真实存在于投影 Runs），

@@ -42,10 +42,15 @@ func newP52WorkMergeM1Engine(frozen bool, mode string) *fakeM1Engine {
 			switch cmd.Kind {
 			case "set-work-merge":
 				s.WorkMerge = cmd.WorkMerge
+			case "set-main-merge":
+				s.MainMerge = cmd.MainMerge
 			case "submit-input":
 				// 冻结只能由首条输入触发；显式 WorkMerge（或草稿组出的值）随命令写入冻结事实。
 				if !s.Frozen && cmd.WorkMerge != "" {
 					s.WorkMerge = cmd.WorkMerge
+				}
+				if !s.Frozen && cmd.MainMerge != "" {
+					s.MainMerge = cmd.MainMerge
 				}
 				s.Frozen = true
 				s.DefaultRole = cmd.Role
@@ -190,9 +195,14 @@ func (f *m3WorkMergeFake) Submit(cmd Command) error {
 		switch cmd.Kind {
 		case "set-work-merge":
 			s.WorkMerge = cmd.WorkMerge
+		case "set-main-merge":
+			s.MainMerge = cmd.MainMerge
 		case "submit-input":
 			if !s.Frozen && cmd.WorkMerge != "" {
 				s.WorkMerge = cmd.WorkMerge
+			}
+			if !s.Frozen && cmd.MainMerge != "" {
+				s.MainMerge = cmd.MainMerge
 			}
 			s.Frozen = true
 		}

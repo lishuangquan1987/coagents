@@ -500,6 +500,7 @@ type M3Actions struct {
 	SelectModel           func(model string)
 	SelectDriver          func(instanceID string)
 	SelectWorkMerge       func(mode string)
+	SelectMainMerge       func(mode string)
 	ToggleFold            func(messageID string)
 	OpenMember            func(memberID string)
 	OpenBubble            func(messageID string)
@@ -625,6 +626,9 @@ func defaultM3Actions(c *M3Controller, in M3Actions) M3Actions {
 	}
 	if in.SelectWorkMerge == nil {
 		in.SelectWorkMerge = func(m string) { _ = c.SetDefaultWorkMerge(m) }
+	}
+	if in.SelectMainMerge == nil {
+		in.SelectMainMerge = func(m string) { _ = c.SetDefaultMainMerge(m) }
 	}
 	if in.ToggleFold == nil {
 		in.ToggleFold = c.ToggleFold
@@ -762,6 +766,11 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	modelSig := ui.NewSignal(initial.Model)
 	instanceSig := ui.NewSignal(initial.DefaultInstanceID)
 	workMergeSig := ui.NewSignal(initial.WorkMerge)
+	mainMergeSig := ui.NewSignal(initial.MainMerge)
+	// selectorRebuild 只由用户选择合并模式时递增：ant.SelectOf 在 OnChange 前把内部文案信号写成
+	// 用户选项；若后端拒绝，View 仍是旧值，仅把泛型信号写回旧值不会触发内部文案刷新，需强制按
+	// 真实 View 重建选择器卡（失败后显示旧值/Notice，成功仍按新 View 重绘；周期 tick 不递增）。
+	selectorRebuild := ui.NewSignal(0)
 	promptSig := ui.NewSignal(initial.DraftInput)
 	filterSig := ui.NewSignal("all")
 	tabSig := ui.NewSignal(consoleTabChat)
@@ -868,7 +877,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 						// 会话规则选择器：未冻结可编辑并提交命令，冻结后只读。
 						ui.DynamicOn(func() string {
 							v := snapshot()
-							return m3SessionSelectorSignature(v)
+							return fmt.Sprintf("%s|%d", m3SessionSelectorSignature(v), selectorRebuild.Get())
 						}, func(string) {
 							v := snapshot()
 							if roleSig.Peek() != v.DefaultRole {
@@ -882,6 +891,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							}
 							if workMergeSig.Peek() != v.WorkMerge {
 								workMergeSig.Set(v.WorkMerge)
+							}
+							if mainMergeSig.Peek() != v.MainMerge {
+								mainMergeSig.Set(v.MainMerge)
 							}
 							roleOpts := append([]string(nil), v.RoleOptions...)
 							if len(roleOpts) == 0 {
@@ -932,6 +944,12 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 												if actions.SelectWorkMerge != nil {
 													actions.SelectWorkMerge(workMergeSig.Peek())
 												}
+												// Select 在 OnChange 前已把信号写成选项值；后端/控制器拒绝时 View 仍是旧值，
+												// 必须回同步并强制重建选择器卡，否则内部文案持续显示被拒绝的模式。
+												if controller != nil {
+													workMergeSig.Set(controller.View().WorkMerge)
+													selectorRebuild.Update(func(n int) int { return n + 1 })
+												}
 											})).Style(style.Width(style.Fill))
 										})
 										ant.Paragraph(m3WorkMergeManualHelp, ant.TextSecondary())
@@ -940,6 +958,27 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 											ant.Paragraph(m3WorkMergeFrozenHelp, ant.TextSecondary())
 										} else {
 											ant.Paragraph(m3WorkMergeScopeHelp, ant.TextSecondary())
+										}
+									}
+									if v.MainMerge != "" {
+										consoleField("主分支合回", 260, func() {
+											ant.SelectOf(mainMergeSig, m3MainMergeItems(v.MainMerge), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+												if actions.SelectMainMerge != nil {
+													actions.SelectMainMerge(mainMergeSig.Peek())
+												}
+												// 同 work：选中值先由控件写入信号；按拒绝后的真实 View 回同步，杜绝残留假当前模式。
+												if controller != nil {
+													mainMergeSig.Set(controller.View().MainMerge)
+													selectorRebuild.Update(func(n int) int { return n + 1 })
+												}
+											})).Style(style.Width(style.Fill))
+										})
+										ant.Paragraph(m3MainMergeManualHelp, ant.TextSecondary())
+										ant.Paragraph(m3MainMergeAutoHelp, ant.TextSecondary())
+										if !v.CanEditSelectors {
+											ant.Paragraph(m3MainMergeFrozenHelp, ant.TextSecondary())
+										} else {
+											ant.Paragraph(m3MainMergeScopeHelp, ant.TextSecondary())
 										}
 									}
 								})

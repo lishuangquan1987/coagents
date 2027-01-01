@@ -31,7 +31,7 @@ type Command struct {
 	Model      string
 	DriverID   string
 	WorkMerge  string // set-work-merge 草稿模式（空归一 manual）；submit-input/start 时为可选 auto|manual（空沿用草稿/Backend 默认 manual）
-	MainMerge  string // main 合并模式（CLI -main 直传/草稿 set-main-merge；空归一 manual，仅 auto|manual；M3 UI 暂未暴露）
+	MainMerge  string // main 合并模式（CLI -main 直传/草稿 set-main-merge；空归一 manual，仅 auto|manual；M3 草稿选择、冻结只读）
 	Text       string
 	Path       string
 	Vendor     string
@@ -93,6 +93,7 @@ type SessionProjection struct {
 	Frozen            bool
 	DefaultRole       string
 	WorkMerge         string // 草稿空→manual 有效值；冻结会话为 Engine 真实 Merge 事实；LocalEngine 恒空
+	MainMerge         string // 草稿空→manual 有效值；冻结为真实 main 合回模式（manual/auto）；LocalEngine 恒空
 	Model             string
 	DriverID          string
 	DefaultInstanceID string // 冻结会话默认成员已解析的实例 ID；草稿为显式默认实例（可空）
@@ -190,6 +191,7 @@ type SessionDraft struct {
 	Model     string
 	DriverID  string
 	WorkMerge string
+	MainMerge string
 	Input     string
 }
 
@@ -226,6 +228,7 @@ type SessionView struct {
 	Closed            bool
 	DefaultRole       string
 	WorkMerge         string // 仅 engine 后端非空：草稿 manual/auto，冻结真实值；LocalEngine 恒空
+	MainMerge         string // 仅 engine 后端非空：草稿 manual/auto（默认 manual），冻结真实值；LocalEngine 恒空
 	Model             string
 	DriverID          string
 	DefaultInstanceID string // 默认成员实例 ID：冻结会话为解析结果，草稿为本次显式选择（可空=跟随默认）
@@ -351,7 +354,7 @@ func (c *Controller) SendCommand(cmd Command) error {
 
 func isRuleMutationKind(kind string) bool {
 	switch kind {
-	case "set-default-role", "set-model", "set-driver", "set-work-merge", "set-rules", "update-rules":
+	case "set-default-role", "set-model", "set-driver", "set-work-merge", "set-main-merge", "set-rules", "update-rules":
 		return true
 	}
 	return false
@@ -393,7 +396,7 @@ func (c *Controller) draftForLocked(id string, sess SessionProjection, hasSess b
 		return d
 	}
 	if hasSess {
-		return SessionDraft{Role: sess.DefaultRole, Model: sess.Model, DriverID: sess.DriverID, WorkMerge: sess.WorkMerge}
+		return SessionDraft{Role: sess.DefaultRole, Model: sess.Model, DriverID: sess.DriverID, WorkMerge: sess.WorkMerge, MainMerge: sess.MainMerge}
 	}
 	return SessionDraft{Role: "analyst"}
 }
@@ -442,7 +445,7 @@ func (c *Controller) View() View {
 			v.ActiveSession = &copySV
 			v.Workspace = s.Dir
 			if s.Frozen {
-				v.Draft = SessionDraft{Role: s.DefaultRole, Model: s.Model, DriverID: s.DriverID, WorkMerge: s.WorkMerge, Input: c.draftForLocked(s.ID, s, true).Input}
+				v.Draft = SessionDraft{Role: s.DefaultRole, Model: s.Model, DriverID: s.DriverID, WorkMerge: s.WorkMerge, MainMerge: s.MainMerge, Input: c.draftForLocked(s.ID, s, true).Input}
 			} else {
 				v.Draft = c.draftForLocked(s.ID, s, true)
 				if v.Draft.Role == "" {
@@ -519,6 +522,7 @@ func buildSessionView(s SessionProjection, drivers []DriverInstance, localCancel
 		Closed:            s.Closed,
 		DefaultRole:       s.DefaultRole,
 		WorkMerge:         s.WorkMerge,
+		MainMerge:         s.MainMerge,
 		Model:             s.Model,
 		DriverID:          s.DriverID,
 		DefaultInstanceID: s.DefaultInstanceID,
@@ -765,6 +769,30 @@ func (c *Controller) SetDraftWorkMerge(mode string) error {
 	return nil
 }
 
+// SetDraftMainMerge 修改未冻结会话的主分支合回模式：入口先按 Backend normalizeMainMerge 同口径归一/校验
+// （空串→manual，仅精确 manual|auto；其它值本地 recordError 拒绝，零命令且不改本地草稿）。
+// 合法归一值在存在活动会话 ID 时发 set-main-merge，成功后才写本地草稿；已冻结或 Engine 拒绝时不改本地草稿。
+func (c *Controller) SetDraftMainMerge(mode string) error {
+	switch mode {
+	case "":
+		mode = "manual"
+	case "manual", "auto":
+	default:
+		return c.recordError(fmt.Errorf("非法 main 合并模式 %q（只允许 auto 或 manual）", mode))
+	}
+	_, sid, _, err := c.mutableDraft()
+	if err != nil {
+		return c.recordError(err)
+	}
+	if sid != "" {
+		if err := c.SendCommand(Command{Kind: "set-main-merge", SessionID: sid, MainMerge: mode}); err != nil {
+			return err
+		}
+	}
+	c.saveDraftField(sid, func(d *SessionDraft) { d.MainMerge = mode })
+	return nil
+}
+
 // SetDraftModel 修改未冻结会话的模型；已冻结或 Engine 拒绝时不改本地草稿。
 func (c *Controller) SetDraftModel(model string) error {
 	_, sid, _, err := c.mutableDraft()
@@ -823,9 +851,11 @@ func (c *Controller) SubmitInput(text string) error {
 	}
 	role, model, driverID := d.Role, d.Model, d.DriverID
 	workMerge := d.WorkMerge
+	mainMerge := d.MainMerge
 	if ok && s.Frozen {
 		role, model, driverID = s.DefaultRole, s.Model, s.DriverID
 		workMerge = ""
+		mainMerge = ""
 	}
 	mode := ""
 	if ok && s.Run != nil && !s.Run.Caps.Resume {
@@ -833,7 +863,7 @@ func (c *Controller) SubmitInput(text string) error {
 	}
 	return c.SendCommand(Command{
 		Kind: "submit-input", SessionID: sid, Workspace: s.Dir,
-		Role: role, Model: model, DriverID: driverID, WorkMerge: workMerge, Text: text, Mode: mode,
+		Role: role, Model: model, DriverID: driverID, WorkMerge: workMerge, MainMerge: mainMerge, Text: text, Mode: mode,
 	})
 }
 

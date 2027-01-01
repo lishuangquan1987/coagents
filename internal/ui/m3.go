@@ -61,6 +61,7 @@ type M3View struct {
 	Frozen             bool
 	DefaultRole        string
 	WorkMerge          string // 仅 engine 后端支持时非空：草稿 manual/auto，冻结真实 Merge；LocalEngine 恒空
+	MainMerge          string // 仅 engine 后端支持时非空：草稿 manual/auto（默认 manual），冻结真实 main 模式；LocalEngine 恒空
 	RoleOptions        []string
 	Model              string
 	DriverID           string
@@ -721,6 +722,9 @@ func (c *M3Controller) SetDefaultRole(role string) error { return c.m1.SetDraftR
 
 // SetDefaultWorkMerge 修改未冻结会话的合并模式（manual|auto）并提交 M1Engine.Submit；冻结后拒绝。
 func (c *M3Controller) SetDefaultWorkMerge(mode string) error { return c.m1.SetDraftWorkMerge(mode) }
+
+// SetDefaultMainMerge 修改未冻结会话的主分支合回模式（manual|auto）并提交 M1Engine.Submit；冻结后拒绝。
+func (c *M3Controller) SetDefaultMainMerge(mode string) error { return c.m1.SetDraftMainMerge(mode) }
 
 // SetDefaultModel 修改未冻结会话的默认模型并提交 M1Engine.Submit；冻结后拒绝。
 func (c *M3Controller) SetDefaultModel(model string) error { return c.m1.SetDraftModel(model) }
@@ -1532,6 +1536,7 @@ func (c *M3Controller) View() M3View {
 		DetailTitle:         c.nav.Page.Title,
 		DefaultRole:         m1v.Draft.Role,
 		WorkMerge:           m1v.Draft.WorkMerge,
+		MainMerge:           m1v.Draft.MainMerge,
 		RoleOptions:         append([]string(nil), m1v.RoleOptions...),
 		DefaultInstanceID:   m1v.Draft.DriverID,
 		CanEditSelectors:    !m1v.RoleSelectorsReadOnly,
@@ -1588,6 +1593,7 @@ func (c *M3Controller) View() M3View {
 		if s.Frozen {
 			v.DefaultRole = s.DefaultRole
 			v.WorkMerge = s.WorkMerge
+			v.MainMerge = s.MainMerge
 			v.Model = s.Model
 			v.DriverID = s.DriverID
 			if s.DefaultInstanceID != "" {
