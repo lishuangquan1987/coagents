@@ -803,6 +803,13 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 				select {
 				case ev <- e:
 				case <-forwardCtx.Done():
+					// 取消与投递同时就绪时先尝试最后一次非阻塞投递；仅缓冲满/无接收方才计 dropped，
+					// 避免已从队列取出的事件在退出时无记录地丢失。
+					select {
+					case ev <- e:
+					default:
+						dropped.Add(1)
+					}
 					return
 				}
 			case <-forwardCtx.Done():
@@ -815,6 +822,25 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		cli.SetNotifyHandler(nil)
 		forwardCancel()
 		<-forwardDone
+		// 收到 prompt 回复时，此前通知均已按序入队；停转发后把队列中剩余事件按序非阻塞投递给 ev。
+		// 调用方未消费/缓冲已满则计 dropped 并继续，绝不阻塞 Run。drain 期间到达的迟到通知会随队列
+		// 尝试投递（有容量则送达），drain 结束时仍在队列的事件由下方 remaining 计入 dropped；
+		// remaining 读取后才到的迟到通知仍属既有未计数窗口（非本轮引入）。
+		for {
+			select {
+			case e := <-evQueue:
+				if ev == nil {
+					continue
+				}
+				select {
+				case ev <- e:
+				default:
+					dropped.Add(1)
+				}
+			default:
+				return
+			}
+		}
 	}
 	defer forwardCancel()
 
@@ -1125,7 +1151,7 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		},
 	})
 
-	// 收到 prompt 回复说明此前通知均已入队：先停转发并统计剩余未投递事件为 dropped，再关闭队列。
+	// 收到 prompt 回复说明此前通知均已入队：停转发后按序非阻塞投递队列内事件（容量不足/未消费计 dropped），再以 remaining 统计此时仍留在队列的未投递事件；remaining 读取后才到的迟到通知为既有未计数窗口。
 	finishEvents()
 	// 队列中因调用方不消费而未能投递的事件也算 dropped，如实报告事件流不完整。
 	remaining := len(evQueue)
