@@ -544,3 +544,59 @@ func TestM3GroupLayoutPageDetailAutoScrollsAt640(t *testing.T) {
 		t.Fatalf("640 群聊打开/返回详情不得发送 Engine 命令：%+v", eng.commands())
 	}
 }
+
+// TestM3GroupLayoutTopbarButtonsSurvivePeriodicRefresh 回归 R120 真窗发现：顶栏「设置」「群聊」
+// 曾在 ui.Dynamic 内随 400ms rev tick 重建 ant.Button，按下跨 tick 后抬起丢点击/UIA id 不稳。
+// 改为静态 Row + 按 onboarding/panel 键 DynamicOn 后，未变的 tick 不应替换按钮；按跨 tick 抬起仍生效。
+func TestM3GroupLayoutTopbarButtonsSurvivePeriodicRefresh(t *testing.T) {
+	v := m3GroupLayoutStaticView()
+	rev := myui.NewSignal(0)
+	tt := myui.NewTester(func() {
+		applyConsoleTheme()
+		renderM3GroupRoot(v, nil, M3Actions{}, rev)
+	}, 1584, 1067)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	bump := func() {
+		rev.Update(func(n int) int { return n + 1 })
+		tt.Frame()
+	}
+	rect, ok := tt.Find("设置")
+	if !ok {
+		t.Fatalf("顶栏缺少设置按钮；texts=%v", tt.Texts())
+	}
+	center := rect.Center()
+	tt.PressButton(center, 0, 1)
+	bump()
+	bump()
+	rectMid, ok := tt.Find("设置")
+	if !ok || rectMid.Center() != center {
+		t.Fatalf("周期 tick 后设置按钮丢失或移动：ok=%v rect=%+v center=%+v；texts=%v", ok, rectMid, center, tt.Texts())
+	}
+	if tt.HasText("会话规则与选择器") {
+		t.Fatalf("按下跨 tick 尚未抬起时不应提前打开设置面板；texts=%v", tt.Texts())
+	}
+	tt.ReleaseButton(center, 0)
+	bump()
+	if !tt.HasText("会话规则与选择器") || !tt.HasText("返回群聊") {
+		t.Fatalf("设置按钮按下跨 tick 后抬起应打开设置面板；texts=%v", tt.Texts())
+	}
+	if tt.HasText("角色动态") {
+		t.Fatalf("打开设置后不应仍显示群聊角色动态；texts=%v", tt.Texts())
+	}
+
+	// 同一规则用于返回群聊按钮：按下期间跨 tick，抬起后必须回到默认群聊。
+	rect2, ok := tt.Find("群聊")
+	if !ok {
+		t.Fatalf("顶栏缺少群聊按钮；texts=%v", tt.Texts())
+	}
+	center2 := rect2.Center()
+	tt.PressButton(center2, 0, 1)
+	bump()
+	bump()
+	tt.ReleaseButton(center2, 0)
+	bump()
+	if !tt.HasText("角色动态") || tt.HasText("会话规则与选择器") {
+		t.Fatalf("群聊按钮按下跨 tick 后抬起应返回群聊；texts=%v", tt.Texts())
+	}
+}

@@ -103,35 +103,47 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 }
 
 // renderM3GroupTopbar 沿用 48px 深色顶栏与既有后端/运行标签，增加本地「群聊」「设置」面板按钮；
-// 「设置」只切换本地面板，不触发任何业务命令。引用快照与面板信号，生命周期内自动刷新。
+// 「设置」只切换本地面板，不触发任何业务命令。顶栏 Row 与面板按钮保持静态/按面板键 DynamicOn：
+// 400ms rev tick 只更新工作区/标签文字，不替换 ant.Button 节点（否则按下跨 tick 会丢点击；R120 真窗发现）。
 func renderM3GroupTopbar(snapshot func() M3View, panelSig *ui.Signal[string]) {
-	ui.Dynamic(func() {
-		v := snapshot()
-		active := panelSig.Get()
-		ui.Row().Style(
-			style.Width(style.Fill), style.Height(48), style.PaddingX(16), style.Gap(12),
-			style.Align(style.Center), style.Background(consoleBgSidebar),
-			style.BorderWidth(1), style.BorderColor(consoleBorder),
-		).Children(func() {
-			ant.Title("Coagents", ant.H4)
-			ant.Paragraph("· 智能体任务控制台", ant.TextSecondary())
+	ui.Row().Style(
+		style.Width(style.Fill), style.Height(48), style.PaddingX(16), style.Gap(12),
+		style.Align(style.Center), style.Background(consoleBgSidebar),
+		style.BorderWidth(1), style.BorderColor(consoleBorder),
+	).Children(func() {
+		ant.Title("Coagents", ant.H4)
+		ant.Paragraph("· 智能体任务控制台", ant.TextSecondary())
+		ui.Dynamic(func() {
+			v := snapshot()
 			if v.Workspace != "" {
 				ant.Paragraph("项目："+m3WorkspaceName(v.Workspace), ant.TextStrong())
 			}
-			ui.Row().Style(style.Grow(1)).Children(func() {})
-			// 首启 onboarding 期间面板区不渲染，只显示品牌/后端/状态；避免露出点了无效的入口。
-			if !m3ConsoleOnboardingActive(v) {
-				if active == m3GroupPanelChat {
-					ant.Button("群聊", ant.Primary(), ant.OnClick(func() { panelSig.Set(m3GroupPanelChat) }))
-				} else {
-					ant.Button("群聊", ant.OnClick(func() { panelSig.Set(m3GroupPanelChat) }))
-				}
-				if active == m3GroupPanelSettings {
-					ant.Button("设置", ant.Primary(), ant.OnClick(func() { panelSig.Set(m3GroupPanelSettings) }))
-				} else {
-					ant.Button("设置", ant.OnClick(func() { panelSig.Set(m3GroupPanelSettings) }))
-				}
+		})
+		ui.Row().Style(style.Grow(1)).Children(func() {})
+		// 仅 onboarding/console 状态或面板切换时重建按钮；周期 tick 不改 key，按钮节点保持稳定。
+		ui.DynamicOn(func() string {
+			v := snapshot()
+			return fmt.Sprintf("%t|%s", m3ConsoleOnboardingActive(v), panelSig.Get())
+		}, func(string) {
+			v := snapshot()
+			if m3ConsoleOnboardingActive(v) {
+				return
 			}
+			// 面板键已由 DynamicOn 的 key 观察；回调体里用 Peek 读取当前值，避免在组件体写 Get 的告警。
+			active := panelSig.Peek()
+			if active == m3GroupPanelChat {
+				ant.Button("群聊", ant.Primary(), ant.OnClick(func() { panelSig.Set(m3GroupPanelChat) }))
+			} else {
+				ant.Button("群聊", ant.OnClick(func() { panelSig.Set(m3GroupPanelChat) }))
+			}
+			if active == m3GroupPanelSettings {
+				ant.Button("设置", ant.Primary(), ant.OnClick(func() { panelSig.Set(m3GroupPanelSettings) }))
+			} else {
+				ant.Button("设置", ant.OnClick(func() { panelSig.Set(m3GroupPanelSettings) }))
+			}
+		})
+		ui.Dynamic(func() {
+			v := snapshot()
 			switch v.BackendKind {
 			case "engine":
 				ant.Tag("Engine 后端", ant.TagPrimary())
