@@ -548,21 +548,21 @@ type M3Actions struct {
 	CancelDeleteCustomRole    func()
 }
 
-// RenderM3Desktop 用 mygo-antdesign v2 控件把 M3View 渲染为保留模式控件树。
+// RenderM3Desktop 用 mygo-antdesign v2 控件把 M3View 渲染为保留模式控件树（D1 群聊优先布局）。
 // 传入可选 rev 信号时读取它以建立动态依赖；普通测试无需调用本函数。
 func RenderM3Desktop(view *M3View, actions M3Actions, rev ...*ui.Signal[int]) {
 	var sig *ui.Signal[int]
 	if len(rev) > 0 {
 		sig = rev[0]
 	}
-	renderM3Root(*view, nil, defaultM3Actions(nil, actions), sig)
+	renderM3GroupRoot(*view, nil, defaultM3Actions(nil, actions), sig)
 }
 
-// NewM3WindowContent 返回供 mygo.WindowOptions.Content 使用的 M3 视图构造函数。
+// NewM3WindowContent 返回供 mygo.WindowOptions.Content 使用的 M3 视图构造函数（D1 群聊优先布局）。
 func NewM3WindowContent(c *M3Controller) func() {
 	return func() {
 		applyConsoleTheme()
-		renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
+		renderM3GroupRoot(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
 	}
 }
 
@@ -590,7 +590,7 @@ func buildM3DesktopView(c *M3Controller, getWin func() *mygo.Window, stopCh chan
 				}
 			}
 		}()
-		renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), rev)
+		renderM3GroupRoot(c.View(), c, defaultM3Actions(c, M3Actions{}), rev)
 	}
 }
 

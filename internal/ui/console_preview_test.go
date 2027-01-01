@@ -16,7 +16,7 @@ func writeConsolePreviewPNG(t *testing.T, out string, snap func() M3View, contro
 	t.Helper()
 	tt := myui.NewTester(func() {
 		applyConsoleTheme()
-		renderM3Root(snap(), controller, actions, nil)
+		renderM3GroupRoot(snap(), controller, actions, nil)
 	}, 1584, 1067)
 	defer tt.Close()
 	tt.Frame()
@@ -33,6 +33,27 @@ func encodeTesterPNG(t *testing.T, tt *myui.Tester, out string) {
 	if err := png.Encode(f, tt.Image()); err != nil {
 		t.Fatalf("encode preview %s: %v", out, err)
 	}
+}
+
+// writeD1PreviewPNGWithClick 先点击指定可访问名称再截图；仅用于 D1 新布局人工视觉检查，
+// 不参与普通测试断言，不伪造真窗/CUA/产品门证据。
+func writeD1PreviewPNGWithClick(t *testing.T, out string, snap func() M3View, controller *M3Controller, actions M3Actions, clicks ...string) {
+	t.Helper()
+	rev := myui.NewSignal(0)
+	tt := myui.NewTester(func() {
+		applyConsoleTheme()
+		renderM3GroupRoot(snap(), controller, actions, rev)
+	}, 1584, 1067)
+	defer tt.Close()
+	tt.Frame()
+	for _, label := range clicks {
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("D1 preview click %q: %v; texts=%v", label, err, tt.Texts())
+		}
+		rev.Update(func(n int) int { return n + 1 })
+		tt.Frame()
+	}
+	encodeTesterPNG(t, tt, out)
 }
 
 // verdictPreviewDigest 计算预览夹具 verdict.json 原文的 SHA256，使预览中的 Verdict 摘要与逐条明细
@@ -69,8 +90,12 @@ func TestConsolePreviewImage(t *testing.T) {
 	verdictOut := os.Getenv("COAGENTS_UI_PREVIEW_VERDICT_OUT")
 	acOut := os.Getenv("COAGENTS_UI_PREVIEW_AC_OUT")
 	acFailOut := os.Getenv("COAGENTS_UI_PREVIEW_AC_FAIL_OUT")
-	if localOut == "" && engineOut == "" && emptyOut == "" && detailOut == "" && verdictOut == "" && acOut == "" && acFailOut == "" {
-		t.Skip("set COAGENTS_UI_PREVIEW_OUT, COAGENTS_UI_PREVIEW_ENGINE_OUT, COAGENTS_UI_PREVIEW_EMPTY_OUT, COAGENTS_UI_PREVIEW_DETAIL_OUT, COAGENTS_UI_PREVIEW_VERDICT_OUT, COAGENTS_UI_PREVIEW_AC_OUT and/or COAGENTS_UI_PREVIEW_AC_FAIL_OUT to render preview")
+	groupChatOut := os.Getenv("COAGENTS_UI_PREVIEW_GROUP_CHAT_OUT")
+	groupSettingsOut := os.Getenv("COAGENTS_UI_PREVIEW_GROUP_SETTINGS_OUT")
+	groupRolesOut := os.Getenv("COAGENTS_UI_PREVIEW_GROUP_ROLES_OUT")
+	if localOut == "" && engineOut == "" && emptyOut == "" && detailOut == "" && verdictOut == "" && acOut == "" && acFailOut == "" &&
+		groupChatOut == "" && groupSettingsOut == "" && groupRolesOut == "" {
+		t.Skip("set COAGENTS_UI_PREVIEW_OUT, COAGENTS_UI_PREVIEW_ENGINE_OUT, COAGENTS_UI_PREVIEW_EMPTY_OUT, COAGENTS_UI_PREVIEW_DETAIL_OUT, COAGENTS_UI_PREVIEW_VERDICT_OUT, COAGENTS_UI_PREVIEW_AC_OUT, COAGENTS_UI_PREVIEW_AC_FAIL_OUT and/or D1 group preview envs (COAGENTS_UI_PREVIEW_GROUP_CHAT_OUT / _GROUP_SETTINGS_OUT / _GROUP_ROLES_OUT) to render preview")
 	}
 	if emptyOut != "" {
 		eng := NewLocalEngine(LocalEngineOptions{GlobalDir: t.TempDir()})
@@ -99,6 +124,34 @@ func TestConsolePreviewImage(t *testing.T) {
 		actions := defaultM3Actions(c, M3Actions{})
 		writeConsolePreviewPNG(t, engineOut, c.View, c, actions)
 	}
+	// D1 群聊优先布局预览：同一 engine 形态投影+真实 controller 投影路径；群聊样本消息仅用于展示
+	// 气泡标签/角色最新活动（标明为视觉样本），不冒充真实 DSH 运行或模型输出。
+	if groupChatOut != "" || groupSettingsOut != "" || groupRolesOut != "" {
+		p := p52WorkMergeM3Projection(false, "manual")
+		p.Sessions[1].MainMerge = "manual"
+		p.BackendKind = "engine"
+		p.RoleCatalogEditable = true
+		p.Workspaces = []string{p7UIWorkspace, `E:\repo2`}
+		fake := &m3WorkMergeFake{proj: p}
+		c := NewM3Controller(fake)
+		c.SetWindowWidth(1584)
+		c.SetMessages([]Message{
+			{ID: "d1-user", RunID: "run-d1", Author: "user", Kind: "user-input", Body: "写一个计算器"},
+			{ID: "d1-analyst", RunID: "run-d1", Author: "analyst.analyst", Role: "analyst", Kind: "spec", Summary: "需求分析：四则运算、历史记录与桌面窗口。", Body: "需求分析：四则运算、历史记录与桌面窗口。"},
+			{ID: "d1-coder", RunID: "run-d1", Author: "coder.c1", Role: "coder", Kind: "coder-result", Summary: "已实现计算器核心与桌面界面。", Body: "已实现计算器核心与桌面界面。"},
+			{ID: "d1-reviewer", RunID: "run-d1", Author: "reviewer.r1", Role: "reviewer", Kind: "review", Summary: "正在核对边界条件与历史记录。", Body: "正在核对边界条件与历史记录。"},
+		})
+		actions := defaultM3Actions(c, M3Actions{})
+		if groupChatOut != "" {
+			writeConsolePreviewPNG(t, groupChatOut, c.View, c, actions)
+		}
+		if groupSettingsOut != "" {
+			writeD1PreviewPNGWithClick(t, groupSettingsOut, c.View, c, actions, "设置")
+		}
+		if groupRolesOut != "" {
+			writeD1PreviewPNGWithClick(t, groupRolesOut, c.View, c, actions, "管理角色", "编辑成员")
+		}
+	}
 	if detailOut != "" {
 		_, c := newM3DetailRenderController(1584, consoleDetailPreviewItems())
 		actions := defaultM3Actions(c, M3Actions{})
@@ -111,7 +164,7 @@ func TestConsolePreviewImage(t *testing.T) {
 		c.SetWindowWidth(1584)
 		tt := myui.NewTester(func() {
 			applyConsoleTheme()
-			renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
+			renderM3GroupRoot(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
 		}, 1584, 1067)
 		defer tt.Close()
 		tt.Frame()
@@ -147,7 +200,7 @@ func TestConsolePreviewImage(t *testing.T) {
 		c.SetWindowWidth(1584)
 		tt := myui.NewTester(func() {
 			applyConsoleTheme()
-			renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
+			renderM3GroupRoot(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
 		}, 1584, 1067)
 		defer tt.Close()
 		tt.Frame()
