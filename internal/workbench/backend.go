@@ -819,6 +819,17 @@ func mapRun(run engine.RunState) *ui.RunProjection {
 		Err:          run.Reason,
 		CanFinish:    blocked == "",
 		FinishReason: blocked,
+		// 终验/主分支合回只读事实：Engine 权威校验后的 RunState 字段原样映射；AC 名单深拷贝。
+		FinalVerdictRequested: run.FinalVerdictRequested,
+		FinalVerdictMember:    string(run.FinalVerdictMember),
+		FinalVerdictACs:       append([]string(nil), run.FinalVerdictACs...),
+		FinalVerdictStepID:    run.FinalVerdictStepID,
+		FinalVerdictOverall:   run.FinalVerdictOverall,
+		FinalVerdictReason:    run.FinalVerdictReason,
+		FinalVerdictDigest:    run.FinalVerdictDigest,
+		MainMergeStatus:       run.MainMergeStatus,
+		MainMergeSHA:          run.MainMergeSHA,
+		MainMergeReason:       run.MainMergeReason,
 	}
 }
 

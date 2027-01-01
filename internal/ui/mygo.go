@@ -1060,6 +1060,15 @@ func renderM3ChatPanel(v M3View, actions M3Actions, cardSigs *m3CardSignals, tab
 		if tab != consoleTabChat {
 			fv := v
 			fv.Cards = m3CardsForConsoleTab(v.Cards, tab)
+			// 终验页：只用 Engine 映射的真实 FinalVerdict*/MainMerge* 数据面；无数据保留设计化空态。
+			// 待确认/异步提交区仍继续渲染（不因切到终验页丢失危险动作的确认入口）。
+			if tab == consoleTabVerdict && m3ConsoleHasVerdictData(v) {
+				renderConsoleVerdict(v)
+				if fv.CardConfirm != nil || fv.CardSubmitting != nil {
+					renderM3Cards(fv, actions, cardSigs)
+				}
+				return
+			}
 			if len(fv.Cards) > 0 || fv.CardConfirm != nil || fv.CardSubmitting != nil {
 				renderM3Cards(fv, actions, cardSigs)
 			} else {

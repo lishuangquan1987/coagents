@@ -94,6 +94,18 @@ type M3View struct {
 	DiscoveryError      string
 	RoleEdit            *RoleEditView
 	RoleDelete          *RoleDeleteView
+	// FinalVerdict*/MainMerge* 来自当前活动会话 RunProjection 的只读终验/主分支合回事实（Engine 校验后归一）。
+	// 无请求/无数据/LocalEngine 时保持零值，终验页与阶段条不伪造结论。
+	FinalVerdictRequested bool
+	FinalVerdictMember    string
+	FinalVerdictACs       []string
+	FinalVerdictStepID    string
+	FinalVerdictOverall   string
+	FinalVerdictReason    string
+	FinalVerdictDigest    string
+	MainMergeStatus       string
+	MainMergeSHA          string
+	MainMergeReason       string
 }
 
 // M3Controller 协调 M1 会话命令、群聊展示状态（折叠/草稿/排队）与成员详情导航。
@@ -1605,6 +1617,21 @@ func (c *M3Controller) View() M3View {
 		} else if !stopProven && r.Present && hasClosedOutputsUnproven(activeSess) {
 			v.StopBanner = "停止未证实：输出已关闭，但工具/副作用证据未闭合"
 		}
+	}
+	// 终验/主分支合回只读事实直接取当前活动会话的真实 RunProjection（M1 RunView 不新增字段）；
+	// 无活动 run 或 legacy 引擎时归零，避免沿用上一会话/旧 run 的结论。
+	if activeSess.Run != nil {
+		rp := activeSess.Run
+		v.FinalVerdictRequested = rp.FinalVerdictRequested
+		v.FinalVerdictMember = rp.FinalVerdictMember
+		v.FinalVerdictACs = append([]string(nil), rp.FinalVerdictACs...)
+		v.FinalVerdictStepID = rp.FinalVerdictStepID
+		v.FinalVerdictOverall = rp.FinalVerdictOverall
+		v.FinalVerdictReason = rp.FinalVerdictReason
+		v.FinalVerdictDigest = rp.FinalVerdictDigest
+		v.MainMergeStatus = rp.MainMergeStatus
+		v.MainMergeSHA = rp.MainMergeSHA
+		v.MainMergeReason = rp.MainMergeReason
 	}
 
 	// 提示合并顺序保持既有语义：本地 notice → feed 读取错误 → 卡片读取错误；三者都为空才回落到 M1 投影提示。

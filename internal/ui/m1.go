@@ -72,6 +72,18 @@ type RunProjection struct {
 	// LocalEngine 保持零值 false/""，因此不会显示“完成本次运行”假入口。
 	CanFinish    bool
 	FinishReason string
+	// FinalVerdict*/MainMerge* 是 engine 后端 workbench 从 RunState 原样映射的只读终验与主分支合回事实。
+	// LocalEngine/旧夹具保持零值；M3 终验页与阶段条只在真实存在这些字段时展示，不拿 review 卡冒充终验。
+	FinalVerdictRequested bool
+	FinalVerdictMember    string
+	FinalVerdictACs       []string
+	FinalVerdictStepID    string
+	FinalVerdictOverall   string
+	FinalVerdictReason    string
+	FinalVerdictDigest    string
+	MainMergeStatus       string
+	MainMergeSHA          string
+	MainMergeReason       string
 }
 
 // SessionProjection 是 Engine 返回的工作会话只读投影。

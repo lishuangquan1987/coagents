@@ -205,7 +205,8 @@ func m3ConsoleRunCards(v M3View) []CardView {
 //   - 执行/审阅：按真实枚举 pass/fail/incomplete/need-human/unknown；仅 ReviewPassed=true 才算通过；
 //     incomplete 是“未收齐”警示而非“审阅中”；无 review 卡时按当前 run 的真实状态显示执行/人工/停止未证实；
 //   - 合并：仅 Published 且 MergeCommit 非空才算已合并；Published 无 commit 是“合并未证实”；needs-human 优先；
-//   - 终验：当前 M3View 没有终验投影字段，始终如实显示“未提供”；
+//   - 终验：只读 FinalVerdict* 字段（Engine 权威校验后映射）：只在 Overall 真实为 pass/fail 时显示通过/未通过，
+//     未产出/原因/运行中如实显示待终验/需人工/终验中，无字段保持“未提供”；
 //   - 完成：只认会话 Closed 或当前 run 的 completed/failed/cancelled/needs-human/interrupted/cancelling 事实。
 //
 // 任何缺失/未知数据都为 wait，不填假进度。
@@ -324,8 +325,10 @@ func m3ConsoleStageItems(v M3View) []consoleStageItem {
 		}
 	}
 
-	// 终验：M3View 当前没有终验结论/AC 覆盖/摘要字段，不能从 review 卡冒充终验通过。
-	verdict := consoleStageItem{Label: "终验", Detail: "未提供", State: consoleStageWait}
+	// 终验：只读 FinalVerdict*（Engine ValidateVerdict 后的 Overall/Digest/AC 名单）；无字段→未提供，
+	// 绝不从 review 卡冒充终验通过。
+	verdictDetail, verdictState := m3ConsoleVerdictStage(v)
+	verdict := consoleStageItem{Label: "终验", Detail: verdictDetail, State: verdictState}
 
 	done := consoleStageItem{Label: "完成", Detail: "未完成", State: consoleStageWait}
 	if hasActive {
@@ -413,9 +416,9 @@ func m3ConsoleTabItems(cards []CardView) []ant.TabItem {
 // m3CardsForConsoleTab 把现有卡片按真实 Kind 归入页签：
 //   - 对话：默认页，保持全部卡片与群聊消息流（既有行为不变）；
 //   - 工作包：当前 M3View 只有 approval/abandon 这类包/步骤门禁卡，归入此签；
-//   - 审阅：review 卡；合并：merge 卡；终验：当前无终验数据，为空态。
+//   - 审阅：review 卡；合并：merge 卡；终验：不归卡片，由终验数据面按 FinalVerdict*/MainMerge* 渲染（无数据为空态）。
 //
-// 不把 review 卡冒充终验，也不新增虚假工作包/终验数据。
+// 不把 review 卡冒充终验；终验卡片过滤保持 nil，真实终验/主分支合回数据由 renderConsoleVerdict 展示。
 func m3CardsForConsoleTab(cards []CardView, tab int) []CardView {
 	switch tab {
 	case consoleTabWork:
