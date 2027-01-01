@@ -107,9 +107,12 @@ type Result struct {
 	ExitCode  int
 	Err       error
 	ErrKind   ErrKind
-	// KnownNoWrites 仅在驱动能证明本次尝试在任何进程/会话/工具启动前即被拒绝（例如启动前写域准入门
-	// 拒绝）时为 true：此时不可能发生任何写入副作用，Engine 可把结果归约为 WriteNone 并释放未使用的
-	// 写域预留。执行一旦开始（包括启动后工具级 scope-blocked）必须保持 false，写入状态仍按保守 Unknown。
+	// KnownNoWrites 仅在驱动能证明本次尝试在任何模型任务进程/会话/工具启动前即失败（例如启动前写域准入门
+	// 拒绝、入口/只读 help 探针/manifest/策略/cwd/沙箱映射校验失败、或子进程未能启动）时为 true：此时不可能
+	// 发生任何任务写入副作用，Engine 可把结果归约为 WriteNone 并释放未使用的写域预留。只读 --version/--help
+	// 探针不进入模型回合、不写仓库；只读 outbox 根若已成功准备，仅是由引擎管理的 .coagents/outbox/<member>
+	// 目录（不计模型任务写入），准备失败因状态不确定而保守保持 false。执行一旦开始（模型进程/会话已启动，
+	// 包括启动后工具级 scope-blocked、握手失败、取消等）必须保持 false，写入状态仍按保守 Unknown。
 	KnownNoWrites bool
 }
 

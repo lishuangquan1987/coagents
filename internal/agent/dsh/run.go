@@ -42,7 +42,7 @@ func (d *Driver) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	res := agent.Result{}
+	res := agent.Result{KnownNoWrites: true} // 模型进程启动前的校验/探测失败确定无任务写入；cmd.Start 成功后立即清除
 
 	if err := ctx.Err(); err != nil {
 		res.Err = fmt.Errorf("dsh: 启动前上下文已取消: %w", err)
@@ -199,12 +199,14 @@ func (d *Driver) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- 
 		}
 		dir, note, oerr := prepareReadOnlyOutboxRoot(req.Cwd, req.MemberID, req.Role.Owns)
 		if oerr != nil {
+			res.KnownNoWrites = false // outbox 目录准备失败（可能已建/部分建引擎管理目录，状态不确定）保守保持 Unknown
 			res.Err = oerr
 			return res, facts, oerr
 		}
 		execDir = dir
 		execPreset = wwPreset
 		runtimeNote = note
+		// 准备成功仅创建引擎管理的 .coagents/outbox/<member> 目录，不计模型任务写入；之后的 pipe/start 失败仍保持 true。
 	}
 
 	argv := []string{entry}
@@ -256,6 +258,7 @@ func (d *Driver) RunWithFacts(ctx context.Context, req agent.Request, ev chan<- 
 		res.Err = fmt.Errorf("dsh: start %s: %w", entry, err)
 		return res, facts, res.Err
 	}
+	res.KnownNoWrites = false // 模型进程已启动：握手/输出/退出/取消等失败均不再能证明零写入，保持保守 Unknown
 
 	// stderr 独立限长收集；记录 io.Copy 与 Close 是否都正常完成以支撑 ClosedOutputs。
 	var stderrBuf boundedBuffer

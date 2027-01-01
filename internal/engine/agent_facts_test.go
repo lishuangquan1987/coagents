@@ -572,7 +572,8 @@ func TestAgentRunnerWithoutFactsInterfaceLeavesStopFactsNil(t *testing.T) {
 	}
 }
 
-// 未知 AgentID 即使 map 里只有一个非 default agent 也必须拒绝；default 回退和精确 AgentID 优先仍保留。
+// 未知 AgentID 即使 map 里只有一个非 default agent 也必须拒绝；拒绝发生在调用任何 agent 之前，
+// 没有驱动被调用、确定零写入，因此 WriteState 应为 WriteNone（未用写域可释放）；default 回退和精确 AgentID 优先仍保留。
 func TestAgentRunnerUnknownAgentIDDoesNotUseSingleAgent(t *testing.T) {
 	t.Run("single non-default agent is not borrowed", func(t *testing.T) {
 		ag := &plainFakeAgent{result: agent.Result{Final: "should-not-run"}}
@@ -588,8 +589,8 @@ func TestAgentRunnerUnknownAgentIDDoesNotUseSingleAgent(t *testing.T) {
 		if !strings.Contains(err.Error(), "agentID") || !strings.Contains(err.Error(), "other") {
 			t.Fatalf("错误必须指出缺失的 AgentID: %v", err)
 		}
-		if res.WriteState != WriteUnknown {
-			t.Fatalf("拒绝时 WriteState 必须为 unknown: %q", res.WriteState)
+		if res.WriteState != WriteNone {
+			t.Fatalf("未调用任何 agent 的拒绝必须为 WriteNone（确定零写入、可释放未用写域）: %q", res.WriteState)
 		}
 		if res.StopFacts != nil {
 			t.Fatalf("未知 AgentID 不得产生 StopFacts: %+v", *res.StopFacts)

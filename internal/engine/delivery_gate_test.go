@@ -78,8 +78,8 @@ func TestAgentRunnerWithoutGateRefusesStepLaunch(t *testing.T) {
 	if !strings.Contains(err.Error(), "准入门") {
 		t.Fatalf("拒绝错误必须明确指出缺少写域准入门: %v", err)
 	}
-	if res.Err != nil && res.WriteState != WriteUnknown {
-		t.Fatalf("拒绝启动的结果不得伪装成功: %+v", res)
+	if res.WriteState != WriteNone {
+		t.Fatalf("未配置准入门、未调用任何 agent 的拒绝必须为 WriteNone（确定零写入、可释放未用写域）: %+v", res)
 	}
 	ag.mu.Lock()
 	called := len(ag.reqs)

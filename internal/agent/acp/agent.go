@@ -618,6 +618,7 @@ func narrowRootsToCwd(roots []string, cwdAbs string) []string {
 //     所有 ACP Run 中不安全的交互审批组合（effective approval=ask，含缺省/req/role/Config）在启动会话前按 ErrApprovalUnsupported 拒绝。
 //   - 新会话：initialize -> session/new -> session/prompt；续跑：校验绑定 cwd 一致且 Caps.Resume 后 session/load 或 session/resume。
 func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Event) (res agent.Result, err error) {
+	res.KnownNoWrites = true // 模型会话启动前的校验/策略/resume/启动失败确定无任务写入；startSession 成功后立即清除
 	// 同实例串行 Run，同时保证 Cancel 只作用于当前 active runSession。
 	d.runMu.Lock()
 	defer d.runMu.Unlock()
@@ -631,19 +632,22 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return agent.Result{Err: err}, err
+		res.Err = err
+		return res, err
 	}
 
 	cwd := req.Cwd
 	if cwd == "" {
 		cwd, err = filepath.Abs(".")
 		if err != nil {
-			return agent.Result{Err: err}, err
+			res.Err = err
+			return res, err
 		}
 	}
 	cwdAbs, err := canonicalPath(cwd)
 	if err != nil {
-		return agent.Result{Err: err}, err
+		res.Err = err
+		return res, err
 	}
 
 	// 生效审批与沙箱策略
@@ -714,11 +718,13 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		boundCwd, ok := d.lookupSessionCwd(req.SessionID)
 		if !ok {
 			err := fmt.Errorf("cannot resume session %q: cwd binding is unknown", req.SessionID)
-			return agent.Result{Err: err}, err
+			res.Err = err
+			return res, err
 		}
 		if !sameCwd(boundCwd, cwdAbs) {
 			err := fmt.Errorf("refuse cross-cwd resume: session %q bound to cwd %q, got %q", req.SessionID, boundCwd, cwdAbs)
-			return agent.Result{Err: err}, err
+			res.Err = err
+			return res, err
 		}
 	}
 
@@ -733,9 +739,11 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 		root, oerr := outboxroot.Prepare(cwdAbs, req.MemberID, req.Role.Owns)
 		if oerr != nil {
 			err := fmt.Errorf("acp: 只读 outbox 模式准备成员目录失败: %w", oerr)
+			res.KnownNoWrites = false // outbox 目录准备失败（可能已建/部分建引擎管理目录，状态不确定）保守保持 Unknown
 			res.Err = err
 			return res, err
 		}
+		// 准备成功仅创建引擎管理的 .coagents/outbox/<member> 目录，不计模型任务写入；之后 startSession 失败仍保持 true。
 		runtimeNote = readOnlyOutboxPermissionNote(root)
 		if len(root.AllowedPaths()) > 0 {
 			allowPermission = func(params json.RawMessage) bool {
@@ -746,8 +754,10 @@ func (d *Driver) Run(ctx context.Context, req agent.Request, ev chan<- agent.Eve
 
 	sess, err := d.startSession(ctx, cwdAbs, runPolicy, effApproval, gc, allowPermission)
 	if err != nil {
-		return agent.Result{Err: err}, err
+		res.Err = err
+		return res, err
 	}
+	res.KnownNoWrites = false // 模型会话进程已启动：此后的握手/输出/退出/取消失败均不再能证明零写入，保持保守 Unknown
 	d.setActive(sess)
 	defer func() {
 		sess.teardown()

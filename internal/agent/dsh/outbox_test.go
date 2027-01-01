@@ -125,6 +125,9 @@ func TestReadOnlyOutboxRootRejectsUnsafeMemberID(t *testing.T) {
 		if err == nil && res.Err == nil {
 			t.Fatalf("unsafe member id %q must be rejected", member)
 		}
+		if res.KnownNoWrites {
+			t.Fatalf("unsafe member id %q: outbox 目录准备失败可能已创建目录，不得声称 KnownNoWrites: %+v", member, res)
+		}
 	}
 	if runs := runArgvCalls(t, rec); len(runs) != 0 {
 		t.Fatalf("unsafe member ids must not start headless process: %q", runs)

@@ -36,7 +36,7 @@ func NewAgentRunner(agents map[string]agent.Agent) *AgentRunner {
 // 未配置写域准入门时拒绝启动（fail-closed），绝不静默放行真实驱动执行。
 func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEvent)) (StepResult, error) {
 	if r.Gate == nil {
-		return StepResult{WriteState: WriteUnknown},
+		return StepResult{WriteState: WriteNone},
 			fmt.Errorf("AgentRunner 未配置写域准入门（scope admission gate），拒绝启动步骤 %s", spec.ID)
 	}
 	// 只认精确 AgentID 或显式的 "default" 回退；只有一个 agent 不等于它可以被任意未知 AgentID 借用。
@@ -45,7 +45,7 @@ func (r *AgentRunner) Run(ctx context.Context, spec StepSpec, emit func(StepEven
 		ag = r.Agents["default"]
 	}
 	if ag == nil {
-		return StepResult{ErrKind: "", WriteState: WriteUnknown}, errors.New("no agent registered for agentID " + spec.AgentID)
+		return StepResult{ErrKind: "", WriteState: WriteNone}, errors.New("no agent registered for agentID " + spec.AgentID)
 	}
 	evCh := make(chan agent.Event, 128)
 	type runOutcome struct {

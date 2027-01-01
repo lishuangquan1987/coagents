@@ -32,6 +32,73 @@ func (a *scopeBlockedTestAgent) Run(_ context.Context, _ agent.Request, ev chan<
 	}, nil
 }
 
+// genericPrestartTestAgent 模拟 O-6 的其它启动前校验失败（如 manifest mismatch / 策略不支持 / Probe broken）：
+// 不是 scope-blocked，但模型进程/会话尚未启动，驱动证明 KnownNoWrites。
+type genericPrestartTestAgent struct {
+	knownNoWrites bool
+}
+
+func (a *genericPrestartTestAgent) Name() string { return "generic-prestart-test" }
+
+func (a *genericPrestartTestAgent) Run(_ context.Context, _ agent.Request, _ chan<- agent.Event) (agent.Result, error) {
+	return agent.Result{
+		Err:           errors.New("dsh: manifest mismatch before model process start"),
+		KnownNoWrites: a.knownNoWrites,
+	}, nil
+}
+
+// TestAgentRunnerGenericPrestartFailureKnownNoWritesMapsToWriteNone 回归 O-6 适配层：非 scope-blocked 的启动前
+// 校验失败只要驱动证明 KnownNoWrites 且无写事件，也应归约 WriteNone（释放未用预留）；无证明仍保守 Unknown。
+func TestAgentRunnerGenericPrestartFailureKnownNoWritesMapsToWriteNone(t *testing.T) {
+	runner := NewAgentRunner(map[string]agent.Agent{"default": &genericPrestartTestAgent{knownNoWrites: true}})
+	runner.Gate = allowAllGate
+	spec := StepSpec{ID: "s-generic-known-none", RunID: "run-o6", MemberID: "coder.c1", Cwd: t.TempDir(), Sandbox: "workspace-write", Prompt: "p"}
+	res, err := runner.Run(context.Background(), spec, nil)
+	if err != nil {
+		t.Fatalf("AgentRunner.Run transport err: %v", err)
+	}
+	if res.Err == nil || res.ErrKind != "" {
+		t.Fatalf("应保留非 scope-blocked 的启动前校验错误: %+v", res)
+	}
+	if res.WriteState != WriteNone {
+		t.Fatalf("非 scope-blocked 但 KnownNoWrites 且无写事件应映射 WriteNone: %+v", res)
+	}
+
+	runner.Agents["default"] = &genericPrestartTestAgent{knownNoWrites: false}
+	res, err = runner.Run(context.Background(), spec, nil)
+	if err != nil {
+		t.Fatalf("AgentRunner.Run transport err: %v", err)
+	}
+	if res.Err == nil || res.WriteState != WriteUnknown {
+		t.Fatalf("没有 KnownNoWrites 证明的启动前失败必须保持 WriteUnknown: %+v", res)
+	}
+}
+
+// TestAgentRunnerPreInvocationFailuresAreWriteNone 覆盖 O-6 的 Engine 适配层启动前失败：未配置准入门或没有
+// 注册 agent 时任何 agent.Run 都未被调用，确定零写入 → WriteNone（可释放未使用写域预留），而不再保守 Unknown。
+func TestAgentRunnerPreInvocationFailuresAreWriteNone(t *testing.T) {
+	spec := StepSpec{ID: "s-preinvoke", RunID: "run-o6-pre", MemberID: "coder.c1", AgentID: "missing-agent", Cwd: t.TempDir(), Prompt: "p"}
+
+	runner := NewAgentRunner(map[string]agent.Agent{"default": &genericPrestartTestAgent{knownNoWrites: true}})
+	res, err := runner.Run(context.Background(), spec, nil)
+	if err == nil || !strings.Contains(err.Error(), "准入门") {
+		t.Fatalf("未配置准入门必须拒绝启动: res=%+v err=%v", res, err)
+	}
+	if res.WriteState != WriteNone {
+		t.Fatalf("未调用 agent 的启动前拒绝必须为 WriteNone: %+v", res)
+	}
+
+	runner.Gate = allowAllGate
+	runner.Agents = map[string]agent.Agent{}
+	res, err = runner.Run(context.Background(), spec, nil)
+	if err == nil || !strings.Contains(err.Error(), "no agent registered") {
+		t.Fatalf("未注册 agent 必须拒绝启动: res=%+v err=%v", res, err)
+	}
+	if res.WriteState != WriteNone {
+		t.Fatalf("未找到 agent、未调用任何驱动的启动前失败必须为 WriteNone: %+v", res)
+	}
+}
+
 // TestAgentRunnerKnownNoWritesMapsToWriteNone 回归 O-1 的适配层：只有驱动明确证明执行前已拒绝且本步
 // 没有任何写事件时，AgentRunner 才把 WriteState 映射为 WriteNone；启动后 scope-blocked 仍保守 Unknown；
 // 若已观察到写事件，即使驱动误标 KnownNoWrites 也必须保持 Written。
