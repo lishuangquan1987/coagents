@@ -258,15 +258,18 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	}
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
 	consoleCard("角色团队（多成员 / 多实例）", func() {
-		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
-			ant.Paragraph("每个角色可配多个成员与实例；模板保存只影响后续新建会话，不改已冻结会话与旧 run。", ant.TextSecondary())
-			if v.RoleCatalogEditable {
-				ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
-					if actions.OpenNewRoleEditor != nil {
-						actions.OpenNewRoleEditor()
-					}
-				}))
-			} else {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				ant.Paragraph("每个角色可配多个成员与实例；模板保存只影响后续新建会话，不改已冻结会话与旧 run。", ant.TextSecondary()).Style(style.Grow(1), style.MinWidth(280))
+				if v.RoleCatalogEditable {
+					ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
+						if actions.OpenNewRoleEditor != nil {
+							actions.OpenNewRoleEditor()
+						}
+					}))
+				}
+			})
+			if !v.RoleCatalogEditable {
 				ant.Paragraph("当前后端只读（LocalEngine）：角色模板仅展示，切换 engine 后端后才可配置。", ant.TextSecondary())
 			}
 			if v.RoleEdit != nil && v.RoleEdit.Create {
@@ -293,7 +296,10 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 	if name == "" {
 		name = rt.ID
 	}
-	ui.Column().Style(style.Gap(4), style.Width(style.Fill)).Children(func() {
+	ui.Column().Style(
+		style.Gap(4), style.Width(style.Fill), style.PaddingX(10), style.PaddingY(6),
+		style.Background(consoleBgRaised), style.Radius(8), style.BorderWidth(1), style.BorderColor(consoleBorder),
+	).Children(func() {
 		ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 			ant.Paragraph(fmt.Sprintf("%s（%s）", name, rt.ID), ant.TextStrong())
 			ant.Tag(m3RoleSourceLabel(rt.Source), m3RoleSourceTag(rt.Source))
@@ -310,7 +316,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 		if rt.Error != "" {
 			ant.Alert("角色模板加载失败", ant.AlertType(ant.StatusWarning), ant.AlertDescription(rt.Error))
 		} else {
-			ant.Paragraph(m3RoleTeamSummary(rt), ant.TextSecondary())
+			ant.Paragraph(m3RoleTeamSummary(rt), ant.TextSecondary()).Style(style.FontSize(12))
 		}
 		if canCustomEdit {
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {

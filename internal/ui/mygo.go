@@ -816,22 +816,29 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 							return
 						}
 						cmd := m3EngineLaunchCommand(v)
-						consoleCard(m3LocalBackendTitle, func() {
-							ui.Column().Style(style.Gap(4), style.Width(style.Fill)).Children(func() {
-								ant.Paragraph(m3LocalBackendCapability)
-								ant.Paragraph(m3LocalBackendHowTo, ant.TextSecondary())
-								if cmd != "" {
-									ant.Paragraph("engine 后端启动命令：", ant.TextSecondary())
-									ant.Paragraph(cmd, ant.TextStrong())
-								}
-								if actions.CopyEngineLaunch != nil {
-									ant.Button(m3LocalBackendCopyLabel, ant.OnClick(func() {
-										if actions.CopyEngineLaunch != nil {
-											actions.CopyEngineLaunch()
-										}
-									}))
-								}
+						// 本地只读引导改为紧凑 callout（无卡片标题栏，节省首屏高度）；标题/说明/精确命令/
+						// 复制按钮与顺序语义保持，不自动切换后端、不改投影。
+						ui.Column().Style(
+							style.Width(style.Fill), style.Gap(4), style.PaddingX(12), style.PaddingY(8),
+							style.Background(consoleBgRaised), style.Radius(10), style.BorderWidth(1), style.BorderColor(consoleBorder),
+						).Children(func() {
+							ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+								ui.Box().Style(style.Width(7), style.Height(7), style.Radius(4), style.Background(consoleWarning)).Children(func() {})
+								ant.Paragraph(m3LocalBackendTitle, ant.TextStrong()).Style(style.FontSize(13), style.TextColor(consoleWarning))
 							})
+							ant.Paragraph(m3LocalBackendCapability, ant.TextSecondary()).Style(style.FontSize(12))
+							ant.Paragraph(m3LocalBackendHowTo, ant.TextSecondary()).Style(style.FontSize(12))
+							if cmd != "" {
+								ant.Paragraph("engine 后端启动命令：", ant.TextSecondary()).Style(style.FontSize(12))
+								ant.Paragraph(cmd, ant.TextStrong())
+							}
+							if actions.CopyEngineLaunch != nil {
+								ant.Button(m3LocalBackendCopyLabel, ant.Size(ant.Small), ant.OnClick(func() {
+									if actions.CopyEngineLaunch != nil {
+										actions.CopyEngineLaunch()
+									}
+								}))
+							}
 						})
 					})
 					// 右侧聊天顶部只显示当前活动工作区；工作区打开与全部会话的展示/新建/切换都在左侧栏，

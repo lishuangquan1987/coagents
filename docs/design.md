@@ -1816,4 +1816,13 @@ runs/<run-id>/
 
 ---
 
+## 122. Round 110：深色控制台切片 B2——角色团队卡片化、CLI 实例行、LocalEngine 紧凑 callout（纯视觉）
+
+- **目标/结论**：在 B1 上收敛首屏三处“凑合”视觉：角色行独立 raised 卡片 + 新建自定义角色宽屏同行右对齐；实例清单行 raised 卡片；LocalEngine 引导紧凑 amber callout。纯视觉层，不改 Engine/Backend/CLI/协议/权限/命令/文案/按钮顺序/回调；B2/C 其余项与 B1 残余仍在计划登记。Goal active；真窗/产品门未验，m3.real-window 与 m1 real-* 仍 BLOCKED。
+- **实现**：`m3_role_team_render.go` +17/-11 raw（语义 +11/-5）：intro Row(Gap10 Wrap Center) 说明 Grow1 MinWidth280 + editable 时按钮同行右侧；LocalEngine 只读说明保留在下方；renderM3RoleRow raised 卡片（Gap4 PaddingX10 PaddingY6 consoleBgRaised Radius8 Border1），成员摘要 12px；标签/按钮/回调/RoleEdit/RoleDelete 不变。`m3_cli_inventory.go` +4/-1：每个实例行 PaddingX10 PaddingY6 consoleBgRaised Radius8 Border1；文本/状态/原因色/无动作/空错态不变。`mygo.go` +22/-15 raw（语义 +14/-7）：本地引导 consoleCard→紧凑 callout Column（PaddingX12 PaddingY8 Gap4 raised surface Radius10 Border1；7px warning 点 + 13px warning 标题；capability/howTo 12px secondary；精确命令 + copy Small 按钮），位于 M3 标题之后、当前工作区之前、stage strip 之前；文本/顺序/复制行为不变。新 `console_b2_layout_test.go` 47 行 1790B 几何测试。
+- **验证/审核**：`round110-validation.log` 3745B/`C00302A7A0A304C7`（gofmt/build/vet/diffcheck exit0；TestConsole 11 测 PASS+预览 SKIP；UI 全包 ok30.470s；cmd ok0.433s；wall55.3s）；`round110-preview.log` 981B/`9F7A3D9669D33049`；local PNG 150475B/`24329D2BBF53146B`、engine PNG 142484B/`F73FD61C62F83E36`（Tester 非产品门，local 随机路径微变）。reviewer-r110 全新只读 **通过（0C/0I）**：独立实跑 UI ok25.683s/cmd ok0.761s/定向 47 PASS+SKIP/build/vet/gofmt/diffcheck exit0；TEMP 探针 1584/1280/1024/640 验证按钮同行右对齐与 640 Wrap 不溢出、CLI 末行滚动可达/footer 贴底、copyRect.Y<ws.Y、精确命令/回调/无死按钮、旧测零改动；仅登记预览未滚动展示实例行（审核 TEMP 已核验）、颜色/边框自动快照留 C、640 Wrap 左对齐与 copy Small 18px 命中高度等 Optional。
+- **统计**：tracked 3 生产 raw +43/-27（语义 +29/-13）；新 1 测试 47 行 1790B；计划 46 行 7112B；docs 4；本轮提交范围 9 文件（不含外部 AGENTS.md）。证据目录 `round110-dark-console-slice-b2`，最终 10 文件总字节/哈希见 summary/obs 终稿。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*

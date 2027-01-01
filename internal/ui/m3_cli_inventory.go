@@ -141,7 +141,10 @@ func renderM3CLIInventory(v M3View) {
 			ant.Paragraph("以下列出全部已登记实例（含不可用）；原因、版本、路径为空时如实标注“未提供”。", ant.TextSecondary())
 			for _, inst := range v.DiscoveryInstances {
 				inst := inst
-				ui.Column().Style(style.Gap(2), style.Width(style.Fill)).Children(func() {
+				ui.Column().Style(
+					style.Gap(2), style.Width(style.Fill), style.PaddingX(10), style.PaddingY(6),
+					style.Background(consoleBgRaised), style.Radius(8), style.BorderWidth(1), style.BorderColor(consoleBorder),
+				).Children(func() {
 					ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 						ant.Paragraph(m3CLIInventoryLabel(inst), ant.TextStrong())
 						ant.Tag(m3CLIInventoryStatusLabel(inst.Status), m3CLIInventoryStatusTag(inst.Status))
