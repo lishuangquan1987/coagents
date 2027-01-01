@@ -782,7 +782,8 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	}
 	// 侧栏「快速定位」锚点：闭包在按钮点击时读取，届时整棵树已构建并赋值；零值 Element 的 ScrollIntoView 是 no-op。
 	// 锚点只是包在既有 DynamicOn/Dynamic 区块外的稳定 wrapper，不改区块内部签名/信号/布局。
-	var roleAnchor, cliAnchor ui.Element
+	var roleAnchor, cliAnchor, detailAnchor, topAnchor ui.Element
+	lastDetailMode := ""
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(consoleBgCanvas), style.Gap(0)).Children(func() {
 		renderConsoleTopbar(snapshot)
@@ -819,7 +820,8 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 					// 因此滚动区域 = 顶部到中部内容，footer 独立贴底；TestM3RootDefaultFooterStaysPinnedAtBottom /
 					// TestM3RootMergeConfirmReachableInRealWindowSize 固化两种状态。
 					ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.Gap(8)).Children(func() {
-						ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+						topAnchor = ui.Row().Style(style.Gap(10), style.Align(style.Center))
+						topAnchor.Children(func() {
 							ant.Title("M3 群聊工作台", ant.H3)
 							ant.Tag("M3", ant.TagPrimary())
 							ui.Dynamic(func() {
@@ -948,8 +950,8 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 						ui.DynamicOn(func() string {
 							v := snapshot()
 							return fmt.Sprintf("%s|%t", v.DetailPresentation, v.DetailOpen)
-						}, func(string) {
-							ui.Row().Style(style.Gap(12), style.Grow(1)).Children(func() {
+						}, func(key string) {
+							ui.Row().Style(style.Gap(12), style.Grow(1), style.Align(style.Start)).Children(func() {
 								// 群聊/卡片区用 DynamicOn 跟随聊天签名：周期 rev 刷新只更新 ticker 其它区域，
 								// 未变的聊天/待确认合并卡不重建 ant.Button/ant.Select 等内部交互信号；
 								// 否则按压跨 tick 的重建会被丢掉（真实窗口“确认合并（需确认）”点不动），
@@ -961,22 +963,38 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 									}
 									renderM3ChatPanel(v, actions, cardSigs, tabSig, tabSig.Get())
 								})
-								ui.Dynamic(func() {
-									v := snapshot()
-									if !v.DetailOpen {
-										return
-									}
-									if v.DetailPresentation == DetailPresentationPage {
-										ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8)).Children(func() {
-											renderM3DetailPanel(snapshot(), filterSig, actions)
+								if cur := snapshot(); cur.DetailOpen && cur.DetailPresentation == DetailPresentationPage {
+									// 窄窗 page 详情位于主滚动区规则卡之后；用稳定 wrapper 作锚点，外层 DynamicOn 在
+									// 打开/切换为 page 时滚到其顶部，避免 640×560 首屏看不到返回按钮和详情头（曾需手滚）。
+									detailAnchor = ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8))
+									detailAnchor.Children(func() {
+										ui.Dynamic(func() {
+											v := snapshot()
+											if !v.DetailOpen || v.DetailPresentation != DetailPresentationPage {
+												return
+											}
+											renderM3DetailPanel(v, filterSig, actions)
 										})
-									} else {
-										ui.Column().Style(style.Width(380), style.Gap(8)).Children(func() {
-											renderM3DetailPanel(snapshot(), filterSig, actions)
+									})
+								} else {
+									ui.Dynamic(func() {
+										v := snapshot()
+										if !v.DetailOpen || v.DetailPresentation == DetailPresentationPage {
+											return
+										}
+										ui.Column().Style(style.Width(360), style.Gap(8)).Children(func() {
+											renderM3DetailPanel(v, filterSig, actions)
 										})
-									}
-								})
+									})
+								}
 							})
+							if key == DetailPresentationPage+"|true" {
+								detailAnchor.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start})
+							} else if lastDetailMode == DetailPresentationPage+"|true" {
+								// 离开整页详情（返回群聊或切回宽窗）时回到主滚动区顶部，避免停在已消失的详情位置。
+								topAnchor.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start})
+							}
+							lastDetailMode = key
 						})
 
 						// 角色团队配置卡：展示每角色真实成员/来源/可用实例；仅 MembersEditable=true 的 engine 后端显示
@@ -1170,39 +1188,93 @@ func renderM3Bubble(b BubbleView, maxW int, actions M3Actions) {
 	})
 }
 
+// m3DetailPresentationLabel 把内部呈现枚举转成面向用户的标签；未知/空值保留真实原文（空则“详情”）。
+func m3DetailPresentationLabel(p string) string {
+	switch p {
+	case DetailPresentationDrawer:
+		return "右侧抽屉"
+	case DetailPresentationPage:
+		return "整页详情"
+	default:
+		if strings.TrimSpace(p) == "" {
+			return "详情"
+		}
+		return p
+	}
+}
+
+// m3DetailValue 将详情元信息的空值明确标注为未提供，不猜测/不省略。
+func m3DetailValue(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "未提供"
+	}
+	return v
+}
+
+// m3DetailBodyBreakAll 只在正文含超长无空格 token 时启用 BreakAll（任意字符可折行）；普通句子/命令仍按
+// 空格正常换行，避免把 "-count=1" 之类正常词从中间拆开。阈值按 rune 计，常用短句不会误触发。
+func m3DetailBodyBreakAll(body string) bool {
+	for _, field := range strings.Fields(body) {
+		if len([]rune(field)) > 28 {
+			return true
+		}
+	}
+	return false
+}
+
+// renderM3DetailPanel 渲染右侧详情抽屉（宽窗）或整页详情（窄窗）：紧凑头部（返回群聊 + 人类可读呈现方式）、
+// 运行/成员/步骤与工作目录元信息、停止状态警告、筛选/分页控制、动作按钮与完整禁用原因、条目卡片（序号/kind/
+// 已截断/仅诊断/正文，BreakAll 防长输出横向溢出）与诚实空态。保留全部既有动作回调、过滤选项、分页文案与
+// 数据真值；不改业务/后端，不做 overlay/遮罩/Esc/标签页化（登记 C 残留）。
 func renderM3DetailPanel(v M3View, filterSig *ui.Signal[string], actions M3Actions) {
+	d := v.DetailView
 	consoleCard(v.DetailTitle, func() {
-		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
-			ui.Row().Style(style.Gap(8)).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ant.Button("← 返回群聊", ant.Primary(), ant.OnClick(func() {
 					if actions.CloseDetail != nil {
 						actions.CloseDetail()
 					}
 				}))
-				ant.Tag(v.DetailPresentation, ant.TagPrimary())
+				ant.Tag(m3DetailPresentationLabel(v.DetailPresentation), ant.TagPrimary())
 			})
-			ant.Paragraph(fmt.Sprintf("模式=%s · RunID=%s · MemberID=%s · StepID=%s", v.DetailPresentation, v.DetailView.RunID, v.DetailView.MemberID, v.DetailView.StepID), ant.TextSecondary())
-			if v.DetailView.Meta.Cwd != "" {
-				ant.Paragraph("cwd: "+v.DetailView.Meta.Cwd, ant.TextSecondary())
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				for _, meta := range []struct{ label, value string }{
+					{"运行", d.RunID}, {"成员", d.MemberID}, {"步骤", d.StepID},
+				} {
+					ant.Paragraph(meta.label+" "+m3DetailValue(meta.value), ant.TextSecondary()).Style(
+						style.FontSize(12), style.TextColor(consoleTextSecondary), style.BreakAll(true), style.MaxWidth(style.Fill),
+					)
+				}
+			})
+			if d.Meta.Cwd != "" {
+				ant.Paragraph("工作目录："+d.Meta.Cwd, ant.TextSecondary()).Style(
+					style.FontSize(12), style.TextColor(consoleTextSecondary), style.BreakAll(true),
+				)
 			}
-			ant.Alert(v.DetailView.Stop.Label, ant.AlertType(alertTypeForSeverity(v.DetailView.Stop.Severity)), ant.AlertDescription(v.DetailView.Stop.WarningBanner))
+			ant.Alert(d.Stop.Label, ant.AlertType(alertTypeForSeverity(d.Stop.Severity)), ant.AlertDescription(d.Stop.WarningBanner))
 
-			filterOpts := append([]string(nil), v.DetailView.FilterOptions...)
+			filterOpts := append([]string(nil), d.FilterOptions...)
 			if len(filterOpts) == 0 {
 				filterOpts = []string{"all", "tool", "text", "error"}
 			}
-			ant.Select(filterSig, filterOpts, ant.OnChange(func() {
-				if actions.DetailFilter != nil {
-					actions.DetailFilter(filterSig.Peek())
-				}
-			}))
-			ui.Row().Style(style.Gap(6)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				ant.Paragraph("筛选", ant.TextSecondary()).Style(style.FontSize(12), style.TextColor(consoleTextSecondary))
+				ant.Select(filterSig, filterOpts, ant.OnChange(func() {
+					if actions.DetailFilter != nil {
+						actions.DetailFilter(filterSig.Peek())
+					}
+				})).Style(style.Width(150))
+			})
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ant.Button("上一页", ant.Size(ant.Small), ant.OnClick(func() {
 					if actions.DetailPrevPage != nil {
 						actions.DetailPrevPage()
 					}
 				}))
-				ant.Paragraph(fmt.Sprintf("第 %d 页（共 %d 条）", v.DetailView.Page, v.DetailView.Total), ant.TextSecondary())
+				ant.Paragraph(fmt.Sprintf("第 %d 页（共 %d 条）", d.Page, d.Total), ant.TextSecondary()).Style(
+					style.FontSize(12), style.TextColor(consoleTextSecondary),
+				)
 				ant.Button("下一页", ant.Size(ant.Small), ant.OnClick(func() {
 					if actions.DetailNextPage != nil {
 						actions.DetailNextPage()
@@ -1211,8 +1283,8 @@ func renderM3DetailPanel(v M3View, filterSig *ui.Signal[string], actions M3Actio
 			})
 
 			// 详情动作按钮（固定 4 个，无「暂停」），禁用时显示原因文本。
-			ui.Row().Style(style.Gap(6)).Children(func() {
-				for _, b := range v.DetailView.Actions {
+			ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				for _, b := range d.Actions {
 					btn := b
 					if btn.Hidden {
 						continue
@@ -1224,22 +1296,54 @@ func renderM3DetailPanel(v M3View, filterSig *ui.Signal[string], actions M3Actio
 					}))
 				}
 			})
-			for _, b := range v.DetailView.Actions {
+			for _, b := range d.Actions {
 				if b.Disabled && b.Reason != "" {
-					ant.Paragraph(b.Label+" 禁用："+b.Reason, ant.TextWarning())
+					ant.Paragraph(b.Label+" 禁用："+b.Reason, ant.TextWarning()).Style(
+						style.FontSize(12), style.TextColor(consoleWarning), style.BreakAll(true),
+					)
 				}
 			}
+
+			ant.Paragraph(fmt.Sprintf("本页 %d 条 · 共 %d 条", len(d.Items), d.Total), ant.TextSecondary()).Style(
+				style.FontSize(12), style.TextColor(consoleTextSecondary),
+			)
+			if len(d.Items) == 0 {
+				ui.Column().Style(
+					style.Width(style.Fill), style.PaddingX(10), style.PaddingY(8),
+					style.Background(consoleBgRaised), style.Radius(8),
+					style.BorderWidth(1), style.BorderColor(consoleBorder),
+				).Children(func() {
+					ant.Paragraph("当前筛选与分页下没有可展示的条目。", ant.TextSecondary()).Style(
+						style.FontSize(12), style.TextColor(consoleTextSecondary), style.BreakAll(true),
+					)
+				})
+				return
+			}
 			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(300)).Children(func() {
-				ui.Column().Style(style.Gap(4)).Children(func() {
-					for _, it := range v.DetailView.Items {
-						mark := ""
-						if it.Truncated {
-							mark = " [已截断]"
-						}
-						if it.IsDiagnostic {
-							mark += " [仅诊断]"
-						}
-						ant.Paragraph(fmt.Sprintf("#%d [%s] %s%s", it.Seq, it.Kind, it.Body, mark), ant.TextSecondary())
+				ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+					for _, it := range d.Items {
+						item := it
+						ui.Column().Style(
+							style.Width(style.Fill), style.Gap(4), style.PaddingX(10), style.PaddingY(6),
+							style.Background(consoleBgRaised), style.Radius(8),
+							style.BorderWidth(1), style.BorderColor(consoleBorder),
+						).Children(func() {
+							ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+								ant.Paragraph(fmt.Sprintf("#%d", item.Seq), ant.TextStrong()).Style(style.FontSize(12), style.TextColor(consoleTextPrimary))
+								ant.Paragraph("["+item.Kind+"]", ant.TextSecondary()).Style(style.FontSize(12), style.Font("monospace"), style.TextColor(consoleTextSecondary))
+								if item.Truncated {
+									ant.Paragraph("[已截断]", ant.TextWarning()).Style(style.FontSize(12), style.TextColor(consoleWarning))
+								}
+								if item.IsDiagnostic {
+									ant.Paragraph("[仅诊断]", ant.TextWarning()).Style(style.FontSize(12), style.TextColor(consoleWarning))
+								}
+							})
+							if item.Body != "" {
+								ant.Paragraph(item.Body, ant.TextSecondary()).Style(
+									style.FontSize(12), style.TextColor(consoleTextSecondary), style.BreakAll(m3DetailBodyBreakAll(item.Body)),
+								)
+							}
+						})
 					}
 				})
 			})
