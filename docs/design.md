@@ -1835,4 +1835,14 @@ runs/<run-id>/
 
 ---
 
+## 124. Round 112：深色控制台切片 C2——侧栏「快速定位」角色与成员 / 本机 CLI 实例（锚点滚动，零命令）
+
+- **目标/结论**：朝规格 §4.1/§4.3 的侧栏导航/独立面板入口落第一小步：控制台侧栏底部固定「快速定位」，两个 Small 按钮仅本地滚动到右侧既有角色团队/本机 Agent CLI 区块；不改卡片本体/信号/业务，不做独立面板（仍登记 C 后续）。纯 UI/测试/计划；未改 Engine/Backend/CLI/协议/权限/命令；Goal active；真窗/CUA/产品门未验，`m3.real-window` 与 `m1 real-*` 仍 BLOCKED。
+- **实现**：`m3_workspace_sidebar.go` 215 行 8708B（raw +27/-3）：`m3ConsoleNav{RoleTeam,CLIInventory}`；`renderM3WorkspaceSidebar(..., nav ...m3ConsoleNav)` 旧三参兼容；仅传入且回调非 nil 时在侧栏 ScrollView 之后追加固定 footer（细分隔线 + 12px `快速定位` + Row Wrap 中对应 Small 按钮，nil 不渲染）。`mygo.go` 1286 行 50015B（raw +23/-7；-w +17/-1）：`renderM3Root` 顶部 `var roleAnchor, cliAnchor ui.Element`；角色团队/CLI 区块外包静态 Column wrapper，内部仍原 DynamicOn/Dynamic（签名/信号不变）；侧栏注入 `ScrollIntoView(Align Start)` 回调；onboarding 无侧栏/导航。新 `console_nav_test.go` 329 行 15926B（3 测试）：640×560/1024×768/1584×1067 + `SetWindowWidth` 同步；输入坞顶边 `footerTop` 为可见上限（`r.Y+r.H <= footerTop`）；角色/CLI 初始屏外、点击后进入可见区并真实移动（1024 角色 Y2223.6→341.7）；角色点击后 CLI 三视口均已同屏（640: Y238.3、1024: 472.4、1584: 812.3）；按视口断言：640 再点 CLI 必须继续上移 ≥2px（→141.87），1024/1584 最大滚动钳制只要求不推下 ±2px；再点角色可回位；周期 rev 3 次 Y±2px；`f.cmds` 与 `commandCopies` 均零、View DeepEqual 不变；旧三参/部分回调/onboarding 无导航；640 最小窗侧栏列表滚动可达 s3 并切换、首组新建可见、footer 固定、随后导航仍有效。既有测试零修改通过；仅 footer 与 wrapper，不改卡片/文案/动作。
+- **审核/验证**：首选 reviewer-r112 运行时失败无结论 → 替补 **reviewer-r112b 通过 0C/0I**（无必须修；独立重跑 TestConsole 22 PASS+SKIP（补强前）、UI ok27.989s、cmd ok0.644s、gofmt/build/vet/diffcheck exit0；像素级验证仅侧栏 footer 区域变化、空态逐字节一致；TEMP 探针覆盖 640×560/详情 drawer-page/角色编辑器/确认区/页签/卡数变化/Resize/onboarding 往返/controller=nil；3 组 fixture 640 滚轮可达 s3 且 footer 固定）。4 Minor 均已处置（阈值 `footerTop`、循环同步宽度、计划措辞/钳制语义、640 列表可达测试）；补强后 **delta 复核通过 0C/0I**，其指出测试/口径把 640 写成“CLI 尚未可见→上移”（实际三视口角色点击后 CLI 已同屏可见），已改为按视口强制（640 上移 ≥2px；1024/1584 只强制不推下）、收紧 `r.Y+r.H<=footerTop`、补 `f.cmds` 零检查；Optional 重排/Resize 不自动保持锚点已登记。最终 `round112-validation.log` 8146B/`ECF53B0286718D6D`：SOURCE 指纹（sidebar `67D26C88…A3C21615EA`、mygo `71AA024C…F103B5F290`、console_nav_test 15926B/`20A99DEE…FA7A2D881`）；gofmt/build/vet/diffcheck exit0；TestConsole **23 PASS+SKIP**；UI ok23.303s；cmd ok0.318s；wall41.9s。`round112-preview.log` 1539B/`C97E0F6DDA19ABA2`；空态 91550B/`CA2CA70D71FEE4F5`（与 Round111 逐字节一致）、local 159250B/`F29794559205DC89`、engine 145298B/`3FAA9D28FC69CADD`（人工查看：footer 深色风格一致、不抢主操作、无遮挡）；Tester 非产品门。
+- **残余**：角色/实例仍内联卡片非独立面板/抽屉；仅两区快速定位，不含规则抽屉/设置入口/360px 详情/消息气泡/M1 换壳/终验/全站空错加载态/动效键盘响应式；即时滚动无动效/专门焦点环/快捷键；重排/Resize/关闭详情不自动跟随锚点（再点导航恢复）；640×560 footer 缩小列表高度，后组需侧滚但可达；空态不展示 CLI 扫描/角色目录；B1/B2/C1 既有残余保持；R98–111 证据冻结未改；AGENTS.md 未纳入；Goal active 未 complete。
+- **统计**：tracked 2 文件 raw +50/-10（语义 +44/-4）；新 1 测试 329 行 15926B；计划 23 行 8907B；docs 4 files；本轮提交范围 8 文件（2 tracked + 1 新测试 + 1 计划 + 4 docs；不含 AGENTS.md）。证据目录 `round112-dark-console-slice-c2` 最终 11 文件总字节/哈希见 summary/obs 终稿。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*

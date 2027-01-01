@@ -780,6 +780,9 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 		}
 		return initial
 	}
+	// 侧栏「快速定位」锚点：闭包在按钮点击时读取，届时整棵树已构建并赋值；零值 Element 的 ScrollIntoView 是 no-op。
+	// 锚点只是包在既有 DynamicOn/Dynamic 区块外的稳定 wrapper，不改区块内部签名/信号/布局。
+	var roleAnchor, cliAnchor ui.Element
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(consoleBgCanvas), style.Gap(0)).Children(func() {
 		renderConsoleTopbar(snapshot)
@@ -799,7 +802,14 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 			// 内容区 Row 只负责把左侧工作区栏与右侧聊天区并排；右列内部仍是“顶部/中部 Grow(1) ScrollView +
 			// 固定底部输入面板”，保持 footer 贴底关系；顶栏在内容 Row 之外，不参与内部滚动。
 			ui.Row().Style(style.Padding(12), style.Gap(12), style.Width(style.Fill), style.Grow(1)).Children(func() {
-				renderM3WorkspaceSidebar(actions, repoSig, snapshot)
+				renderM3WorkspaceSidebar(actions, repoSig, snapshot, m3ConsoleNav{
+					RoleTeam: func() {
+						roleAnchor.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start})
+					},
+					CLIInventory: func() {
+						cliAnchor.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start})
+					},
+				})
 				// 右侧聊天区保持原有“顶部/中部一个 Grow(1) ScrollView + 固定底部输入面板”的结构；
 				// 外层 Row 只负责把左侧工作区栏与右侧聊天区并排，不改变 footer 的贴底关系。
 				ui.Column().Style(style.Grow(1), style.Height(style.Fill), style.Gap(8)).Children(func() {
@@ -976,17 +986,23 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 						// 与“本机 Agent CLI”总览同理，配置类长内容让位于当前会话/卡片，滚动区仍可随时滚到。
 						// 用 DynamicOn 只跟随角色团队签名：周期 rev 刷新群聊/进度时不重建本区 ant.Select，
 						// 否则其内部 hover/focus/open 信号会被重置，悬停边框闪烁且下拉刚打开就收起。
-						ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
-							v := snapshot()
-							renderM3RoleTeams(v, actions, roleSigs)
+						roleAnchor = ui.Column().Style(style.Width(style.Fill), style.Gap(0))
+						roleAnchor.Children(func() {
+							ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
+								v := snapshot()
+								renderM3RoleTeams(v, actions, roleSigs)
+							})
 						})
 
 						// 本机 Agent CLI 全局只读总览：复用发现投影，展示全部实例（含不可用）与真实扫描状态；
 						// 无按钮、无新命令。放在群聊/卡片区之后、固定 footer 之前的右侧滚动区：若放在规则/角色团队前，
 						// 空态卡也会把首屏合并确认入口挤出可视区；放到末段既不改变既有卡片首击，也可随时滚到查看。
-						ui.Dynamic(func() {
-							v := snapshot()
-							renderM3CLIInventory(v)
+						cliAnchor = ui.Column().Style(style.Width(style.Fill), style.Gap(0))
+						cliAnchor.Children(func() {
+							ui.Dynamic(func() {
+								v := snapshot()
+								renderM3CLIInventory(v)
+							})
 						})
 
 					})

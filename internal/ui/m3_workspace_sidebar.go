@@ -72,11 +72,20 @@ func m3BuildWorkspaceGroups(workspaces []string, sessions []SessionView, activeD
 	return groups
 }
 
+// m3ConsoleNav 是侧栏「快速定位」的只读滚动回调集合（由 renderM3Root 注入，闭包指向右侧既有区块锚点）。
+// 仅本地滚动/可见性导航，不发 Engine 命令、不改投影/会话/草稿。回调为 nil 时不渲染对应按钮；整体未传时
+// 侧栏保持既有布局（旧三参调用兼容）。
+type m3ConsoleNav struct {
+	RoleTeam     func()
+	CLIInventory func()
+}
+
 // renderM3WorkspaceSidebar 渲染左侧固定宽度的工作区栏：顶部可输入 Git 目录，按钮在同一行提供
 // “选择文件夹…”（原生目录选择器，选后填入并自动打开）与“打开工作区”（手输路径入口），下方
-// 可滚动地展示工作区分组与各自会话/新建会话入口。业务操作只经 M3Actions 回调到 Controller，
-// 不在此直接改投影或发送 Engine 命令；选择后的路径仍由既有 OpenWorkspace 校验后才会打开。
-func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], snapshot func() M3View) {
+// 可滚动地展示工作区分组与各自会话/新建会话入口；传入 nav 时在底部追加固定「快速定位」到右侧已有区块。
+// 业务操作只经 M3Actions 回调到 Controller，不在此直接改投影或发送 Engine 命令；选择后的路径仍由既有
+// OpenWorkspace 校验后才会打开。
+func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], snapshot func() M3View, nav ...m3ConsoleNav) {
 	ui.Column().Style(
 		style.Width(280), style.Height(style.Fill), style.Gap(10), style.Padding(12),
 		style.Background(consoleBgSidebar), style.Radius(10), style.BorderWidth(1), style.BorderColor(consoleBorder),
@@ -113,6 +122,21 @@ func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], sna
 				})
 			})
 		})
+		if len(nav) > 0 && (nav[0].RoleTeam != nil || nav[0].CLIInventory != nil) {
+			n := nav[0]
+			ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(consoleBorder)).Children(func() {})
+				ant.Paragraph("快速定位", ant.TextSecondary()).Style(style.FontSize(12), style.TextColor(consoleTextSecondary))
+				ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					if n.RoleTeam != nil {
+						ant.Button("角色与成员", ant.Size(ant.Small), ant.OnClick(n.RoleTeam))
+					}
+					if n.CLIInventory != nil {
+						ant.Button("本机 CLI 实例", ant.Size(ant.Small), ant.OnClick(n.CLIInventory))
+					}
+				})
+			})
+		}
 	})
 }
 
