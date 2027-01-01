@@ -828,6 +828,14 @@ func sessionRun(sess engine.SessionState, runs map[string]engine.RunState) (engi
 //   - CanFinish/FinishReason 由 runFinishBlockedReason 从真实 run 事实判定（仅 engine 后端填，LocalEngine 零值）。
 func mapRun(run engine.RunState) *ui.RunProjection {
 	blocked := runFinishBlockedReason(run)
+	// 逐条 AC 判定/证据原样深拷贝映射；缺失保持 nil，不猜不补造。
+	var verdictItems []ui.VerdictItemView
+	if len(run.FinalVerdictItems) > 0 {
+		verdictItems = make([]ui.VerdictItemView, len(run.FinalVerdictItems))
+		for i, item := range run.FinalVerdictItems {
+			verdictItems[i] = ui.VerdictItemView{AC: item.AC, Pass: item.Pass, Evidence: item.Evidence}
+		}
+	}
 	return &ui.RunProjection{
 		RunID:        run.ID,
 		Status:       runStatus(run),
@@ -842,6 +850,7 @@ func mapRun(run engine.RunState) *ui.RunProjection {
 		FinalVerdictOverall:   run.FinalVerdictOverall,
 		FinalVerdictReason:    run.FinalVerdictReason,
 		FinalVerdictDigest:    run.FinalVerdictDigest,
+		FinalVerdictItems:     verdictItems,
 		MainMergeStatus:       run.MainMergeStatus,
 		MainMergeSHA:          run.MainMergeSHA,
 		MainMergeReason:       run.MainMergeReason,

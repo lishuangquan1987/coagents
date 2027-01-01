@@ -26,6 +26,7 @@ func m3ChatPanelSignature(v M3View) string {
 		FinalVerdictOverall   string
 		FinalVerdictReason    string
 		FinalVerdictDigest    string
+		FinalVerdictItems     []VerdictItemView
 		MainMergeStatus       string
 		MainMergeSHA          string
 		MainMergeReason       string
@@ -45,6 +46,7 @@ func m3ChatPanelSignature(v M3View) string {
 		FinalVerdictOverall:   v.FinalVerdictOverall,
 		FinalVerdictReason:    v.FinalVerdictReason,
 		FinalVerdictDigest:    v.FinalVerdictDigest,
+		FinalVerdictItems:     v.FinalVerdictItems,
 		MainMergeStatus:       v.MainMergeStatus,
 		MainMergeSHA:          v.MainMergeSHA,
 		MainMergeReason:       v.MainMergeReason,

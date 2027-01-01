@@ -26,7 +26,7 @@ func m3ConsoleVerdictFieldPresent(v M3View) bool {
 	return v.FinalVerdictRequested || strings.TrimSpace(v.FinalVerdictMember) != "" ||
 		len(m3ConsoleVerdictACs(v.FinalVerdictACs)) > 0 || strings.TrimSpace(v.FinalVerdictStepID) != "" ||
 		strings.TrimSpace(v.FinalVerdictOverall) != "" || strings.TrimSpace(v.FinalVerdictReason) != "" ||
-		strings.TrimSpace(v.FinalVerdictDigest) != ""
+		strings.TrimSpace(v.FinalVerdictDigest) != "" || len(v.FinalVerdictItems) > 0
 }
 
 // m3ConsoleMainMergePresent 判断是否带有主分支合回结果字段；main=manual/未尝试/旧夹具时为零值→不渲染。
@@ -45,6 +45,10 @@ func m3ConsoleHasVerdictData(v M3View) bool {
 func m3ConsoleVerdictClassification(v M3View) (overall string, anomalous bool) {
 	overall = strings.ToLower(strings.TrimSpace(v.FinalVerdictOverall))
 	if overall == "" {
+		// 只有逐条 AC 明细却没有任何权威总体结论：必属不一致数据，状态异常而非“待终验/尚未产出”。
+		if len(v.FinalVerdictItems) > 0 {
+			return overall, true
+		}
 		return "", false
 	}
 	if !v.FinalVerdictRequested {
@@ -164,7 +168,8 @@ func m3ConsoleMainMergeTag(v M3View) (string, ant.TagOption) {
 }
 
 // renderConsoleVerdict 渲染终验页的真实只读数据面：自动终验状态/总体结论/AC 名单/终验成员/步骤/digest/原因，
-// 以及主分支合回状态/SHA/原因。只展示 Engine 映射的真实字段；缺失部分不补造。纯只读，无新命令/回调。
+// 主分支合回状态/SHA/原因，以及（有逐条明细时）独立的逐条 AC 结果与证据卡。只展示 Engine 映射的真实字段；
+// 缺失部分不补造。纯只读，无新命令/回调。
 func renderConsoleVerdict(v M3View) {
 	consoleCard("终验与验收", func() {
 		ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
@@ -239,4 +244,5 @@ func renderConsoleVerdict(v M3View) {
 			}
 		})
 	})
+	renderConsoleVerdictItems(v)
 }

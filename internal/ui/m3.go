@@ -104,6 +104,7 @@ type M3View struct {
 	FinalVerdictOverall   string
 	FinalVerdictReason    string
 	FinalVerdictDigest    string
+	FinalVerdictItems     []VerdictItemView
 	MainMergeStatus       string
 	MainMergeSHA          string
 	MainMergeReason       string
@@ -1635,6 +1636,7 @@ func (c *M3Controller) View() M3View {
 		v.FinalVerdictOverall = rp.FinalVerdictOverall
 		v.FinalVerdictReason = rp.FinalVerdictReason
 		v.FinalVerdictDigest = rp.FinalVerdictDigest
+		v.FinalVerdictItems = append([]VerdictItemView(nil), rp.FinalVerdictItems...)
 		v.MainMergeStatus = rp.MainMergeStatus
 		v.MainMergeSHA = rp.MainMergeSHA
 		v.MainMergeReason = rp.MainMergeReason

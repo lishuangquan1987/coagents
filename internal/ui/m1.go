@@ -49,6 +49,14 @@ type EventSummary struct {
 	Truncated bool
 }
 
+// VerdictItemView 是权威终验 verdict.json 中逐条 AC 判定（AC/Pass/Evidence）的只读展示副本；
+// 由 Engine 严格 ValidateVerdict 成功后持久化，workbench 原样映射；缺失/不一致时 UI 不伪造。
+type VerdictItemView struct {
+	AC       string
+	Pass     bool
+	Evidence string
+}
+
 // RunProjection 是 Engine 返回的单次运行只读事实。
 type RunProjection struct {
 	RunID             string
@@ -81,6 +89,7 @@ type RunProjection struct {
 	FinalVerdictOverall   string
 	FinalVerdictReason    string
 	FinalVerdictDigest    string
+	FinalVerdictItems     []VerdictItemView
 	MainMergeStatus       string
 	MainMergeSHA          string
 	MainMergeReason       string

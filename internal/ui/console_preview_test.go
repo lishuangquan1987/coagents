@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"image/png"
 	"os"
 	"testing"
@@ -33,9 +35,17 @@ func encodeTesterPNG(t *testing.T, tt *myui.Tester, out string) {
 	}
 }
 
+// verdictPreviewDigest 计算预览夹具 verdict.json 原文的 SHA256，使预览中的 Verdict 摘要与逐条明细
+// 来自同一段夹具原文（仅样式样本，不代表真实 DSH 运行或真实 provider 判定）。
+func verdictPreviewDigest(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("%x", sum[:])
+}
+
 // TestConsolePreviewImage 仅在显式设置 COAGENTS_UI_PREVIEW_OUT / COAGENTS_UI_PREVIEW_ENGINE_OUT /
-// COAGENTS_UI_PREVIEW_EMPTY_OUT / COAGENTS_UI_PREVIEW_DETAIL_OUT / COAGENTS_UI_PREVIEW_VERDICT_OUT 时输出
-// Tester 截图，供人工检查深色壳层与首屏/详情/终验页（不进入产品门）。
+// COAGENTS_UI_PREVIEW_EMPTY_OUT / COAGENTS_UI_PREVIEW_DETAIL_OUT / COAGENTS_UI_PREVIEW_VERDICT_OUT /
+// COAGENTS_UI_PREVIEW_AC_OUT / COAGENTS_UI_PREVIEW_AC_FAIL_OUT 时输出 Tester 截图，供人工检查
+// 深色壳层与首屏/详情/终验页/逐条 AC 验证明细（不进入产品门）。
 //
 //   - COAGENTS_UI_PREVIEW_OUT：真实 LocalEngine + 真实 OpenWorkspace 的默认首屏（生产可达路径，
 //     含本地只读引导、选择文件夹与角色团队只读态）。
@@ -47,14 +57,20 @@ func encodeTesterPNG(t *testing.T, tt *myui.Tester, out string) {
 //     与真实动作按钮/禁用原因），在 1584×1067 展示 360px 右侧抽屉新布局；Tester 渲染，非真实 provider/真窗。
 //   - COAGENTS_UI_PREVIEW_VERDICT_OUT：C4 终验数据面夹具（engine 形态 p7UIProjection + active RunProjection 的
 //     FinalVerdict*/MainMerge* 字段；终验页签截图，1584×1067）；Tester 渲染，非真实 provider/真窗。
+//   - COAGENTS_UI_PREVIEW_AC_OUT：C6 逐条 AC 验收卡夹具（合法 pass、3 条 AC 全通过 + 证据原文；主滚动到
+//     逐条卡）；digest 由夹具 verdict.json 原文 SHA256 计算，仅样式样本；Tester 渲染，非真实 provider/真窗。
+//   - COAGENTS_UI_PREVIEW_AC_FAIL_OUT：C6 逐条 AC 验收卡夹具（合法 fail、AC-2 未通过 + 两项通过；主滚动到
+//     逐条卡）；digest 由夹具原文 SHA256 计算，仅样式样本；Tester 渲染，非真实 provider/真窗。
 func TestConsolePreviewImage(t *testing.T) {
 	localOut := os.Getenv("COAGENTS_UI_PREVIEW_OUT")
 	engineOut := os.Getenv("COAGENTS_UI_PREVIEW_ENGINE_OUT")
 	emptyOut := os.Getenv("COAGENTS_UI_PREVIEW_EMPTY_OUT")
 	detailOut := os.Getenv("COAGENTS_UI_PREVIEW_DETAIL_OUT")
 	verdictOut := os.Getenv("COAGENTS_UI_PREVIEW_VERDICT_OUT")
-	if localOut == "" && engineOut == "" && emptyOut == "" && detailOut == "" && verdictOut == "" {
-		t.Skip("set COAGENTS_UI_PREVIEW_OUT, COAGENTS_UI_PREVIEW_ENGINE_OUT, COAGENTS_UI_PREVIEW_EMPTY_OUT, COAGENTS_UI_PREVIEW_DETAIL_OUT and/or COAGENTS_UI_PREVIEW_VERDICT_OUT to render preview")
+	acOut := os.Getenv("COAGENTS_UI_PREVIEW_AC_OUT")
+	acFailOut := os.Getenv("COAGENTS_UI_PREVIEW_AC_FAIL_OUT")
+	if localOut == "" && engineOut == "" && emptyOut == "" && detailOut == "" && verdictOut == "" && acOut == "" && acFailOut == "" {
+		t.Skip("set COAGENTS_UI_PREVIEW_OUT, COAGENTS_UI_PREVIEW_ENGINE_OUT, COAGENTS_UI_PREVIEW_EMPTY_OUT, COAGENTS_UI_PREVIEW_DETAIL_OUT, COAGENTS_UI_PREVIEW_VERDICT_OUT, COAGENTS_UI_PREVIEW_AC_OUT and/or COAGENTS_UI_PREVIEW_AC_FAIL_OUT to render preview")
 	}
 	if emptyOut != "" {
 		eng := NewLocalEngine(LocalEngineOptions{GlobalDir: t.TempDir()})
@@ -104,5 +120,55 @@ func TestConsolePreviewImage(t *testing.T) {
 		}
 		tt.Frame()
 		encodeTesterPNG(t, tt, verdictOut)
+	}
+	// C6 逐条 AC 验收预览：从真实终验页签进入并滚动主区，让主卡下方的新「逐条 AC 验收」卡完整可见。
+	renderACPreview := func(out, raw, overall, reason string) {
+		p := consoleVerdictProjection(overall, verdictPreviewDigest(raw), reason)
+		rp := p.Sessions[0].Run
+		// 本轮只展示逐条明细卡；不混入 C4/C5 的主分支合并真实样本值。
+		rp.MainMergeStatus = ""
+		rp.MainMergeSHA = ""
+		rp.MainMergeReason = ""
+		rp.FinalVerdictACs = []string{"AC-1", "AC-2", "AC-3"}
+		if overall == "pass" {
+			rp.FinalVerdictItems = []VerdictItemView{
+				{AC: "AC-1", Pass: true, Evidence: "go test ./... 全部通过"},
+				{AC: "AC-2", Pass: true, Evidence: "模块 B 与需求逐项比对通过"},
+				{AC: "AC-3", Pass: true, Evidence: "README 已更新并核对"},
+			}
+		} else {
+			rp.FinalVerdictItems = []VerdictItemView{
+				{AC: "AC-1", Pass: true, Evidence: "go test ./... 全部用例通过"},
+				{AC: "AC-2", Pass: false, Evidence: "缺少模块 B 的实现，未满足"},
+				{AC: "AC-3", Pass: true, Evidence: "README 已更新并核对"},
+			}
+		}
+		c := NewM3Controller(&m3StubEngine{proj: p})
+		c.SetWindowWidth(1584)
+		tt := myui.NewTester(func() {
+			applyConsoleTheme()
+			renderM3Root(c.View(), c, defaultM3Actions(c, M3Actions{}), nil)
+		}, 1584, 1067)
+		defer tt.Close()
+		tt.Frame()
+		if err := tt.Click("终验"); err != nil {
+			t.Fatalf("AC preview click 终验: %v; texts=%v", err, tt.Texts())
+		}
+		tt.Frame()
+		// 滚到最后一条证据完整可见，同时确认新卡标题仍在视口内（整张逐条卡可见）。
+		consoleDetailRevealDown(t, tt, "证据：README 已更新并核对", 1584)
+		if !consoleDetailFullyVisible(t, tt, "逐条 AC 验收") {
+			t.Fatalf("AC preview 滚动到末条证据后「逐条 AC 验收」标题未完整可见")
+		}
+		tt.Frame()
+		encodeTesterPNG(t, tt, out)
+	}
+	if acOut != "" {
+		raw := `{"items":[{"ac":"AC-1","pass":true,"evidence":"go test ./... 全部通过"},{"ac":"AC-2","pass":true,"evidence":"模块 B 与需求逐项比对通过"},{"ac":"AC-3","pass":true,"evidence":"README 已更新并核对"}],"overall":"pass"}`
+		renderACPreview(acOut, raw, "pass", "")
+	}
+	if acFailOut != "" {
+		raw := `{"items":[{"ac":"AC-1","pass":true,"evidence":"go test ./... 全部用例通过"},{"ac":"AC-2","pass":false,"evidence":"缺少模块 B 的实现，未满足"},{"ac":"AC-3","pass":true,"evidence":"README 已更新并核对"}],"overall":"fail"}`
+		renderACPreview(acFailOut, raw, "fail", "verdict.json overall=fail（AC-2 未满足）")
 	}
 }

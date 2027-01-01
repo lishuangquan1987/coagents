@@ -236,6 +236,7 @@ func (e *Engine) finishFinalVerdictStep(st *RunState, step *Step, eventSeq uint6
 		reason := "自动终验结果无效：" + detail
 		st.FinalVerdictOverall = ""
 		st.FinalVerdictDigest = ""
+		st.FinalVerdictItems = nil
 		st.FinalVerdictReason = reason
 		st.NeedsHuman = true
 		if st.Reason == "" {
@@ -289,6 +290,9 @@ func (e *Engine) finishFinalVerdictStep(st *RunState, step *Step, eventSeq uint6
 		invalid("verdict.json 严格校验失败：" + err.Error())
 		return
 	}
+	// 权威 ValidateVerdict 已保证条目唯一覆盖冻结 KnownACs、证据非空、Overall 与条目一致；原样
+	// 保留逐条判定/证据供只读展示（pass/fail 都记录），任何后续 invalid 分支都会清空。
+	st.FinalVerdictItems = append([]agent.VerdictItem(nil), v.Items...)
 	if v.Overall == "fail" {
 		failedACs := make([]string, 0)
 		evidence := make([]string, 0)

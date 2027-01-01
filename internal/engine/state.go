@@ -580,6 +580,9 @@ type RunState struct {
 	FinalVerdictOverall   string         `json:"finalVerdictOverall,omitempty"`
 	FinalVerdictReason    string         `json:"finalVerdictReason,omitempty"`
 	FinalVerdictDigest    string         `json:"finalVerdictDigest,omitempty"`
+	// FinalVerdictItems 是严格 ValidateVerdict 通过后的逐条 AC 判定与证据原文（AC/Pass/Evidence），
+	// 仅在合法 pass/fail 终验归约时写入；无效/缺失 verdict 清空。旧数据无此字段为空，UI 不补造。
+	FinalVerdictItems []agent.VerdictItem `json:"finalVerdictItems,omitempty"`
 	// main=auto（Round107）：主分支目标/原 HEAD 在 run 启动时记录，仅作冻结审计快照；MainMerge* 记录终验
 	// pass 后自动把 mission 合回工作区主分支的唯一结果（空=尚未尝试/非 main=auto；merged 或 refused/needs-human）。
 	// MainDir 是经 git rev-parse --show-toplevel 解析的主 checkout 根，供合并时工作目录干净/分支检查。

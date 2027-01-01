@@ -283,6 +283,27 @@ func TestP58AutoFinalVerdictPassFullChain(t *testing.T) {
 	if rr.FinalVerdictOverall != "pass" || rr.FinalVerdictReason != "" || rr.FinalVerdictDigest == "" {
 		t.Fatalf("pass 终验归约不符: overall=%q digest=%q reason=%q", rr.FinalVerdictOverall, rr.FinalVerdictDigest, rr.FinalVerdictReason)
 	}
+	// 权威 ValidateVerdict 通过后的逐条判定/证据原文必须随 pass 一起持久化（供只读展示），且落盘。
+	if len(rr.FinalVerdictItems) != 2 {
+		t.Fatalf("pass 终验应记录 2 条逐条判定: %+v", rr.FinalVerdictItems)
+	}
+	for i, wantAC := range []string{"AC-1", "AC-2"} {
+		it := rr.FinalVerdictItems[i]
+		if it.AC != wantAC || !it.Pass || !strings.Contains(it.Evidence, wantAC) || !strings.Contains(it.Evidence, "已合并 mission 与权威证据显示") {
+			t.Fatalf("逐条判定[%d]必须与权威 verdict 原文一致: %+v", i, it)
+		}
+	}
+	stateRaw, err := os.ReadFile(filepath.Join(f.st.RunDir(runID), "engine-state.json"))
+	if err != nil {
+		t.Fatalf("读取持久化 engine-state.json 失败: %v", err)
+	}
+	var persisted persistedRun
+	if err := json.Unmarshal(stateRaw, &persisted); err != nil {
+		t.Fatalf("解析持久化 engine-state.json 失败: %v", err)
+	}
+	if persisted.Run == nil || len(persisted.Run.FinalVerdictItems) != 2 || persisted.Run.FinalVerdictItems[1].Evidence != rr.FinalVerdictItems[1].Evidence {
+		t.Fatalf("逐条判定/证据必须落盘而非仅内存: %+v", persisted.Run)
+	}
 	if rr.Finished {
 		t.Fatal("终验 pass 绝不能自动 Finished（run.finish 仍须显式）")
 	}
@@ -677,6 +698,10 @@ func TestP58FinalVerdictOutcomeValidationMatrix(t *testing.T) {
 		if af.stt.FinalVerdictOverall != "pass" || af.stt.FinalVerdictDigest != store.DigestBytes([]byte(raw)) || af.stt.FinalVerdictReason != "" {
 			t.Fatalf("合法 pass 归约不符: overall=%q digest=%q reason=%q", af.stt.FinalVerdictOverall, af.stt.FinalVerdictDigest, af.stt.FinalVerdictReason)
 		}
+		wantItem := agent.VerdictItem{AC: "AC-1", Pass: true, Evidence: "已合并 mission 与权威证据显示 AC-1 满足"}
+		if len(af.stt.FinalVerdictItems) != 1 || af.stt.FinalVerdictItems[0] != wantItem {
+			t.Fatalf("合法 pass 必须原样记录逐条判定/证据: %+v", af.stt.FinalVerdictItems)
+		}
 		if af.stt.NeedsHuman || af.stt.Finished {
 			t.Fatalf("pass 不得 needs-human/自动 Finished: needsHuman=%v finished=%v", af.stt.NeedsHuman, af.stt.Finished)
 		}
@@ -699,6 +724,13 @@ func TestP58FinalVerdictOutcomeValidationMatrix(t *testing.T) {
 		af.e.finishFinalVerdictStep(af.stt, step, 0)
 		if af.stt.FinalVerdictOverall != "fail" || af.stt.FinalVerdictDigest != store.DigestBytes([]byte(raw)) {
 			t.Fatalf("合法 fail 必须记录 fail+权威 digest: overall=%q digest=%q", af.stt.FinalVerdictOverall, af.stt.FinalVerdictDigest)
+		}
+		wantItems := []agent.VerdictItem{
+			{AC: "AC-1", Pass: true, Evidence: "ok"},
+			{AC: "AC-2", Pass: false, Evidence: "missing module"},
+		}
+		if len(af.stt.FinalVerdictItems) != len(wantItems) || af.stt.FinalVerdictItems[0] != wantItems[0] || af.stt.FinalVerdictItems[1] != wantItems[1] {
+			t.Fatalf("合法 fail 必须原样保留通过与未通过条目/证据（供只读展示）: %+v", af.stt.FinalVerdictItems)
 		}
 		if !af.stt.NeedsHuman || !strings.Contains(af.stt.FinalVerdictReason, "AC-2") || strings.Contains(af.stt.FinalVerdictReason, "AC-1（") {
 			t.Fatalf("合法 fail 必须 needs-human 并仅列失败 AC: needsHuman=%v reason=%q", af.stt.NeedsHuman, af.stt.FinalVerdictReason)
@@ -798,6 +830,8 @@ func TestP58FinalVerdictOutcomeValidationMatrix(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(step)
 			}
+			// 预置陈旧明细：任何无效/缺失 verdict 路径都必须清空，不能把旧数据留给 UI 展示。
+			af.stt.FinalVerdictItems = []agent.VerdictItem{{AC: "AC-1", Pass: true, Evidence: "stale evidence"}}
 			af.e.finishFinalVerdictStep(af.stt, step, 0)
 			if af.stt.FinalVerdictOverall == "pass" || af.stt.FinalVerdictDigest != "" {
 				t.Fatalf("无效/缺失终验绝不得 pass 或写 digest: overall=%q digest=%q", af.stt.FinalVerdictOverall, af.stt.FinalVerdictDigest)
@@ -807,6 +841,9 @@ func TestP58FinalVerdictOutcomeValidationMatrix(t *testing.T) {
 			}
 			if af.stt.Finished {
 				t.Fatal("无效终验不得自动 Finished")
+			}
+			if af.stt.FinalVerdictItems != nil {
+				t.Fatalf("无效/缺失终验必须清空逐条判定/证据，不得残留旧数据: %+v", af.stt.FinalVerdictItems)
 			}
 			p58AssertPackagesUnchanged(t, af.stt)
 			feeds := p58FeedMessages(t, af.e, af.runID, "自动终验结果无效")
@@ -1110,6 +1147,10 @@ func TestP58AutoFinalVerdictFailFullChain(t *testing.T) {
 	}
 	if rr.FinalVerdictOverall != "fail" || rr.FinalVerdictDigest != store.DigestBytes([]byte(raw)) {
 		t.Fatalf("合法 fail 必须记 Overall=fail 与权威 digest: overall=%q digest=%q", rr.FinalVerdictOverall, rr.FinalVerdictDigest)
+	}
+	wantFailItems := []agent.VerdictItem{{AC: "AC-1", Pass: false, Evidence: "AC-1 未满足：缺少必要实现"}}
+	if len(rr.FinalVerdictItems) != 1 || rr.FinalVerdictItems[0] != wantFailItems[0] {
+		t.Fatalf("合法 fail 必须保留失败条目及证据原文: %+v", rr.FinalVerdictItems)
 	}
 	for _, want := range []string{"自动终验未通过", "失败 AC", "AC-1"} {
 		if !strings.Contains(rr.FinalVerdictReason, want) || !strings.Contains(rr.Reason, want) {
