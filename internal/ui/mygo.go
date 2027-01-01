@@ -767,9 +767,11 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 	instanceSig := ui.NewSignal(initial.DefaultInstanceID)
 	workMergeSig := ui.NewSignal(initial.WorkMerge)
 	mainMergeSig := ui.NewSignal(initial.MainMerge)
-	// selectorRebuild 只由用户选择合并模式时递增：ant.SelectOf 在 OnChange 前把内部文案信号写成
-	// 用户选项；若后端拒绝，View 仍是旧值，仅把泛型信号写回旧值不会触发内部文案刷新，需强制按
-	// 真实 View 重建选择器卡（失败后显示旧值/Notice，成功仍按新 View 重绘；周期 tick 不递增）。
+	// selectorRebuild 只在用户修改选择器（合并模式/角色/模型/默认实例）或输入被真实 View 纠正时递增：
+	// ant.Select/SelectOf 在 OnChange 前把绑定信号/内部文案写成用户选项；若后端拒绝或回滚，View 仍是
+	// 真实旧值，仅把泛型信号写回旧值不一定刷新内部文案/输入框，需强制按真实 View 重建选择器卡
+	// （失败后显示旧值/Notice，成功仍按新 View 重绘）。周期 tick 不递增该信号；既有签名/周期刷新在
+	// 数据变化后仍可能重建卡片（MyGo 保留焦点，多键输入正常），此处不额外触发即时整卡重建。
 	selectorRebuild := ui.NewSignal(0)
 	promptSig := ui.NewSignal(initial.DraftInput)
 	filterSig := ui.NewSignal("all")
@@ -907,12 +909,27 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 												if actions.SelectRole != nil {
 													actions.SelectRole(roleSig.Peek())
 												}
+												// Select 在 OnChange 前已把 roleSig 写成用户选项；后端/控制器拒绝时 View 仍是旧值，
+												// 必须回同步并强制重建选择器卡，避免下拉持续显示被拒绝的角色。
+												if controller != nil {
+													roleSig.Set(controller.View().DefaultRole)
+													selectorRebuild.Update(func(n int) int { return n + 1 })
+												}
 											})).Style(style.Width(style.Fill))
 										})
 										consoleField("模型", 280, func() {
 											ant.TextInput(modelSig, ant.Placeholder("留空跟随 CLI 默认"), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
 												if actions.SelectModel != nil {
 													actions.SelectModel(modelSig.Peek())
+												}
+												// 输入框按键即发 set-model；成功后 View 与新值一致，不递增 selectorRebuild 做即时整卡
+												// 重建（既有签名/周期刷新仍可能重建，但保留焦点）。仅当真实 View 与输入信号不一致
+												//（后端拒绝/回滚/控制器清空模型等）才回同步并重建。
+												if controller != nil {
+													if real := controller.View().Model; real != modelSig.Peek() {
+														modelSig.Set(real)
+														selectorRebuild.Update(func(n int) int { return n + 1 })
+													}
 												}
 											})).Style(style.Width(style.Fill))
 										})
@@ -923,6 +940,16 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 												ant.OnChange(func() {
 													if actions.SelectDriver != nil {
 														actions.SelectDriver(instanceSig.Peek())
+													}
+													// SelectOf 内部文案先被写成所选实例；拒绝/部分失败回滚时按真实 View 回同步实例与模型
+													// 信号并重建选择器卡，避免残留未落地实例或与草稿矛盾的模型文本。
+													if controller != nil {
+														cv := controller.View()
+														instanceSig.Set(cv.DefaultInstanceID)
+														if modelSig.Peek() != cv.Model {
+															modelSig.Set(cv.Model)
+														}
+														selectorRebuild.Update(func(n int) int { return n + 1 })
 													}
 												})).Style(style.Width(style.Fill))
 										})

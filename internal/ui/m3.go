@@ -1539,6 +1539,7 @@ func (c *M3Controller) View() M3View {
 		WorkMerge:           m1v.Draft.WorkMerge,
 		MainMerge:           m1v.Draft.MainMerge,
 		RoleOptions:         append([]string(nil), m1v.RoleOptions...),
+		Model:               m1v.Draft.Model,
 		DefaultInstanceID:   m1v.Draft.DriverID,
 		CanEditSelectors:    !m1v.RoleSelectorsReadOnly,
 		DraftInput:          m1v.Draft.Input,
