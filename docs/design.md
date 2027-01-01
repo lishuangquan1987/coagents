@@ -1825,4 +1825,14 @@ runs/<run-id>/
 
 ---
 
+## 123. Round 111：深色控制台切片 C1——首次启动空工作区引导（LocalEngine 条件化文案、三步说明、顶部错误 banner、响应式）
+
+- **目标/结论**：按规格 §4.1，已识别后端（真实 LocalEngine / engine）且尚无工作区/会话时显示居中简洁引导卡，替代旧控制台长文首屏；打开工作区后自动进入既有控制台。未知/空后端与任何已有工作区/会话/群聊/卡片/排队/冻结/运行/详情/确认/角色草稿状态保留原控制台。纯 UI/测试/计划，未改 Engine/Backend/CLI/协议/权限/命令；Goal active；真窗/CUA/产品门未验。`m3.real-window`、`m1 real-*` 仍 BLOCKED。
+- **实现**：新 `internal/ui/console_onboarding.go` 179 行 9383B：`m3ConsoleOnboardingActive` 守卫（15 个枚举状态；Notice/StopBanner 允许）；`renderConsoleOnboarding` 居中卡（ScrollView→MinHeight Fill 居中→MaxWidth760/Padding24/surface/Radius14；H2 标题 + lead + 3 张 `Row Align(Stretch)` 等高步骤卡 + 分隔线 + 目录标签/复用 repoSig 的输入 + 选择文件夹（仅 callback 存在，走 applyPickedWorkspaceFolder）+ 打开工作区 Primary（仅 callback 存在）+ 提示 + 内嵌 Dynamic 错误 banner/local callout）；`renderConsoleOnboardingBanner`（raised + 色点 + 标题 + 原文 `BreakAll(true)`）；从 `mygo.go` 内联实现原样抽出的 `renderConsoleLocalBackendGuide`（文本/顺序/回调条件不变；命令加 `style.Font("monospace")` 满足 §136）。LocalEngine 空态 lead/02/03 desc 条件化并加「需 engine 后端」warning tag，engine 空态保持完整三步；不暗示当前窗口可配置角色/协同。`mygo.go` raw +187/-199（-w +16/-28）：`renderM3Root` topbar 下用 `ui.DynamicOn` 按守卫在 onboarding/console 两态切换（仅键变化重建；既有 Row 原样搬入，仅缩进变化）；preview test 新增 `COAGENTS_UI_PREVIEW_EMPTY_OUT`（+13/-4）。
+- **审核/验证**：reviewer-r111 全新只读首轮不通过（0C/2I/3M/4O）：I-1 LocalEngine 主文案与只读能力矛盾、I-2 验证日志早于最终测试字节、M-1 零动作主 CTA、M-2 640×560 错误不可见+长路径 Alert 溢出、M-3 注释过宽、O-1 等宽命令、O-2 措辞/对齐、O-3 缺 640×560 回归、O-4 既有顶栏标签；逐条修复后 **delta 通过 0C/0I**（I-1/I-2/M-1/M-2 关闭；M-3/O-1/O-2/O-3 合理；delta 复跑 TestConsoleOnboarding 9 PASS、TestConsole 20 PASS+1 SKIP、gofmt/build/vet/diffcheck exit0；TEMP 探针 640×560 错误条全在窗、140–142/669 runes Notice 无横向溢出、等宽长命令 640/1024/1280/1584 行数 4/2/1/1、640×560 失败后滚动重试成功）。最终 `round111-validation.log` 7112B/`9D44E75A017C18D0`（gofmt/build/vet/diffcheck exit0；含 4 个 Go 源/测试文件字节+完整 SHA256+mtime；TestConsole 20 PASS+SKIP；UI ok 37.003s；cmd ok 1.187s；wall 69.7s）；`round111-preview.log` 1500B/`0AF44803482633BF`；空态 PNG 91550B/`CA2CA70D71FEE4F5`、已打开 local 156174B/`5E1CD2C85E456B71`、engine 142484B/`F73FD61C62F83E36`（与 Round110 逐字节一致）；Tester 非产品门。
+- **残余**：C 其余未做（规则抽屉、角色编辑抽屉/模态、360px 详情抽屉与 Esc、消息气泡/空对话、壳层导航、实例独立面板/扫描/手动添加、M1 换壳、终验数据面、全站空错加载态、动效/键盘/响应式全面验证）；反向切换与空态真实剪贴板未自动化；空态不展示 CLI 扫描/角色目录等非工作区信息（打开后恢复）；640×560 无错误时主按钮首屏可见、错误后需滚动重试（错误条首屏可见）；上游 `ant.Alert`（mygo-antdesign v2.0.2）对无空格长路径不收缩问题用应用内自绘 banner 规避（未改库；本会话 `gh` 未登录，未提 issue，最小复现见计划）；顶栏标签贴顶、copy Small 命中高度与 B1/B2 既有残余保持；R98–110 证据冻结未改；外部 AGENTS.md 未纳入；Goal active 未 complete。
+- **统计**：tracked 2 文件 raw +200/-203（语义 +29/-32）；新 2 Go 文件 709 行 33863B（onboarding.go 179/9383B、onboarding_test.go 530/24480B）；计划 43 行 12388B；docs 4 files；本轮提交范围 9 文件（不含 AGENTS.md）。证据目录 `round111-dark-console-c1` 最终 11 文件总字节/哈希见 summary/obs 终稿。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*

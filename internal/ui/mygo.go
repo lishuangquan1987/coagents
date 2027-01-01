@@ -783,229 +783,217 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(consoleBgCanvas), style.Gap(0)).Children(func() {
 		renderConsoleTopbar(snapshot)
-		// 内容区 Row 只负责把左侧工作区栏与右侧聊天区并排；右列内部仍是“顶部/中部 Grow(1) ScrollView +
-		// 固定底部输入面板”，保持 footer 贴底关系；顶栏在内容 Row 之外，不参与内部滚动。
-		ui.Row().Style(style.Padding(12), style.Gap(12), style.Width(style.Fill), style.Grow(1)).Children(func() {
-			renderM3WorkspaceSidebar(actions, repoSig, snapshot)
-			// 右侧聊天区保持原有“顶部/中部一个 Grow(1) ScrollView + 固定底部输入面板”的结构；
-			// 外层 Row 只负责把左侧工作区栏与右侧聊天区并排，不改变 footer 的贴底关系。
-			ui.Column().Style(style.Grow(1), style.Height(style.Fill), style.Gap(8)).Children(func() {
-				// 顶部区 + 中部内容放进一个 Grow(1) 的 ScrollView：卡片/确认区/审阅详情/消息增长时只滚动该区域，
-				// 流末“发送消息”输入面板留在 ScrollView 外固定贴底。若把 Overflow 放到根 Column（整页滚动），Grow(1)
-				// 会失效、默认/短页 footer 上移；若只滚中部 Row，真实 E2E7 的 header+角色团队占满高度后中部位高被压成 0。
-				// 因此滚动区域 = 顶部到中部内容，footer 独立贴底；TestM3RootDefaultFooterStaysPinnedAtBottom /
-				// TestM3RootMergeConfirmReachableInRealWindowSize 固化两种状态。
-				ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.Gap(8)).Children(func() {
-					ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
-						ant.Title("M3 群聊工作台", ant.H3)
-						ant.Tag("M3", ant.TagPrimary())
-						ui.Dynamic(func() {
-							v := snapshot()
-							if v.Frozen {
-								ant.Tag("规则已冻结", ant.TagPrimary())
-							} else {
-								ant.Tag("规则未冻结 · 可编辑", ant.TagSuccess())
-							}
-						})
-					})
-					// 本地只读后端全局引导：仅真实 LocalEngine 显示，位于右侧滚动区顶部（header 后、当前工作区/
-					// Notice 前）；只读说明 + engine 启动命令 + 可选复制按钮，不自动切换/不 relaunch/不改默认后端。
-					ui.Dynamic(func() {
-						v := snapshot()
-						if v.BackendKind != "local" {
-							return
-						}
-						cmd := m3EngineLaunchCommand(v)
-						// 本地只读引导改为紧凑 callout（无卡片标题栏，节省首屏高度）；标题/说明/精确命令/
-						// 复制按钮与顺序语义保持，不自动切换后端、不改投影。
-						ui.Column().Style(
-							style.Width(style.Fill), style.Gap(4), style.PaddingX(12), style.PaddingY(8),
-							style.Background(consoleBgRaised), style.Radius(10), style.BorderWidth(1), style.BorderColor(consoleBorder),
-						).Children(func() {
-							ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
-								ui.Box().Style(style.Width(7), style.Height(7), style.Radius(4), style.Background(consoleWarning)).Children(func() {})
-								ant.Paragraph(m3LocalBackendTitle, ant.TextStrong()).Style(style.FontSize(13), style.TextColor(consoleWarning))
-							})
-							ant.Paragraph(m3LocalBackendCapability, ant.TextSecondary()).Style(style.FontSize(12))
-							ant.Paragraph(m3LocalBackendHowTo, ant.TextSecondary()).Style(style.FontSize(12))
-							if cmd != "" {
-								ant.Paragraph("engine 后端启动命令：", ant.TextSecondary()).Style(style.FontSize(12))
-								ant.Paragraph(cmd, ant.TextStrong())
-							}
-							if actions.CopyEngineLaunch != nil {
-								ant.Button(m3LocalBackendCopyLabel, ant.Size(ant.Small), ant.OnClick(func() {
-									if actions.CopyEngineLaunch != nil {
-										actions.CopyEngineLaunch()
-									}
-								}))
-							}
-						})
-					})
-					// 右侧聊天顶部只显示当前活动工作区；工作区打开与全部会话的展示/新建/切换都在左侧栏，
-					// 会话切换仍只做本地导航，不发业务命令。
-					ui.Dynamic(func() {
-						v := snapshot()
-						if v.Workspace == "" {
-							return
-						}
-						ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
-							ant.Paragraph("当前工作区："+m3WorkspaceName(v.Workspace), ant.TextStrong())
-							ant.Paragraph(v.Workspace, ant.TextSecondary())
-						})
-					})
-					// 阶段条：只读真实字段派生（无终验投影时如实显示未提供），位于标题/工作区之后、
-					// 规则与卡片之前，不改变下方既有滚动与固定 footer 结构。
-					renderConsoleStageStrip(snapshot)
-					ui.Dynamic(func() {
-						v := snapshot()
-						if v.StopBanner != "" {
-							ant.Alert("停止未证实警告", ant.AlertType(ant.StatusWarning), ant.AlertDescription(v.StopBanner))
-						}
-						if v.Notice != "" {
-							ant.Alert("提示", ant.AlertType(ant.StatusInfo), ant.AlertDescription(v.Notice))
-						}
-					})
-
-					// 会话规则选择器：未冻结可编辑并提交命令，冻结后只读。
-					ui.DynamicOn(func() string {
-						v := snapshot()
-						return m3SessionSelectorSignature(v)
-					}, func(string) {
-						v := snapshot()
-						if roleSig.Peek() != v.DefaultRole {
-							roleSig.Set(v.DefaultRole)
-						}
-						if modelSig.Peek() != v.Model {
-							modelSig.Set(v.Model)
-						}
-						if instanceSig.Peek() != v.DefaultInstanceID {
-							instanceSig.Set(v.DefaultInstanceID)
-						}
-						if workMergeSig.Peek() != v.WorkMerge {
-							workMergeSig.Set(v.WorkMerge)
-						}
-						roleOpts := append([]string(nil), v.RoleOptions...)
-						if len(roleOpts) == 0 {
-							roleOpts = []string{v.DefaultRole}
-						}
-						consoleCard("会话规则与选择器", func() {
-							ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-								ui.Row().Style(style.Width(style.Fill), style.Gap(16), style.Wrap(true)).Children(func() {
-									consoleField("默认角色", 160, func() {
-										ant.Select(roleSig, roleOpts, ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
-											if actions.SelectRole != nil {
-												actions.SelectRole(roleSig.Peek())
-											}
-										})).Style(style.Width(style.Fill))
-									})
-									consoleField("模型", 280, func() {
-										ant.TextInput(modelSig, ant.Placeholder("留空跟随 CLI 默认"), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
-											if actions.SelectModel != nil {
-												actions.SelectModel(modelSig.Peek())
-											}
-										})).Style(style.Width(style.Fill))
-									})
-									consoleField("默认 agent（实例）", 280, func() {
-										ant.SelectOf(instanceSig, m3DefaultAgentInstanceOptions(v.DiscoveryInstances, v.DefaultInstanceID),
-											ant.Placeholder(m3DefaultAgentFollowLabel),
-											ant.Disabled(!v.CanEditSelectors || v.ActiveSessionID == "" || !m3DefaultAgentHasAvailable(v.DiscoveryInstances)),
-											ant.OnChange(func() {
-												if actions.SelectDriver != nil {
-													actions.SelectDriver(instanceSig.Peek())
-												}
-											})).Style(style.Width(style.Fill))
-									})
-								})
-								if !v.CanEditSelectors {
-									ant.Paragraph("只读；仅本会话默认角色首成员，不改模板/旧会话。", ant.TextSecondary())
-								} else if v.ActiveSessionID == "" {
-									ant.Paragraph("尚未打开工作区/活动草稿，默认 agent 暂不可选；请先打开工作区。", ant.TextSecondary())
-								} else if !m3DefaultAgentHasAvailable(v.DiscoveryInstances) {
-									ant.Paragraph(m3DefaultAgentUnavailableText(v.DiscoveryInstances), ant.TextWarning())
-								} else if msg := m3DefaultAgentCurrentUnavailableText(v.DiscoveryInstances, v.DefaultInstanceID); msg != "" {
-									ant.Paragraph(msg, ant.TextWarning())
-								} else {
-									ant.Paragraph("仅本会话默认角色首成员；不改模板/旧会话。", ant.TextSecondary())
-								}
-								if v.WorkMerge != "" {
-									consoleField("合并模式", 260, func() {
-										ant.SelectOf(workMergeSig, m3WorkMergeItems(v.WorkMerge), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
-											if actions.SelectWorkMerge != nil {
-												actions.SelectWorkMerge(workMergeSig.Peek())
-											}
-										})).Style(style.Width(style.Fill))
-									})
-									ant.Paragraph(m3WorkMergeManualHelp, ant.TextSecondary())
-									ant.Paragraph(m3WorkMergeAutoHelp, ant.TextSecondary())
-									if !v.CanEditSelectors {
-										ant.Paragraph(m3WorkMergeFrozenHelp, ant.TextSecondary())
-									} else {
-										ant.Paragraph(m3WorkMergeScopeHelp, ant.TextSecondary())
-									}
-								}
-							})
-						})
-					})
-
-					// 中部：窄窗整页 page 模式时群聊让位给整页详情；宽窗为群聊 + 右侧 drawer。
-					ui.DynamicOn(func() string {
-						v := snapshot()
-						return fmt.Sprintf("%s|%t", v.DetailPresentation, v.DetailOpen)
-					}, func(string) {
-						ui.Row().Style(style.Gap(12), style.Grow(1)).Children(func() {
-							// 群聊/卡片区用 DynamicOn 跟随聊天签名：周期 rev 刷新只更新 ticker 其它区域，
-							// 未变的聊天/待确认合并卡不重建 ant.Button/ant.Select 等内部交互信号；
-							// 否则按压跨 tick 的重建会被丢掉（真实窗口“确认合并（需确认）”点不动），
-							// 卡片按钮/选择器也会出现与角色团队相同的悬停闪烁与状态重置。
-							ui.DynamicOn(func() string { return fmt.Sprintf("%d|%s", tabSig.Get(), m3ChatPanelSignature(snapshot())) }, func(string) {
-								v := snapshot()
-								if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
-									return
-								}
-								renderM3ChatPanel(v, actions, cardSigs, tabSig, tabSig.Get())
-							})
+		// 首次启动且尚无任何工作区/会话时显示居中引导（规格 §4.1 空态）；打开工作区后自动进入既有控制台。
+		// DynamicOn 只在“引导/控制台”两态之间切换时重建：两态内部各自的 Dynamic 签名/信号生命周期不变，
+		// 已打开工作区的常规刷新不会重建成整棵控制台。
+		ui.DynamicOn(func() string {
+			if m3ConsoleOnboardingActive(snapshot()) {
+				return "onboarding"
+			}
+			return "console"
+		}, func(key string) {
+			if key == "onboarding" {
+				renderConsoleOnboarding(repoSig, actions, snapshot)
+				return
+			}
+			// 内容区 Row 只负责把左侧工作区栏与右侧聊天区并排；右列内部仍是“顶部/中部 Grow(1) ScrollView +
+			// 固定底部输入面板”，保持 footer 贴底关系；顶栏在内容 Row 之外，不参与内部滚动。
+			ui.Row().Style(style.Padding(12), style.Gap(12), style.Width(style.Fill), style.Grow(1)).Children(func() {
+				renderM3WorkspaceSidebar(actions, repoSig, snapshot)
+				// 右侧聊天区保持原有“顶部/中部一个 Grow(1) ScrollView + 固定底部输入面板”的结构；
+				// 外层 Row 只负责把左侧工作区栏与右侧聊天区并排，不改变 footer 的贴底关系。
+				ui.Column().Style(style.Grow(1), style.Height(style.Fill), style.Gap(8)).Children(func() {
+					// 顶部区 + 中部内容放进一个 Grow(1) 的 ScrollView：卡片/确认区/审阅详情/消息增长时只滚动该区域，
+					// 流末“发送消息”输入面板留在 ScrollView 外固定贴底。若把 Overflow 放到根 Column（整页滚动），Grow(1)
+					// 会失效、默认/短页 footer 上移；若只滚中部 Row，真实 E2E7 的 header+角色团队占满高度后中部位高被压成 0。
+					// 因此滚动区域 = 顶部到中部内容，footer 独立贴底；TestM3RootDefaultFooterStaysPinnedAtBottom /
+					// TestM3RootMergeConfirmReachableInRealWindowSize 固化两种状态。
+					ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.Gap(8)).Children(func() {
+						ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+							ant.Title("M3 群聊工作台", ant.H3)
+							ant.Tag("M3", ant.TagPrimary())
 							ui.Dynamic(func() {
 								v := snapshot()
-								if !v.DetailOpen {
-									return
-								}
-								if v.DetailPresentation == DetailPresentationPage {
-									ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8)).Children(func() {
-										renderM3DetailPanel(snapshot(), filterSig, actions)
-									})
+								if v.Frozen {
+									ant.Tag("规则已冻结", ant.TagPrimary())
 								} else {
-									ui.Column().Style(style.Width(380), style.Gap(8)).Children(func() {
-										renderM3DetailPanel(snapshot(), filterSig, actions)
-									})
+									ant.Tag("规则未冻结 · 可编辑", ant.TagSuccess())
 								}
 							})
 						})
+						// 本地只读后端全局引导：仅真实 LocalEngine 显示，位于右侧滚动区顶部（header 后、当前工作区/
+						// Notice 前）；只读说明 + engine 启动命令 + 可选复制按钮，不自动切换/不 relaunch/不改默认后端。
+						// 引导渲染与首次启动空态共用 renderConsoleLocalBackendGuide，文本/顺序/回调只一处维护。
+						ui.Dynamic(func() {
+							v := snapshot()
+							renderConsoleLocalBackendGuide(v, actions)
+						})
+						// 右侧聊天顶部只显示当前活动工作区；工作区打开与全部会话的展示/新建/切换都在左侧栏，
+						// 会话切换仍只做本地导航，不发业务命令。
+						ui.Dynamic(func() {
+							v := snapshot()
+							if v.Workspace == "" {
+								return
+							}
+							ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Wrap(true)).Children(func() {
+								ant.Paragraph("当前工作区："+m3WorkspaceName(v.Workspace), ant.TextStrong())
+								ant.Paragraph(v.Workspace, ant.TextSecondary())
+							})
+						})
+						// 阶段条：只读真实字段派生（无终验投影时如实显示未提供），位于标题/工作区之后、
+						// 规则与卡片之前，不改变下方既有滚动与固定 footer 结构。
+						renderConsoleStageStrip(snapshot)
+						ui.Dynamic(func() {
+							v := snapshot()
+							if v.StopBanner != "" {
+								ant.Alert("停止未证实警告", ant.AlertType(ant.StatusWarning), ant.AlertDescription(v.StopBanner))
+							}
+							if v.Notice != "" {
+								ant.Alert("提示", ant.AlertType(ant.StatusInfo), ant.AlertDescription(v.Notice))
+							}
+						})
+
+						// 会话规则选择器：未冻结可编辑并提交命令，冻结后只读。
+						ui.DynamicOn(func() string {
+							v := snapshot()
+							return m3SessionSelectorSignature(v)
+						}, func(string) {
+							v := snapshot()
+							if roleSig.Peek() != v.DefaultRole {
+								roleSig.Set(v.DefaultRole)
+							}
+							if modelSig.Peek() != v.Model {
+								modelSig.Set(v.Model)
+							}
+							if instanceSig.Peek() != v.DefaultInstanceID {
+								instanceSig.Set(v.DefaultInstanceID)
+							}
+							if workMergeSig.Peek() != v.WorkMerge {
+								workMergeSig.Set(v.WorkMerge)
+							}
+							roleOpts := append([]string(nil), v.RoleOptions...)
+							if len(roleOpts) == 0 {
+								roleOpts = []string{v.DefaultRole}
+							}
+							consoleCard("会话规则与选择器", func() {
+								ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+									ui.Row().Style(style.Width(style.Fill), style.Gap(16), style.Wrap(true)).Children(func() {
+										consoleField("默认角色", 160, func() {
+											ant.Select(roleSig, roleOpts, ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+												if actions.SelectRole != nil {
+													actions.SelectRole(roleSig.Peek())
+												}
+											})).Style(style.Width(style.Fill))
+										})
+										consoleField("模型", 280, func() {
+											ant.TextInput(modelSig, ant.Placeholder("留空跟随 CLI 默认"), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+												if actions.SelectModel != nil {
+													actions.SelectModel(modelSig.Peek())
+												}
+											})).Style(style.Width(style.Fill))
+										})
+										consoleField("默认 agent（实例）", 280, func() {
+											ant.SelectOf(instanceSig, m3DefaultAgentInstanceOptions(v.DiscoveryInstances, v.DefaultInstanceID),
+												ant.Placeholder(m3DefaultAgentFollowLabel),
+												ant.Disabled(!v.CanEditSelectors || v.ActiveSessionID == "" || !m3DefaultAgentHasAvailable(v.DiscoveryInstances)),
+												ant.OnChange(func() {
+													if actions.SelectDriver != nil {
+														actions.SelectDriver(instanceSig.Peek())
+													}
+												})).Style(style.Width(style.Fill))
+										})
+									})
+									if !v.CanEditSelectors {
+										ant.Paragraph("只读；仅本会话默认角色首成员，不改模板/旧会话。", ant.TextSecondary())
+									} else if v.ActiveSessionID == "" {
+										ant.Paragraph("尚未打开工作区/活动草稿，默认 agent 暂不可选；请先打开工作区。", ant.TextSecondary())
+									} else if !m3DefaultAgentHasAvailable(v.DiscoveryInstances) {
+										ant.Paragraph(m3DefaultAgentUnavailableText(v.DiscoveryInstances), ant.TextWarning())
+									} else if msg := m3DefaultAgentCurrentUnavailableText(v.DiscoveryInstances, v.DefaultInstanceID); msg != "" {
+										ant.Paragraph(msg, ant.TextWarning())
+									} else {
+										ant.Paragraph("仅本会话默认角色首成员；不改模板/旧会话。", ant.TextSecondary())
+									}
+									if v.WorkMerge != "" {
+										consoleField("合并模式", 260, func() {
+											ant.SelectOf(workMergeSig, m3WorkMergeItems(v.WorkMerge), ant.Disabled(!v.CanEditSelectors), ant.OnChange(func() {
+												if actions.SelectWorkMerge != nil {
+													actions.SelectWorkMerge(workMergeSig.Peek())
+												}
+											})).Style(style.Width(style.Fill))
+										})
+										ant.Paragraph(m3WorkMergeManualHelp, ant.TextSecondary())
+										ant.Paragraph(m3WorkMergeAutoHelp, ant.TextSecondary())
+										if !v.CanEditSelectors {
+											ant.Paragraph(m3WorkMergeFrozenHelp, ant.TextSecondary())
+										} else {
+											ant.Paragraph(m3WorkMergeScopeHelp, ant.TextSecondary())
+										}
+									}
+								})
+							})
+						})
+
+						// 中部：窄窗整页 page 模式时群聊让位给整页详情；宽窗为群聊 + 右侧 drawer。
+						ui.DynamicOn(func() string {
+							v := snapshot()
+							return fmt.Sprintf("%s|%t", v.DetailPresentation, v.DetailOpen)
+						}, func(string) {
+							ui.Row().Style(style.Gap(12), style.Grow(1)).Children(func() {
+								// 群聊/卡片区用 DynamicOn 跟随聊天签名：周期 rev 刷新只更新 ticker 其它区域，
+								// 未变的聊天/待确认合并卡不重建 ant.Button/ant.Select 等内部交互信号；
+								// 否则按压跨 tick 的重建会被丢掉（真实窗口“确认合并（需确认）”点不动），
+								// 卡片按钮/选择器也会出现与角色团队相同的悬停闪烁与状态重置。
+								ui.DynamicOn(func() string { return fmt.Sprintf("%d|%s", tabSig.Get(), m3ChatPanelSignature(snapshot())) }, func(string) {
+									v := snapshot()
+									if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
+										return
+									}
+									renderM3ChatPanel(v, actions, cardSigs, tabSig, tabSig.Get())
+								})
+								ui.Dynamic(func() {
+									v := snapshot()
+									if !v.DetailOpen {
+										return
+									}
+									if v.DetailPresentation == DetailPresentationPage {
+										ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8)).Children(func() {
+											renderM3DetailPanel(snapshot(), filterSig, actions)
+										})
+									} else {
+										ui.Column().Style(style.Width(380), style.Gap(8)).Children(func() {
+											renderM3DetailPanel(snapshot(), filterSig, actions)
+										})
+									}
+								})
+							})
+						})
+
+						// 角色团队配置卡：展示每角色真实成员/来源/可用实例；仅 MembersEditable=true 的 engine 后端显示
+						// 编辑/恢复入口。编辑为 controller 本地草稿，保存只组 set-role-members 局部命令，不改冻结会话。
+						// 放在群聊/卡片区之后而非规则选择器之后：完整角色团队（3 个模板 + 新建入口 + 每行编辑/恢复）
+						// 会在 1584×1067 首屏把待确认合并的“确认合并（需确认）”推到固定 footer 下，破坏既有首击可达；
+						// 与“本机 Agent CLI”总览同理，配置类长内容让位于当前会话/卡片，滚动区仍可随时滚到。
+						// 用 DynamicOn 只跟随角色团队签名：周期 rev 刷新群聊/进度时不重建本区 ant.Select，
+						// 否则其内部 hover/focus/open 信号会被重置，悬停边框闪烁且下拉刚打开就收起。
+						ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
+							v := snapshot()
+							renderM3RoleTeams(v, actions, roleSigs)
+						})
+
+						// 本机 Agent CLI 全局只读总览：复用发现投影，展示全部实例（含不可用）与真实扫描状态；
+						// 无按钮、无新命令。放在群聊/卡片区之后、固定 footer 之前的右侧滚动区：若放在规则/角色团队前，
+						// 空态卡也会把首屏合并确认入口挤出可视区；放到末段既不改变既有卡片首击，也可随时滚到查看。
+						ui.Dynamic(func() {
+							v := snapshot()
+							renderM3CLIInventory(v)
+						})
+
 					})
 
-					// 角色团队配置卡：展示每角色真实成员/来源/可用实例；仅 MembersEditable=true 的 engine 后端显示
-					// 编辑/恢复入口。编辑为 controller 本地草稿，保存只组 set-role-members 局部命令，不改冻结会话。
-					// 放在群聊/卡片区之后而非规则选择器之后：完整角色团队（3 个模板 + 新建入口 + 每行编辑/恢复）
-					// 会在 1584×1067 首屏把待确认合并的“确认合并（需确认）”推到固定 footer 下，破坏既有首击可达；
-					// 与“本机 Agent CLI”总览同理，配置类长内容让位于当前会话/卡片，滚动区仍可随时滚到。
-					// 用 DynamicOn 只跟随角色团队签名：周期 rev 刷新群聊/进度时不重建本区 ant.Select，
-					// 否则其内部 hover/focus/open 信号会被重置，悬停边框闪烁且下拉刚打开就收起。
-					ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
-						v := snapshot()
-						renderM3RoleTeams(v, actions, roleSigs)
-					})
-
-					// 本机 Agent CLI 全局只读总览：复用发现投影，展示全部实例（含不可用）与真实扫描状态；
-					// 无按钮、无新命令。放在群聊/卡片区之后、固定 footer 之前的右侧滚动区：若放在规则/角色团队前，
-					// 空态卡也会把首屏合并确认入口挤出可视区；放到末段既不改变既有卡片首击，也可随时滚到查看。
-					ui.Dynamic(func() {
-						v := snapshot()
-						renderM3CLIInventory(v)
-					})
-
+					// 底部输入坞：只有提交成功才清空输入框，失败保留草稿；布局与信号复用见 renderConsoleComposer。
+					renderConsoleComposer(initial, snapshot, actions, promptSig)
 				})
-
-				// 底部输入坞：只有提交成功才清空输入框，失败保留草稿；布局与信号复用见 renderConsoleComposer。
-				renderConsoleComposer(initial, snapshot, actions, promptSig)
 			})
 		})
 	})
