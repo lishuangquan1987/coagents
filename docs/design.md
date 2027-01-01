@@ -1792,4 +1792,17 @@ runs/<run-id>/
 
 ---
 
+## 120. Round 108：UI 重做切片 A——深色智能体任务控制台（主题/壳层/侧栏/紧凑面板/规则字段/输入坞；UI 层只读，Engine/协议未改；Tester 双预览，未真窗）
+
+- **目标/结论**：用户反馈当前 UI“极其凑合，要专业成熟的操作界面”；选定“深色任务控制台”并批准 `docs/superpowers/specs/2027-01-01-dark-agent-operations-console-design.md`（先于本轮提交 `e69238b`）。本轮落地切片 A：深色令牌、48px 顶栏、280px 深色侧栏、统一紧凑卡片、规则字段标签在上布局、输入坞收敛；**切片 B（页面签/阶段条/规则抽屉/角色卡/实例表/详情抽屉/空错加载态）与 C（视觉回归/宽度适配/真窗验收）未实现并登记残余**。Goal active；m3.real-window 与 m1 real-* 仍 BLOCKED。
+- **主题/壳层**：`internal/ui/console_theme.go` 71 行 3206B：15 深色令牌、`consoleAntToken()`（Dark + #4C8DFF 主色 + Compact 密度，字号 13/圆角 8/间距 3，字段级语义色）、`applyConsoleTheme()` 接入 `mygo.go` 4 个窗口内容入口（替换 `ant.Apply(ant.Light())`）、`consoleCard` 紧凑 Small 面板、`consoleField` 12px secondary 标签在上 + 控件填满；`console_shell.go` 41 行 1377B：48px 只读顶栏（品牌/副标题/工作区短名/后端 engine|local|后端未识别/运行中|空闲），`ui.Dynamic` 重建无输入控件。`renderM3Root` 根 Column(画布底色) → 顶栏 + Grow(1) 内容 Row；右列保留内部 Grow(1) ScrollView + 固定 footer；侧栏 Width280/深色底/圆角/细边，工作区分组改扁平 surface 面板（不嵌套 Card）；M1 根追加画布底色（仅深色化，未换壳，残余）。
+- **主面板/输入坞**：M3 标题 H3；会话规则与选择器三字段标签在上（160/280/280 宽）消除单字竖排；合并模式 260 宽字段与全部帮助文本保留；所有 M3 面板换 `consoleCard`；角色团队说明与 LocalEngine 只读说明缩短、删除逐行重复长段（保留 exact 子串 `当前后端只读（LocalEngine）` 与全部成员/按钮/事实）；CLI 总览文案不变；发送坞 Small 卡、TextArea 2 行；运行态动态提示行仅在 `v.Layout.InputPlaceholder != initial.Layout.InputPlaceholder` 时显示（空闲不重复、结束后隐藏，不重建 TextArea/信号）；空闲无 run 显示一行短原因 `当前没有正在运行的任务`，真实禁用原因原文保留；`m3FooterActionsSignature`/按钮回调/`DynamicOn` 信号复用未改。未改 Engine/Backend/CLI/协议/权限/命令与旧测试断言。
+- **测试/预览**：新 3 测试 276 行 11076B（console_theme_test 15 令牌字面 RGB+字段+compact；console_shell_test 顶栏 engine/未知后端、侧栏点击回调、规则标签单行同 Y、运行态提示 idle→running→idle（提交被拒/草稿保留/拒绝原因/结束隐藏）；console_preview_test 仅 env 出图：真实 LocalEngine+OpenWorkspace+defaultM3Actions 默认首屏，及 engine 形态投影（BackendKind=engine/RoleCatalogEditable/WorkMerge=manual/5 实例）+defaultM3Actions）。预览两图 1584×1067：local 148760B/`2D6D27FE55E0732A`、engine 142540B/`9674ED74D31A08AF`；Tester 渲染、非真窗产品门；local 哈希随 t.TempDir 随机路径微变。
+- **验证/证据**：`round108-dark-console-slice-a/round108-validation.log` 1740B/`45AC9C220F5706E9`：gofmt -l 无输出、build/vet/diffcheck exit0、UI 全包 ok21.267s、TestConsole 5 测 PASS+预览 SKIP、cmd ok1.105s，wall42s；`round108-preview.log` 1096B/`E8F275C07D031F67`。未跑真窗/CUA/真实模型/产品门/-race/engine 全包。
+- **审核链**：reviewer-r108 全新无上下文只读。**task-253 首轮不通过（0C/2I/10M）**：I-1 运行态提示被删/TextArea 仍 initial（提交被拒矛盾）；I-2 预览用生产不可达 BackendKind="" 合成态且计划“首屏无长说明”无依据。修正：条件动态提示行 + 运行态回归测试；真实 LocalEngine 默认首屏 + engine 夹具双图（删旧合成图/log、改计划声明）；未知后端标签、secondary AA、字面 RGB 断言、侧栏点击回调测试、标题 H3、空闲短原因、计划字面修正。**task-254 delta 通过（0C/0I）**：I-1/I-2 关闭、无新 C/I，独立实跑 UI 24.628s/TestConsole0.390s/cmd0.456s、build/vet/gofmt/diffcheck exit0、预览核对一致；delta 后仅无行为变化死赋值清理并重录最终验证。
+- **残余/边界**：壳层导航（顶栏实例/设置、侧栏角色/实例/设置）未落地；M3 页面签/阶段条/规则抽屉/角色卡/实例表/详情抽屉/空错加载态未做；顶栏整栏 `ui.Dynamic` 随 400ms 重建（当前无控件安全，B/C 加按钮须静态/DynamicOn）；M1 仅深色化；输入坞约 155px（规格目标 104–120）与 TextArea 2 行约 40.9px（规格 ≥72）留 B/C composer 重排；卡片 Small 标题 13px（规格 15–16）留 C；TextArea 自身 placeholder 仍上游 ant 默认低对比（约 2.32:1），运行态动态提示行可读；字段标签未关联输入可访问名；弹层暗色未视觉验证；`consoleBgOverlay/consoleBorderStrong/consoleTextMuted` 预留未消费；真窗/CUA/产品门未验。
+- **统计**：tracked 5 生产 UI raw +326/-310（语义 +75/-59）；新 2 生产 112 行 4583B；新 3 测试 276 行 11076B；计划 154 行 14118B；docs 4；本轮提交范围 15 文件（不含外部 AGENTS.md）；spec commit e69238b 一并推送。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*

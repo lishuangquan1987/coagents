@@ -77,8 +77,11 @@ func m3BuildWorkspaceGroups(workspaces []string, sessions []SessionView, activeD
 // 可滚动地展示工作区分组与各自会话/新建会话入口。业务操作只经 M3Actions 回调到 Controller，
 // 不在此直接改投影或发送 Engine 命令；选择后的路径仍由既有 OpenWorkspace 校验后才会打开。
 func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], snapshot func() M3View) {
-	ui.Column().Style(style.Width(260), style.Height(style.Fill), style.Gap(8)).Children(func() {
-		ant.Title("工作区", ant.H3)
+	ui.Column().Style(
+		style.Width(280), style.Height(style.Fill), style.Gap(10), style.Padding(12),
+		style.Background(consoleBgSidebar), style.Radius(10), style.BorderWidth(1), style.BorderColor(consoleBorder),
+	).Children(func() {
+		ant.Title("工作区", ant.H4)
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.TextInput(repoSig, ant.Placeholder("Git 工作区目录"))
 			ui.Row().Style(style.Gap(6), style.Wrap(true)).Children(func() {
@@ -95,7 +98,7 @@ func renderM3WorkspaceSidebar(actions M3Actions, repoSig *ui.Signal[string], sna
 				}))
 			})
 		})
-		ant.Paragraph("打开工作区后自动创建未启动会话；点击工作区下的“新建会话”可在该工作区再开一个。", ant.TextSecondary())
+		ant.Paragraph("打开工作区后自动创建草稿；可在其下新建更多会话。", ant.TextSecondary())
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
 			ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
 				ui.DynamicOn(func() string { return m3WorkspaceSidebarKey(snapshot()) }, func(string) {
@@ -146,39 +149,43 @@ func m3WorkspaceSidebarKey(v M3View) string {
 // 该工作区的“新建会话”入口。点击会话只本地切换；点击新建只把该工作区目录交给后端。
 func renderM3WorkspaceGroup(activeSessionID string, group WorkspaceGroupView, actions M3Actions) {
 	g := group
-	ant.Card(g.Name, func() {
-		ui.Column().Style(style.Width(style.Fill), style.Gap(4)).Children(func() {
-			if g.Path != "" {
-				ant.Paragraph(g.Path, ant.TextSecondary())
-			} else {
-				ant.Paragraph("投影中没有会话目录；不提供新建入口。", ant.TextSecondary())
-			}
+	ui.Column().Style(
+		style.Width(style.Fill), style.Gap(6), style.Padding(10),
+		style.Background(consoleBgSurface), style.Radius(8), style.BorderWidth(1), style.BorderColor(consoleBorder),
+	).Children(func() {
+		ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Paragraph(g.Name, ant.TextStrong())
 			if g.Active {
 				ant.Tag("当前工作区", ant.TagPrimary())
 			}
-			if len(g.Sessions) == 0 {
-				ant.Paragraph("暂无会话", ant.TextSecondary())
-			}
-			for _, s := range g.Sessions {
-				sess := s
-				click := ant.OnClick(func() {
-					if actions.SelectSession != nil {
-						actions.SelectSession(sess.ID)
-					}
-				})
-				if sess.ID == activeSessionID {
-					ant.Button(m3SessionLabel(sess), ant.Primary(), click)
-				} else {
-					ant.Button(m3SessionLabel(sess), click)
-				}
-			}
-			if g.Path != "" {
-				ant.Button("新建会话", ant.OnClick(func() {
-					if actions.NewSessionInWorkspace != nil {
-						actions.NewSessionInWorkspace(g.Path)
-					}
-				}))
-			}
 		})
+		if g.Path != "" {
+			ant.Paragraph(g.Path, ant.TextSecondary()).Style(style.FontSize(12), style.TextColor(consoleTextSecondary))
+		} else {
+			ant.Paragraph("投影中没有会话目录；不提供新建入口。", ant.TextSecondary())
+		}
+		if len(g.Sessions) == 0 {
+			ant.Paragraph("暂无会话", ant.TextSecondary())
+		}
+		for _, s := range g.Sessions {
+			sess := s
+			click := ant.OnClick(func() {
+				if actions.SelectSession != nil {
+					actions.SelectSession(sess.ID)
+				}
+			})
+			if sess.ID == activeSessionID {
+				ant.Button(m3SessionLabel(sess), ant.Primary(), click)
+			} else {
+				ant.Button(m3SessionLabel(sess), click)
+			}
+		}
+		if g.Path != "" {
+			ant.Button("新建会话", ant.OnClick(func() {
+				if actions.NewSessionInWorkspace != nil {
+					actions.NewSessionInWorkspace(g.Path)
+				}
+			}))
+		}
 	})
 }

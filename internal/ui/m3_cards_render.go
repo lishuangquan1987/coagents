@@ -140,7 +140,7 @@ func renderM3Cards(v M3View, actions M3Actions, sigs *m3CardSignals) {
 }
 
 func renderM3Card(card CardView, submitting *CardSubmittingView, actions M3Actions, sigs *m3CardSignals) {
-	ant.Card(m3CardTitle(card), func() {
+	consoleCard(m3CardTitle(card), func() {
 		ui.Column().Style(style.Gap(4), style.Width(style.Fill)).Children(func() {
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				for _, tag := range m3CardTags(card) {
@@ -175,7 +175,7 @@ func renderM3Card(card CardView, submitting *CardSubmittingView, actions M3Actio
 				renderM3CardDangerAction(card, submitting, actions)
 			}
 		})
-	}, ant.CardSize(ant.Small), ant.CardBordered(true))
+	})
 }
 
 // m3QuestionHeading 生成问题互动区的题目标题：包含题号（如有）与原文题面；空题面明确说明。
@@ -430,7 +430,7 @@ func renderM3CardConfirm(confirm CardConfirmView, submitting *CardSubmittingView
 	label := m3NonEmpty(confirm.Label, m3CardActionLabel(confirm.Action))
 	isSubmitting := m3CardConfirmSubmitting(confirm, submitting)
 	submittingText := m3CardSubmittingTextFor(confirm.Action)
-	ant.Card("确认卡片动作："+label, func() {
+	consoleCard("确认卡片动作："+label, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.Alert("危险动作需要二次确认", ant.AlertType(ant.StatusWarning), ant.AlertDescription(
 				"此操作只会在点击「确认提交」后发送；取消、关闭或重渲染都不会自动确认。"))
@@ -506,7 +506,7 @@ func renderM3CardConfirm(confirm CardConfirmView, submitting *CardSubmittingView
 				}))
 			})
 		})
-	}, ant.CardSize(ant.Small), ant.CardBordered(true))
+	})
 }
 
 // m3CardConfirmSubmitting 报告确认区是否处于异步提交中（仅当提交快照与当前确认同卡同动作）；
@@ -544,7 +544,7 @@ func m3CardSubmittingLines(sub CardSubmittingView) []string {
 // 显示按动作的「正在提交…」等待文案与已冻结目标；不提供确认/取消，也不本地标成功。
 func renderM3CardSubmitting(sub CardSubmittingView) {
 	label := m3NonEmpty(sub.Label, m3CardActionLabel(sub.Action))
-	ant.Card("正在提交："+label, func() {
+	consoleCard("正在提交："+label, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.Alert(m3CardSubmittingTextFor(sub.Action), ant.AlertType(ant.StatusWarning), ant.AlertDescription(
 				"命令已发出，正在等待 Engine 结果；结果以下一次刷新为准。"))
@@ -552,7 +552,7 @@ func renderM3CardSubmitting(sub CardSubmittingView) {
 				ant.Paragraph(line, ant.TextStrong())
 			}
 		})
-	}, ant.CardSize(ant.Small), ant.CardBordered(true))
+	})
 }
 
 // m3CardTagView 是卡片左上角只读标签的文案与颜色。

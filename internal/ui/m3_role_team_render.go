@@ -250,15 +250,16 @@ func (s *m3RoleTeamSignals) retain(n int) {
 
 // renderM3RoleTeams 在群聊/卡片区之后渲染内联角色团队卡：每角色展示名称/ID、来源、sandbox、覆盖/
 // 停用标记、真实成员摘要与管理入口。engine 内置行有「编辑角色」（Name/Prompt/启停）、「编辑成员」/
-// 「恢复默认」；自定义行有「编辑角色/删除角色」；LocalEngine 只读展示并说明原因。
+// 「恢复默认」；自定义行有「编辑角色/删除角色」；LocalEngine 的只读态由卡片级说明统一提示，
+// 不再在每个角色行重复同一段长说明。
 func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	if sigs == nil {
 		sigs = newM3RoleTeamSignals()
 	}
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
-	ant.Card("角色团队（多成员 / 多实例）", func() {
+	consoleCard("角色团队（多成员 / 多实例）", func() {
 		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
-			ant.Paragraph("每个角色可为多个成员各自选择本机已登记实例与模型。自定义角色可新建、编辑（含启用/停用与 schema/owns）、删除；内置角色可编辑名称/Prompt/启用停用，仍可编辑成员或恢复默认。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；新团队只影响下一次新建会话。默认角色仍必须为只读。", ant.TextSecondary())
+			ant.Paragraph("每个角色可配多个成员与实例；模板保存只影响后续新建会话，不改已冻结会话与旧 run。", ant.TextSecondary())
 			if v.RoleCatalogEditable {
 				ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
 					if actions.OpenNewRoleEditor != nil {
@@ -266,7 +267,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 					}
 				}))
 			} else {
-				ant.Paragraph("当前后端只读（LocalEngine）：不显示自定义角色新建/编辑/删除或内置角色模板/成员编辑入口；仅 engine 后端支持这些角色模板配置。", ant.TextSecondary())
+				ant.Paragraph("当前后端只读（LocalEngine）：角色模板仅展示，切换 engine 后端后才可配置。", ant.TextSecondary())
 			}
 			if v.RoleEdit != nil && v.RoleEdit.Create {
 				renderM3RoleEditor(v, *v.RoleEdit, actions, sigs)
@@ -348,8 +349,6 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 					}))
 				}
 			})
-		} else if rt.Error == "" && !rt.CustomEditable {
-			ant.Paragraph("当前角色只读展示成员：当前后端/能力不可配置该角色（LocalEngine 只读）；仅 engine 后端支持自定义角色新建/编辑/删除与内置角色模板编辑/成员配置。", ant.TextSecondary())
 		}
 		if v.RoleDelete != nil && v.RoleDelete.RoleID == rt.ID {
 			renderM3RoleDeleteConfirm(*v.RoleDelete, actions)
@@ -367,7 +366,7 @@ func renderM3RoleDeleteConfirm(d RoleDeleteView, actions M3Actions) {
 	if name == "" {
 		name = d.RoleID
 	}
-	ant.Card("删除自定义角色", func() {
+	consoleCard("删除自定义角色", func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.Paragraph(fmt.Sprintf("待删除角色：%s（%s）", name, d.RoleID), ant.TextStrong())
 			ant.Paragraph("作用域："+m3RoleScopeText(d.Scope), ant.TextStrong())
@@ -511,7 +510,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 	} else if edit.Name != "" && edit.Name != edit.RoleID {
 		title = "编辑成员 · " + edit.Name + "（" + edit.RoleID + "）"
 	}
-	ant.Card(title, func() {
+	consoleCard(title, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			if edit.Create || edit.Custom {
 				if edit.Create {

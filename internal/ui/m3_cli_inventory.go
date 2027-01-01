@@ -126,8 +126,8 @@ func m3CLIInventoryDiscoveryLine(v M3View) string {
 // （含不可用）及真实扫描状态；不提供按钮、不发命令、不触发探测，也不改写投影。
 func renderM3CLIInventory(v M3View) {
 	registered, available := m3CLIInventoryCounts(v.DiscoveryInstances)
-	ant.Card("本机 Agent CLI", func() {
-		ui.Column().Style(style.Gap(8), style.Width(style.Fill)).Children(func() {
+	consoleCard("本机 Agent CLI", func() {
+		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			ant.Paragraph(fmt.Sprintf("已登记 %d 个实例，可用 %d 个。清单来自当前发现投影；只有状态为可用的实例才具备被会话或角色成员选用的资格；本卡不伪造可用性、不触发探测。", registered, available), ant.TextStrong())
 			if v.DiscoveryError != "" {
 				ant.Paragraph(m3CLIInventoryDiscoveryLine(v), ant.TextWarning())
