@@ -98,7 +98,7 @@ func TestRunOutboxPrepareFailureStaysUnknown(t *testing.T) {
 		t.Fatal("非法 member outbox 准备必须失败")
 	}
 	if res.KnownNoWrites {
-		t.Fatalf("outbox 目录准备失败可能已创建目录，必须保持 Unknown: %+v", res)
+		t.Fatalf("outbox Prepare 失败统一保守 Unknown（不细分失败点）: %+v", res)
 	}
 	if _, serr := os.Stat(logPath); !os.IsNotExist(serr) {
 		t.Fatalf("outbox 准备失败不得启动 helper 进程: %v", serr)
