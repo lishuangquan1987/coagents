@@ -347,11 +347,11 @@ func (b *Backend) Engine() *engine.Engine { return b.eng }
 // Reason、写角色/运行中/空输入等本地拒绝），不伪装成功、不本地追加消息或伪造 Engine 事实。
 func (b *Backend) Submit(cmd ui.Command) error {
 	switch cmd.Kind {
-	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver", "set-work-merge",
+	case "open-workspace", "new-session", "set-default-role", "set-model", "set-driver", "set-work-merge", "set-main-merge",
 		"close-draft", "submit-input", "start", "cancel", "finish-run", "set-role-members", "restore-role-default",
 		"save-role-template", "update-role-template", "delete-role-template", "update-builtin-role-template":
 	default:
-		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/set-work-merge/close-draft/submit-input/start/cancel/finish-run）", ErrCommandNotWired, cmd.Kind)
+		return fmt.Errorf("%w: 命令 kind=%q 尚未接线到真实 Engine（P2 已接线 open-workspace/new-session/set-default-role/set-model/set-driver/set-work-merge/set-main-merge/close-draft/submit-input/start/cancel/finish-run）", ErrCommandNotWired, cmd.Kind)
 	}
 	b.submitMu.Lock()
 	defer b.submitMu.Unlock()
@@ -360,7 +360,7 @@ func (b *Backend) Submit(cmd ui.Command) error {
 		return b.openWorkspace(cmd)
 	case "new-session":
 		return b.newSession(cmd)
-	case "set-default-role", "set-model", "set-driver", "set-work-merge":
+	case "set-default-role", "set-model", "set-driver", "set-work-merge", "set-main-merge":
 		return b.setDraftField(cmd)
 	case "close-draft":
 		return b.closeDraft(cmd)

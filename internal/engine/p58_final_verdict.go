@@ -332,6 +332,10 @@ func (e *Engine) finishFinalVerdictStep(st *RunState, step *Step, eventSeq uint6
 	m = feedMessageWithID(m, "feed-system-final-verdict-pass-"+st.ID+"-"+feedFactHash("pass", actual))
 	_ = e.appendFeedMessage(st, m, string(step.MemberID))
 	_ = e.persistRun(st.ID)
+	// R107：pass 已落盘后，冻结 main=auto 才尝试自动合回主分支；manual/无 opt-in 为 no-op。
+	if err := e.attemptAutoMainMerge(st); err != nil {
+		e.noteAutoMainMergeFinishError(st, err)
+	}
 }
 
 // isFinalVerdictStep 判断步骤是否是本 run 已登记的自动 analyst 终验步（由 Fixed FinalVerdictStepID 精确匹配；

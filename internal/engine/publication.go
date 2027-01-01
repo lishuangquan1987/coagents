@@ -1433,6 +1433,22 @@ func (e *Engine) initRunMission(st *RunState) {
 	if err != nil || !isHexGitOID(repoHead) {
 		return // 不是含提交的 Git 仓库：不创建 mission
 	}
+	// main=auto 的审计快照：在创建/改动 mission 分支之前记录工作区主 checkout 根、当前分支与原 HEAD；
+	// 合并时必须仍在该分支且 HEAD 未漂移。detached HEAD 不记录目标分支，后续 main=auto 保守停 needs-human。
+	if st.MainDir == "" {
+		st.MainDir = repo
+		if top, topErr := gitOutputRead(ctx, repo, "rev-parse", "--show-toplevel"); topErr == nil && strings.TrimSpace(top) != "" {
+			st.MainDir = strings.TrimSpace(top)
+		}
+	}
+	if st.MainTargetRef == "" {
+		if symRef, symErr := gitOutputRead(ctx, st.MainDir, "symbolic-ref", "-q", "HEAD"); symErr == nil {
+			if symRef = strings.TrimSpace(symRef); strings.HasPrefix(symRef, "refs/heads/") {
+				st.MainTargetRef = symRef
+				st.MainBaseHead = repoHead
+			}
+		}
+	}
 	expectedRef, err := canonicalRunMissionRef(st)
 	if err != nil {
 		return

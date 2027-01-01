@@ -28,6 +28,7 @@ type draftSession struct {
 	Model       string
 	DriverID    string
 	WorkMerge   string // 草稿级合并模式：manual（默认）或 auto（显式 opt-in）
+	MainMerge   string // 草稿级主分支合并模式：manual（默认）或 auto（显式 opt-in；仅 CLI -main/直传，UI 暂未暴露）
 	Closed      bool
 }
 
@@ -328,7 +329,7 @@ func (b *Backend) openWorkspace(cmd ui.Command) error {
 	}
 	b.addDraftLocked(&draftSession{
 		ID: b.nextDraftIDLocked(ep), Dir: path, DefaultRole: role, Model: cmd.Model, DriverID: cmd.DriverID,
-		WorkMerge: "manual",
+		WorkMerge: "manual", MainMerge: "manual",
 	})
 	b.lastWarning = ""
 	return nil
@@ -401,7 +402,7 @@ func (b *Backend) newSession(cmd ui.Command) error {
 	defer b.mu.Unlock()
 	b.addDraftLocked(&draftSession{
 		ID: b.nextDraftIDLocked(ep), Dir: dir, DefaultRole: role, Model: model, DriverID: driverID,
-		WorkMerge: "manual",
+		WorkMerge: "manual", MainMerge: "manual",
 	})
 	b.lastWarning = ""
 	return nil
@@ -409,7 +410,7 @@ func (b *Backend) newSession(cmd ui.Command) error {
 
 // setDraftField 实现 set-default-role/set-model/set-driver/set-work-merge：target 为 Engine 冻结会话时返回
 // ui.ErrFrozenSession；target 为未关闭草稿时只改本地草稿字段（不调 Engine）；未知/已关闭草稿报错。
-// set-work-merge 先经 normalizeWorkMerge 严格归一（空→manual，仅 auto|manual，非法值不改任何状态）。
+// set-work-merge/set-main-merge 先经对应 normalize 严格归一（空→manual，仅 auto|manual，非法值不改任何状态）。
 func (b *Backend) setDraftField(cmd ui.Command) error {
 	ep := b.eng.Projection()
 	target := b.resolveTarget(ep, cmd.SessionID)
@@ -441,6 +442,12 @@ func (b *Backend) setDraftField(cmd ui.Command) error {
 			return fmt.Errorf("workbench: %w", err)
 		}
 		d.WorkMerge = workMerge
+	case "set-main-merge":
+		mainMerge, err := normalizeMainMerge(cmd.MainMerge)
+		if err != nil {
+			return fmt.Errorf("workbench: %w", err)
+		}
+		d.MainMerge = mainMerge
 	}
 	b.lastWarning = ""
 	return nil
@@ -629,7 +636,7 @@ func firstNonEmpty(values ...string) string {
 // 的本次会话副本（applyExplicitDefaultSelection），ResolveBindings 校验后回写 FrozenRules.Roles；
 // 其它成员、模板文件与已冻结会话不变。两项均空时沿用上面的既有路径；boot==nil 的 legacy P2
 // 路径不启用覆盖，保持原语义。
-func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerge, text string) (engine.StartSessionPayload, agent.MemberID, error) {
+func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerge, mainMerge, text string) (engine.StartSessionPayload, agent.MemberID, error) {
 	if dir == "" {
 		return engine.StartSessionPayload{}, "", fmt.Errorf("workbench: 工作区目录为空，无法创建会话")
 	}
@@ -689,7 +696,14 @@ func (b *Backend) buildStartPayload(target, dir, role, model, driverID, workMerg
 			frozen = syncResolvedDefaultSelection(frozen, bindings, member)
 		}
 	}
-	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: workMerge}
+	// 主分支合并模式仅在显式 opt-in auto 时写入冻结 merge 文本（work=<work>,main=auto）；默认 manual 保持旧
+	// 单值 workMerge（"auto"/"manual"），冻结字节与既有会话完全一致。main=auto 仍需 plan finalVerdict:true
+	// 且权威终验逐 AC pass 才触发；SessionState.Merge/Group.Merge 仍只保存 work 模式（UI work 口径不变）。
+	mergeRaw := workMerge
+	if mainMerge == "auto" {
+		mergeRaw = "work=" + workMerge + ",main=auto"
+	}
+	rules := agent.FrozenRules{ID: target, Roles: frozen, Binding: bindings, Merge: mergeRaw}
 	plan := agent.ActionPlan{
 		ID: "ap-" + target + "-initial", MemberID: string(member),
 		WriteKeys: agent.DomainSet{Complete: true, EvidenceRef: "read-only-role"},
@@ -713,6 +727,18 @@ func normalizeWorkMerge(raw string) (string, error) {
 		return raw, nil
 	default:
 		return "", fmt.Errorf("非法 work 合并模式 %q（只允许 auto 或 manual）", raw)
+	}
+}
+
+// normalizeMainMerge 归一化主分支合并模式：空沿用默认 manual，仅 auto/manual；其它值一律拒绝，绝不静默回退。
+func normalizeMainMerge(raw string) (string, error) {
+	switch raw {
+	case "":
+		return "manual", nil
+	case "auto", "manual":
+		return raw, nil
+	default:
+		return "", fmt.Errorf("非法 main 合并模式 %q（只允许 auto 或 manual）", raw)
 	}
 }
 
@@ -785,6 +811,10 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	if err != nil {
 		return fmt.Errorf("workbench: %w", err)
 	}
+	mainMerge, err := normalizeMainMerge(cmd.MainMerge)
+	if err != nil {
+		return fmt.Errorf("workbench: %w", err)
+	}
 	ep := b.eng.Projection()
 	target := b.resolveTarget(ep, cmd.SessionID)
 	if target == "" {
@@ -794,6 +824,9 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 	if sess, ok := ep.Sessions[target]; ok {
 		if cmd.WorkMerge != "" {
 			return fmt.Errorf("workbench: 会话 %s 已冻结（当前 work=%s），不能用 submit-input 更改合并模式", target, sess.Merge)
+		}
+		if cmd.MainMerge != "" {
+			return fmt.Errorf("workbench: 会话 %s 已冻结，不能用 submit-input 更改主分支合并模式", target)
 		}
 		return b.continueSession(ep, target, sess, text)
 	}
@@ -817,11 +850,18 @@ func (b *Backend) submitInput(cmd ui.Command) error {
 			return fmt.Errorf("workbench: %w", err)
 		}
 	}
+	if cmd.MainMerge == "" {
+		// 空 MainMerge 沿用草稿经 set-main-merge 选择的模式（未设置/旧草稿默认 manual）。
+		mainMerge, err = normalizeMainMerge(snap.MainMerge)
+		if err != nil {
+			return fmt.Errorf("workbench: %w", err)
+		}
+	}
 	role := strings.TrimSpace(cmd.Role)
 	if role == "" {
 		role = snap.DefaultRole
 	}
-	payload, _, err := b.buildStartPayload(target, snap.Dir, role, snap.Model, snap.DriverID, workMerge, text)
+	payload, _, err := b.buildStartPayload(target, snap.Dir, role, snap.Model, snap.DriverID, workMerge, mainMerge, text)
 	if err != nil {
 		return err
 	}

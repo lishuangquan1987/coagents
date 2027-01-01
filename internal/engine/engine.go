@@ -176,6 +176,10 @@ type Engine struct {
 	// mergeOptsTestHook 仅供包内测试在 worktree.Merge 前注入测试选项（例如既有 HookAfterMerge 模拟 merge 后收尾失败），
 	// nil 时生产路径无行为；只在 loop goroutine 内读取，测试设置后经命令提交建立 happens-before。
 	mergeOptsTestHook mergeOptsHook
+	// autoMainMergeTestHook 仅供包内测试模拟“终验 pass 已落盘但 main 合回前进程退出”的崩溃窗口：返回 true
+	// 时本次自动 main 合并入口直接跳过（不写 MainMergeStatus/不触碰主分支），随后重开同一数据根由恢复路径补做；
+	// nil 时生产路径无行为。
+	autoMainMergeTestHook func(st *RunState) bool
 }
 
 type ledgerEntry struct {
@@ -734,6 +738,8 @@ func (e *Engine) loadFromDisk() error {
 	if e.advanceFinalVerdict() || e.hasQueuedFinalVerdictStep() {
 		e.scheduleAfterChange()
 	}
+	// R107：终验 pass 已持久化但 main=auto 合回尚未执行的崩溃窗口，在恢复调度末尾补做一次（幂等）。
+	e.replayAutoMainMerges()
 	return nil
 }
 

@@ -85,6 +85,11 @@ type EngineRunRequest struct {
 	// “auto”=显式 opt-in，由 Engine 在收齐通过的审阅分片后自动合入 mission，全部包发布后
 	// 本入口再按既有完成路径请求 run.finish。其它值在打开 Engine 前直接拒绝。
 	WorkMerge string
+	// MainMerge 是主分支合并模式：空/“manual”=默认，终验 pass 后也绝不自动合回主分支；
+	// “auto”=显式 opt-in（CLI -main auto），冻结 merge 文本写入 work=<work>,main=auto，只有 plan
+	// finalVerdict:true 且权威终验逐 AC pass 后才由 Engine 自动把 mission 合回工作区主分支。
+	// 其它值在打开 Engine 前直接拒绝；M3 UI 暂未暴露该选择器（当前仅 CLI/直传可 opt-in）。
+	MainMerge string
 	// App 是 OpenEngineApp 的完整启动配置：DataRoot/GlobalDir/PermissionModes/AutoScan 由 CLI 解析，
 	// 测试/嵌入方可注入 Instances/Agents/Manifests/DriverRoot/ManifestDir/MissionRef/Workspaces 等接缝。
 	App EngineAppOptions
@@ -126,6 +131,11 @@ type EngineRunResult struct {
 	FinalVerdictOverall   string
 	FinalVerdictDigest    string
 	FinalVerdictReason    string
+	// MainMerge* 是 main=auto 的真实结果（来自 RunState 持久化字段；main=manual 或未尝试时为空）。Status 为
+	// merged 或 refused/needs-human 等 MergeMain 决策状态；SHA 仅真实合回时非空；Reason 记录拒绝/失败原因。
+	MainMergeStatus string
+	MainMergeSHA    string
+	MainMergeReason string
 	// Final 是 StepOrder 中最后一个 Status==done 且 Final 非空的步骤原文（不合成、不跨步骤拼接）。
 	// needs-human/pending-questions/awaiting-merge 下它可能仍是真实步骤文本；CLI 只在 completed 时把它作为
 	// 结果打印。
@@ -194,6 +204,11 @@ func RunEngineTurn(ctx context.Context, req EngineRunRequest) (result *EngineRun
 		return nil, fmt.Errorf("run: %w", werr)
 	}
 	req.WorkMerge = workMerge
+	mainMerge, merr := normalizeMainMerge(req.MainMerge)
+	if merr != nil {
+		return nil, fmt.Errorf("run: %w", merr)
+	}
+	req.MainMerge = mainMerge
 
 	opts := req.App
 	notify := make(chan struct{}, 1)
@@ -268,7 +283,7 @@ func runEngineTurnOnOpenApp(ctx context.Context, app *EngineApp, req EngineRunRe
 	}
 	if err := app.Backend.Submit(ui.Command{
 		Kind: "submit-input", SessionID: active, Workspace: req.Dir, Role: req.Role,
-		Model: req.Model, DriverID: req.DriverID, WorkMerge: req.WorkMerge, Text: req.Prompt,
+		Model: req.Model, DriverID: req.DriverID, WorkMerge: req.WorkMerge, MainMerge: req.MainMerge, Text: req.Prompt,
 	}); err != nil {
 		return nil, fmt.Errorf("run: 提交输入失败: %w", err)
 	}
@@ -742,6 +757,7 @@ func newEngineRunResult(run engine.RunState, outcome EngineRunOutcome) EngineRun
 		FinalVerdictRequested: run.FinalVerdictRequested, FinalVerdictStepID: run.FinalVerdictStepID,
 		FinalVerdictOverall: run.FinalVerdictOverall, FinalVerdictDigest: run.FinalVerdictDigest,
 		FinalVerdictReason: run.FinalVerdictReason,
+		MainMergeStatus:    run.MainMergeStatus, MainMergeSHA: run.MainMergeSHA, MainMergeReason: run.MainMergeReason,
 	}
 }
 

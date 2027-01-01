@@ -580,6 +580,15 @@ type RunState struct {
 	FinalVerdictOverall   string         `json:"finalVerdictOverall,omitempty"`
 	FinalVerdictReason    string         `json:"finalVerdictReason,omitempty"`
 	FinalVerdictDigest    string         `json:"finalVerdictDigest,omitempty"`
+	// main=auto（Round107）：主分支目标/原 HEAD 在 run 启动时记录，仅作冻结审计快照；MainMerge* 记录终验
+	// pass 后自动把 mission 合回工作区主分支的唯一结果（空=尚未尝试/非 main=auto；merged 或 refused/needs-human）。
+	// MainDir 是经 git rev-parse --show-toplevel 解析的主 checkout 根，供合并时工作目录干净/分支检查。
+	MainDir         string `json:"mainDir,omitempty"`
+	MainTargetRef   string `json:"mainTargetRef,omitempty"`
+	MainBaseHead    string `json:"mainBaseHead,omitempty"`
+	MainMergeStatus string `json:"mainMergeStatus,omitempty"`
+	MainMergeSHA    string `json:"mainMergeSha,omitempty"`
+	MainMergeReason string `json:"mainMergeReason,omitempty"`
 }
 
 // PendingManualRework 是人工打回（manual.rework）的持久状态：记录授权绑定（ActionID/PackageID/CandidateSHA）、

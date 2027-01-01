@@ -31,6 +31,7 @@ type Command struct {
 	Model      string
 	DriverID   string
 	WorkMerge  string // set-work-merge 草稿模式（空归一 manual）；submit-input/start 时为可选 auto|manual（空沿用草稿/Backend 默认 manual）
+	MainMerge  string // main 合并模式（CLI -main 直传/草稿 set-main-merge；空归一 manual，仅 auto|manual；M3 UI 暂未暴露）
 	Text       string
 	Path       string
 	Vendor     string

@@ -258,6 +258,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	model := fs.String("model", "", "显式模型 ID（留空跟随模板/实例默认）")
 	driverID := fs.String("driver", "", "驱动实例 ID（留空自动选 available 实例）")
 	work := fs.String("work", "manual", "工作包合并模式：manual（默认，审阅通过后等待人工确认合并）| auto（审阅通过后自动合入 mission）")
+	mainMode := fs.String("main", "manual", "主分支合并模式：manual（默认，终验后绝不自动合回工作区主分支）| auto（需 plan finalVerdict:true 且权威终验逐 AC pass 后自动把 mission 合回工作区当前分支）")
 	dataDir := fs.String("data-dir", "", "engine 数据根（空=与桌面 -backend engine 相同的默认数据根）")
 	scan := fs.Bool("scan", true, "无完整发现缓存时自动扫描本机 agent 驱动")
 	timeout := fs.Duration("timeout", 30*time.Minute, "本轮超时（0 表示无限）")
@@ -276,6 +277,10 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *work != "manual" && *work != "auto" {
 		fmt.Fprintf(stderr, "run: 非法 -work %q（只允许 manual 或 auto；默认 manual）\n", *work)
+		return 2
+	}
+	if *mainMode != "manual" && *mainMode != "auto" {
+		fmt.Fprintf(stderr, "run: 非法 -main %q（只允许 manual 或 auto；默认 manual）\n", *mainMode)
 		return 2
 	}
 	modes, perr := driverboot.ParsePermissionModes(os.Getenv("COAGENTS_DSH_PERMISSION_MODES"))
@@ -302,7 +307,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		defer cancel()
 	}
 	res, err := runEngineTurnFn(runCtx, workbench.EngineRunRequest{
-		Dir: *dir, Role: *role, Prompt: *prompt, Model: *model, DriverID: *driverID, WorkMerge: *work,
+		Dir: *dir, Role: *role, Prompt: *prompt, Model: *model, DriverID: *driverID, WorkMerge: *work, MainMerge: *mainMode,
 		App: workbench.EngineAppOptions{
 			DataRoot: dataRoot, GlobalDir: globalDir, PermissionModes: modes, AutoScan: *scan,
 		},
@@ -311,6 +316,16 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if res != nil && res.RunID != "" && res.SessionID != "" {
 		fmt.Fprintf(stdout, "run=%s session=%s outcome=%s state=%s steps=%d\n",
 			res.RunID, res.SessionID, res.Outcome, res.State, res.Steps)
+		if res.MainMergeStatus != "" {
+			line := "main-merge=" + res.MainMergeStatus
+			if res.MainMergeSHA != "" {
+				line += " sha=" + res.MainMergeSHA
+			}
+			if res.MainMergeReason != "" {
+				line += " reason=" + res.MainMergeReason
+			}
+			fmt.Fprintln(stdout, line)
+		}
 		for _, w := range res.Warnings {
 			fmt.Fprintf(stderr, "run warning: %s\n", w)
 		}
