@@ -65,6 +65,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 	openRoles := func(roleID string) {
 		panelSig.Set(m3GroupPanelRoles)
 		if roleID != "" && actions.OpenRoleEditor != nil {
+			roleSigs.pendingScrollRole = roleID
 			actions.OpenRoleEditor(roleID)
 		}
 	}
@@ -94,7 +95,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 							renderM3GroupChatWorkspace(snapshot, actions, cardSigs, tabSig, filterSig, openRoles)
 						}
 					})
-					renderM3GroupRoleDock(snapshot, actions, panelSig)
+					renderM3GroupRoleDock(snapshot, actions, roleSigs, panelSig)
 					renderConsoleComposer(initial, snapshot, actions, promptSig)
 				})
 			})
@@ -203,7 +204,8 @@ func renderM3GroupPanelHeader(title, desc string, panelSig *ui.Signal[string]) {
 
 // renderM3GroupRoleDock 渲染底部输入框上方的角色行：只读展示每个角色及其真实成员数，点击角色
 // 或「管理角色」打开角色面板（增删改查/成员与实例编辑复用既有 renderM3RoleTeams）。
-func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, panelSig *ui.Signal[string]) {
+// 点击具体角色还会打开其编辑草稿；roleSigs.pendingScrollRole 让编辑卡挂载时滚入视口（下方角色也能立即可见）。
+func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, roleSigs *m3RoleTeamSignals, panelSig *ui.Signal[string]) {
 	ui.DynamicOn(func() string { return m3GroupRoleDockSignature(snapshot()) }, func(string) {
 		v := snapshot()
 		ui.Column().Style(
@@ -227,6 +229,9 @@ func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, panelSig *
 					ant.Button(label, ant.Size(ant.Small), ant.OnClick(func() {
 						panelSig.Set(m3GroupPanelRoles)
 						if actions.OpenRoleEditor != nil {
+							if roleSigs != nil {
+								roleSigs.pendingScrollRole = t.ID
+							}
 							actions.OpenRoleEditor(t.ID)
 						}
 					}))

@@ -221,6 +221,10 @@ type m3RoleTeamSignals struct {
 	schema   *ui.Signal[string]
 	approval *ui.Signal[string]
 	ownsText *ui.Signal[string]
+
+	// pendingScrollRole 是本次 UI 点击要打开的角色编辑：只由角色坞/角色动态/角色行点击写入，
+	// 下一次渲染到该角色编辑器时把编辑卡滚入视口并清零。它不是业务状态，不参与投影/命令/持久化。
+	pendingScrollRole string
 }
 
 func newM3RoleTeamSignals() *m3RoleTeamSignals {
@@ -255,6 +259,10 @@ func (s *m3RoleTeamSignals) retain(n int) {
 func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	if sigs == nil {
 		sigs = newM3RoleTeamSignals()
+	}
+	if v.RoleEdit == nil {
+		// 编辑器未打开（打开被拒/已保存/已取消）时丢弃挂起滚动，避免下一次无关打开被旧目标带着滚。
+		sigs.pendingScrollRole = ""
 	}
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
 	consoleCard("角色团队（多成员 / 多实例）", func() {
@@ -322,6 +330,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ant.Button("编辑角色", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
+						sigs.pendingScrollRole = rt.ID
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
@@ -338,12 +347,14 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 				if m3RoleBuiltinTemplateActions(rt) {
 					ant.Button("编辑角色", ant.OnClick(func() {
 						if actions.OpenBuiltinTemplateEditor != nil {
+							sigs.pendingScrollRole = rt.ID
 							actions.OpenBuiltinTemplateEditor(rt.ID)
 						}
 					}))
 				}
 				ant.Button("编辑成员", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
+						sigs.pendingScrollRole = rt.ID
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
@@ -577,7 +588,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 	} else if edit.Name != "" && edit.Name != edit.RoleID {
 		title = "编辑成员 · " + edit.Name + "（" + edit.RoleID + "）"
 	}
-	consoleCard(title, func() {
+	card := consoleCard(title, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
 			if sigs.scope.Peek() != edit.Scope {
 				sigs.scope.Set(edit.Scope)
@@ -774,4 +785,13 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 			})
 		})
 	})
+	// 从角色坞/角色动态/角色行点击打开编辑时，角色行可能在视口外：编辑卡一挂载就把它滚到
+	// 滚动区顶部（MyGo 会在下一帧布局后完成），首屏直接落到标题与主操作条，用户不必自己找编辑区。
+	// 仅消费一次挂起目标；直接由 controller 打开/草稿重渲染不会触发滚动，避免编辑中反复跳回顶部。
+	if pending := sigs.pendingScrollRole; pending != "" {
+		sigs.pendingScrollRole = ""
+		if pending == edit.RoleID {
+			card.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Start})
+		}
+	}
 }
