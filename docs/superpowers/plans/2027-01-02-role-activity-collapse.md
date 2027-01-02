@@ -1,0 +1,31 @@
+# Coagents — Round136：多成员角色「角色动态」折叠/展开（新 Goal Round15，角色协作可观测性/首屏 UX）
+
+**Goal 背景：** 新 Goal `goal-b767ce73-dd50-48ee-8369-5716f25ed0c5` active，Round 15/256。起点 HEAD=origin=`a827f66`（Round135 已推送，ahead/behind 0/0；工作树仅外部 ` M AGENTS.md`；无 coagents 进程）。Goal 包括继续打磨角色协作/UI 操作与用户体验。Round132 引入「角色动态按成员逐行展示」，其审核长期可选 Obs：长摘要在窄卡折行、成员多时角色动态卡片增高挤压群聊首屏，后续可折叠/限制行数。本轮关闭该 Obs 的呈现/首屏部分。
+
+**实现（1 生产 Go 修改 + 1 新测试 + 5 docs；旧测试零改动；仅 UI 本地展示状态，不改只读派生/投影/命令/草稿/保存；零新命令）：**
+- `internal/ui/m3_group_layout.go` **41221B 1014 行** `300CCE72E61C05FCB8AF5056795FFBAAFAFF79A2A23DC8BFAD679A603850B3FC`：
+  - 新 `m3RoleActivitySignals{collapsed map[string]bool; epoch *ui.Signal[uint64]}`、`newM3RoleActivitySignals()`、`toggle(roleID)`（切换 map + epoch.Update 递增，零命令）；`renderM3GroupRoot` 创建 `actSigs`，经 `renderM3GroupChatWorkspace`→`renderM3GroupChatContent`→`renderM3GroupRoleActivity` 传入（后三者各加 actSigs 参数，仅内部调用）。聊天区 DynamicOn key 由 `%d|%s` 改为 `%d|%s|%d` 加入 `actSigs.epoch.Get()`，点击后立即重绘。
+  - `renderM3GroupRoleActivity`：nil actSigs 回退新实例；`canCollapse := strings.TrimSpace(t.Error)=="" && len(t.Members)>1`；`collapsed := canCollapse && actSigs.collapsed[t.ID]`。**默认展开呈现不变**。卡头在原角色名/成员数或加载失败/停用标签后，若 canCollapse 追加按钮「收起成员」（收起后显示「展开成员」），`ant.ButtonText/Small`、`ant.AriaLabel(label+"："+name)`（多角色同名按钮屏幕阅读器可按角色区分；可见文本不变）、OnClick `actSigs.toggle(t.ID)`。展开时逐成员行与「其它活动：…」原样（仍真实 Role+Author 归属）；收起时**不渲染**逐成员行/其它活动，改渲染单行「已收起 N 个成员动态：展开可查看各自最新与其它活动（如有）。」，保留角色名/成员数或加载失败/停用标签/「管理角色」入口。单成员仍「最新：…」；加载失败角色仍只显示错误、无折叠按钮（即使 Members>1）；0 成员无折叠。收起只影响展示，不改 `m3GroupRoleMemberLatestActivity`/`m3GroupRoleOtherActivity`/`m3GroupBubbleActivityText` 派生与任何命令。
+  - 生命周期（审核 minor 后注释/文档纠偏）：折叠状态为 **UI-only**，不进入投影/命令/持久化，也不随投影刷新重建；只要根控件树存活（切会话/面板往返/rev tick）即按 roleID 保持折叠；仅根控件树重建（重新进入/重建界面）时复原为展开。角色临时变为单成员或加载失败时不显示折叠控件，但保留的折叠标记会在其恢复为多成员时继续生效。`actSigs` 位于根 builder 闭包（与 cardSigs/roleSigs 同层），Tester/生产信号生命周期一致。
+- 新 `internal/ui/m3_role_activity_collapse_test.go` **7403B 175 行** `CF77F3E002C6629796FDFD49882FD9A72C38DD9D9A562DE9686DFADC4FD4B1B2`（不引用新生产 helper，旧 HEAD 可编译；production `renderM3GroupRoot`，nil controller 静态夹具）3 测试：
+  1. `TestRound136RoleActivityCollapseToggleTester`（1584×1067）：coder 4 成员 c1/c2/c4 有活动、c3 无、另 old 作者；默认展开六项既有文案（c1/c2/c3/c4 行、其它活动、收起成员按钮），无收起态文案；点收起→摘要/展开成员按钮/代码编写者/4 个成员/管理角色入口在，逐成员行/其它活动/收起按钮消失；再点展开→全部恢复、无收起态。
+  2. `TestRound136RoleActivityCollapseFreesChatHeightAt1024`（1024×768）：定位群聊消息流 Y，点收起成功，摘要/展开成员首屏可见，群聊消息流 Y 实测上移≥4px（审核员独立实测 1024 441.0→368.4、1584 422.1→330.7；摘要 y275–312.7、按钮可见无裁剪），管理入口仍在。
+  3. `TestRound136NoCollapseToggleForSingleOrErrorRoles`（1584，旧码也 PASS 护栏）：加 Error 非空但 Members=2 的 broken 角色——无收起/展开/已收起；单成员仍「最新：…」、错误仍显示真实加载失败。
+- 文档：新本计划、`docs/design.md` §148、`docs/superpowers/HANDOFF.md` §15.129、`docs/acceptance/m3.md` Round136、`docs/superpowers/specs/2027-01-01-dark-agent-operations-console-design.md` §24。旧测试零改动。
+
+**红绿：**
+- 红：旧 HEAD `a827f66` detached worktree + 新测 overlay（可编译；worktree 已清理）exit1：前两条折叠测试 FAIL（旧无「收起成员」按钮/文案/摘要；Toggle 缺收起按钮、1024 Click 无元素）、no-toggle 护栏 PASS。`round136-red-test.log` 6754B `94F691D1122005A052DBD93AB926157860B836E12472910C59524CB5CBB40802`。
+- 绿（最终，minor 修正后）：`round136-validation.log` 16426B `8FAF727C447E2948F7087C02367B261FA0C88D9372B5C32316413AEE52FA9A68`（wall284.3s）：gofmt -l 2 文件空；build ./... 51.7s；vet ./internal/ui 10.67s；diffcheck 0；Round136 targeted 3 PASS ok2.471s（wall17.53s）；Round135（6 新+P47）PASS ok2.066s；Round134 ok1.166s；Round133 ok1.945s；Round132 ok0.681s；Round131 ok0.897s；Round130 ok1.368s；Round129 ok0.735s；Round128 ok0.609s；Round127 ok0.798s；Round126 ok0.585s；Round124 4 PASS ok1.956s；GroupLayout 12 项 PASS ok0.972s；MEMBER_ID_UX+Round127 PASS ok0.853s；P49/P50 PASS ok0.606s；全量 internal/ui PASS ok40.068s（wall45.29s）；cmd/coagents PASS ok1.318s；cmd/coagents-cli PASS ok8.353s。迭代：minor 前 validation 16319B `69876B88…` wall311.59s 全 PASS（targeted ok0.531s、全量 UI ok144.484s，系统同时有审核回归）；minor 后定向 ok2.252s 也 PASS。最终以 minor 后 validation 为准。仅 Tester offscreen 1584/1024，无真窗尝试/验收。
+
+**独立审核（reviewer-r136）：**
+- **结论：通过；无 blocker / major。** 改动符合目标；UI-only，只读派生/投影/命令/草稿/保存零改动，旧测试零改动（diff 仅 layout + 新测；AGENTS.md 外部既有）。独立复跑 targeted 3/3 PASS（ok0.727s）、全量 internal/ui PASS（ok115.961s，wall128.4s）；旧 HEAD overlay 前两条 FAIL、no-toggle 护栏 PASS；gofmt -l 空、git diff --check 干净；指纹 layout 40891B/326157F2…、新测 7403B/CF77F3E0… 与主控一致；临时 worktree 清理、仓库未改。
+- **必须修（minor，非阻塞，二选一）**：注释称「切会话时自然复原为展开」与实际不符——`actSigs` 随根存活；审核员实测 s1 收起 coder（3 成员）→`SelectSession("s2")` 后仍显示「已收起 3 个成员动态」、无成员行；切回、rev tick、设置/角色面板往返均保持，命令 0 条。要求改为「仅根重建复原；切会话/面板/tick 保持」注释，或按 ActiveSessionID 变化清 collapsed 并补测。**主控选注释/文档纠偏**（保留按 roleID 的偏好式行为），已在代码注释、本计划与 design/HANDOFF/m3/spec 明确真实生命周期，并在用户/审核记录说明。
+- 可选/观察：①可访问性：3 个多成员角色时有 3 个同名「收起成员」按钮、Description 空，屏幕阅读器按控件列表有歧义（阅读顺序含角色名；Tab→Enter 实测可折叠/展开、焦点跟随）；建议 `ant.AriaLabel("收起成员："+name)`。**主控采纳**：折叠/展开按钮加 `AriaLabel(label+"："+name)`。②测试夹具仅 1 个多成员角色，Click 只取首个；缺多角色独立/跨 tick/数据变更/键盘；审核员临时补测：3 角色独立折叠（先 analyst 后 coder、reviewer 不变）、tick 保持、成员增删/改名/Error 时摘要与标签正确、单成员/Error 抑制折叠、恢复后旧折叠态复活、面板往返保持。1024「首屏可见」用 HasText 不检验裁剪，建议 AccessInfo.Bounds；审核员实测摘要 y275–312.7、展开钮 250.6–268.6、管理钮 316.7–334.9 均可见；消息流 Y 441.0→368.4（1584 422.1→330.7），≥4px 当前稳但依赖夹具。③视觉：1024 默认卡头单行容纳按钮、无溢出；停用+超长名合法换行（1024 按钮 x674.6–738.6 在卡内；1584 左对齐次行），无遮挡；摘要文案诚实，停用/加载失败/管理入口保留。④toggle 后焦点保留；消息流滚动位置是否因整块重建丢失未实测；1 成员/Error 恢复后折叠态复活可接受。以上可选测试/滚动位置检查本轮未加/未测，如实保留。
+- Delta 确认（minor+aria 后）：**仍通过，无新 blocker/major。** 注释与实测生命周期一致（根存活期间按 roleID 保持、单成员/Error 保留标记）；`AriaLabel(label+"："+name)` 不影响可见文本与 Tester 点击；审核员复跑 targeted 3/3 PASS（ok1.033s）、gofmt 干净；测试文件未变（7403B `CF77F3E0…`）。
+
+**边界/未修 backlog（如实，不冒充已解）：**
+- 默认仍是完整展开（不改变既有呈现/首屏高度）；只有用户主动点「收起成员」才节省高度。收起会**隐藏**该角色逐成员行与「其它活动」明细（摘要明示还有被收起信息与展开方式；不删除数据/不停止任何任务，管理入口仍可进入配置）。不限制展开态行数/长摘要折行；不持久化折叠偏好；根重建/应用重开复原展开，根存活期间按 roleID 跨会话/面板/rev tick 保持；角色临时单成员/Error 无控件但保留标记、恢复多成员后继续生效。
+- 同名按钮可见文本在多成员角色间相同，已用 AriaLabel 角色化；键盘 Tab/Enter 经审核员手工核验可操作，但无专门键盘自动化测试；多角色独立折叠/跨 tick/数据变更/滚动位置保持目前仅审核员临时探针或代码审阅，未固化仓库测试；1024 首屏可见由 `HasText`+审核员 Bounds 探针佐证，未用 Bounds 写进测试；只覆盖 1584/1024，无 640 或其它窄尺寸；无真窗/1024 新建专项真窗（CUA 锁未重试）。
+- 不改角色动态真实归属/其它活动/只读派生；不改后端/命令/保存；不改其它角色 UX backlog（命名/默认范围/更多按成员动态交互/更广义用户化错误/O2 测试加严/恢复默认确认等已做项）；不改自动工作流/自定义角色参与/一角色多 coder 写包并行/真窗真实多成员/CLI 陈旧文案/交付 minor；未跑全仓/engine/workbench 全包/race/三端/完整产品门；外部 `AGENTS.md` 未纳入；Goal active 不 complete。
+
+**提交/交付：** 见证据目录 summary/observation/commit/final-git/push 日志终稿。

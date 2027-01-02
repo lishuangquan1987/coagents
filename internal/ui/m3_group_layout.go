@@ -38,6 +38,34 @@ func newM3GroupSelectorSignals(initial M3View) *m3GroupSelectorSignals {
 	}
 }
 
+// m3RoleActivitySignals 是群聊「角色动态」的 UI-only 折叠状态：默认展开（呈现不变）；用户只收起某个
+// 多成员角色的逐成员行/其它活动以给群聊首屏腾空间。epoch 仅用于点击后立即触发聊天区 DynamicOn 重绘，
+// 状态不进入投影/命令/持久化，也不随投影刷新重建：只要根控件树存活（切会话、面板往返、rev tick）就
+// 按 roleID 保持折叠；仅根控件树重建（重新进入/重建界面）时复原为展开。角色临时变为单成员或加载失败
+// 时不显示折叠控件，但保留的折叠标记会在它恢复为多成员时继续生效。
+type m3RoleActivitySignals struct {
+	collapsed map[string]bool
+	epoch     *ui.Signal[uint64]
+}
+
+func newM3RoleActivitySignals() *m3RoleActivitySignals {
+	return &m3RoleActivitySignals{collapsed: map[string]bool{}, epoch: ui.NewSignal[uint64](0)}
+}
+
+// toggle 切换指定角色的折叠展示并递增重绘代次；只改本地 UI 状态，零命令、不改草稿/投影。
+func (s *m3RoleActivitySignals) toggle(roleID string) {
+	if s == nil || roleID == "" {
+		return
+	}
+	if s.collapsed == nil {
+		s.collapsed = map[string]bool{}
+	}
+	s.collapsed[roleID] = !s.collapsed[roleID]
+	if s.epoch != nil {
+		s.epoch.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
 // renderM3GroupRoot 渲染 D1 群聊优先布局：左侧按既有工作区分组展示项目→会话，右侧默认是群聊；
 // 其余设置收进顶栏「设置」，角色增删改查/成员配置由底部「角色」坞进入。面板切换仅是本地信号，
 // 不改变既有 M3Controller/M1/Engine/workbench 命令、草稿、冻结与权限语义；旧 renderM3Root 保留为
@@ -50,6 +78,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 	panelSig := ui.NewSignal(m3GroupPanelChat)
 	cardSigs := newM3CardSignals()
 	roleSigs := newM3RoleTeamSignals()
+	actSigs := newM3RoleActivitySignals()
 	selSigs := newM3GroupSelectorSignals(initial)
 
 	snapshot := func() M3View {
@@ -95,7 +124,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 						case m3GroupPanelRoles:
 							renderM3GroupRolesPanel(snapshot, actions, roleSigs, panelSig)
 						default:
-							renderM3GroupChatWorkspace(snapshot, actions, cardSigs, tabSig, filterSig, openRoles)
+							renderM3GroupChatWorkspace(snapshot, actions, cardSigs, tabSig, filterSig, openRoles, actSigs)
 						}
 					})
 					renderM3GroupRoleDock(snapshot, actions, roleSigs, panelSig)
@@ -467,7 +496,7 @@ func renderM3GroupSelectorCard(snapshot func() M3View, actions M3Actions, contro
 
 // renderM3GroupChatWorkspace 渲染默认群聊主区：阶段条/提示在上，卡片与消息流在中；宽窗详情仍为
 // 右侧抽屉、窄窗仍为整页详情，复用既有 renderM3DetailPanel 与 CloseDetail/筛选/分页回调。
-func renderM3GroupChatWorkspace(snapshot func() M3View, actions M3Actions, cardSigs *m3CardSignals, tabSig *ui.Signal[int], filterSig *ui.Signal[string], openRoles func(roleID string)) {
+func renderM3GroupChatWorkspace(snapshot func() M3View, actions M3Actions, cardSigs *m3CardSignals, tabSig *ui.Signal[int], filterSig *ui.Signal[string], openRoles func(roleID string), actSigs *m3RoleActivitySignals) {
 	// 稳定锚点：窄窗整页详情打开时滚到详情头；离开整页时回到主区顶部（与旧根相同语义）。
 	var topAnchor, detailAnchor ui.Element
 	lastDetailMode := ""
@@ -507,13 +536,13 @@ func renderM3GroupChatWorkspace(snapshot func() M3View, actions M3Actions, cardS
 			}, func(key string) {
 				ui.Row().Style(style.Gap(12), style.Grow(1), style.Align(style.Start)).Children(func() {
 					ui.DynamicOn(func() string {
-						return fmt.Sprintf("%d|%s", tabSig.Get(), m3GroupChatRenderSignature(snapshot()))
+						return fmt.Sprintf("%d|%s|%d", tabSig.Get(), m3GroupChatRenderSignature(snapshot()), actSigs.epoch.Get())
 					}, func(string) {
 						v := snapshot()
 						if v.DetailOpen && v.DetailPresentation == DetailPresentationPage {
 							return
 						}
-						renderM3GroupChatContent(v, actions, cardSigs, tabSig, openRoles)
+						renderM3GroupChatContent(v, actions, cardSigs, tabSig, openRoles, actSigs)
 					})
 					if cur := snapshot(); cur.DetailOpen && cur.DetailPresentation == DetailPresentationPage {
 						detailAnchor = ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8))
@@ -572,7 +601,7 @@ func m3GroupChatRenderSignature(v M3View) string {
 
 // renderM3GroupChatContent 渲染群聊签页签/角色动态/卡片/消息流；非对话签沿用既有按真实 Kind
 // 过滤、终验与空态逻辑。消息流外层滚动高度放宽，配合全页群聊布局。
-func renderM3GroupChatContent(v M3View, actions M3Actions, cardSigs *m3CardSignals, tabSig *ui.Signal[int], openRoles func(roleID string)) {
+func renderM3GroupChatContent(v M3View, actions M3Actions, cardSigs *m3CardSignals, tabSig *ui.Signal[int], openRoles func(roleID string), actSigs *m3RoleActivitySignals) {
 	tab := tabSig.Get()
 	ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Gap(8)).Children(func() {
 		renderConsoleBlockingQuestionBanner(v, tabSig)
@@ -594,7 +623,7 @@ func renderM3GroupChatContent(v M3View, actions M3Actions, cardSigs *m3CardSigna
 			}
 			return
 		}
-		renderM3GroupRoleActivity(v, openRoles)
+		renderM3GroupRoleActivity(v, openRoles, actSigs)
 		if m3ShouldRenderCards(v.Cards) || v.CardConfirm != nil {
 			renderM3Cards(v, actions, cardSigs)
 		}
@@ -616,7 +645,10 @@ func renderM3GroupChatContent(v M3View, actions M3Actions, cardSigs *m3CardSigna
 
 // renderM3GroupRoleActivity 展示每个角色的真实最新群聊活动（只读派生自当前 Bubbles），并把
 // 管理入口放回角色处。无消息的角色如实显示「暂无活动记录」，不推测/伪造运行中状态。
-func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string)) {
+func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string), actSigs *m3RoleActivitySignals) {
+	if actSigs == nil {
+		actSigs = newM3RoleActivitySignals()
+	}
 	if len(v.RoleTemplates) == 0 {
 		return
 	}
@@ -628,6 +660,8 @@ func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string)) {
 				for _, rt := range v.RoleTemplates {
 					t := rt
 					name := m3GroupRoleNameOf(t)
+					canCollapse := strings.TrimSpace(t.Error) == "" && len(t.Members) > 1
+					collapsed := canCollapse && actSigs.collapsed[t.ID]
 					latest := m3GroupRoleLatestActivity(v, t.ID)
 					if latest == "" {
 						latest = "暂无活动记录"
@@ -647,9 +681,23 @@ func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string)) {
 							if !t.Enabled {
 								ant.Tag("已停用", ant.TagWarning())
 							}
+							if canCollapse {
+								label := "收起成员"
+								if collapsed {
+									label = "展开成员"
+								}
+								ant.Button(label, ant.ButtonText(), ant.Size(ant.Small), ant.AriaLabel(label+"："+name),
+									ant.OnClick(func() {
+										actSigs.toggle(t.ID)
+									}))
+							}
 						})
 						if strings.TrimSpace(t.Error) != "" {
 							ant.Paragraph("角色模板加载失败："+m3GroupTruncate(strings.TrimSpace(t.Error), 42), ant.TextWarning()).Style(style.FontSize(12))
+						} else if len(t.Members) > 1 && collapsed {
+							// 收起只影响逐成员行/其它活动的展示：保留角色名/成员数/停用标签/管理入口，并明确
+							// 还有被收起的信息；不改变任何真实活动派生、不推测运行状态、零命令/零投影变更。
+							ant.Paragraph(fmt.Sprintf("已收起 %d 个成员动态：展开可查看各自最新与其它活动（如有）。", len(t.Members)), ant.TextSecondary()).Style(style.FontSize(12))
 						} else if len(t.Members) > 1 {
 							// 多成员角色按真实成员逐行给出各自最新一条（作者精确匹配 MemberID）；不把某成员的活动
 							// 归给其它成员，也不因角色最新一条而掩盖其余成员的最近记录。
