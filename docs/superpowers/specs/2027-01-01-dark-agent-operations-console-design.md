@@ -194,3 +194,9 @@
 
 - 从底部角色坞、角色动态卡片「管理角色 · <角色>」或角色行「编辑角色/编辑成员/编辑内置角色」打开编辑时，对应编辑卡挂载后自动滚入角色面板滚动区顶部（`ScrollIntoView(Align Start)`），让首屏直接看到编辑标题与主操作条；每次点击只消费一次，后续重渲染/编辑不反复拉回顶部；无编辑态时清除挂起。仅 UI 滚动定位，不改后端/Engine/命令/草稿/角色数据/文案/默认范围/权限。
 - 仍未修 backlog（见 Round124 计划）：操作命名/信息架构统一、默认范围偏好、按成员动态、用户化错误文案、新建表单“添加成员”仍在首屏下方；自定义角色参与自动工作流能力语义；默认 Engine/新 UI 下真实多 agent 验证。不得把 backlog 当已完成。
+
+## 13. 同一角色多个 agent 的真实多成员 E2E（Round 125）
+
+- 验证范围：不做新功能/UI 改码，使用当前 HEAD 构建的真实 `coagents-cli run`（Engine/DSH 原生驱动）在干净仓库上验证一个角色配置多个成员时的真实分派与协作：`coder` 2 成员分别承担 WP-1 `wordstats`/WP-2 `jsontool` 两个独立无依赖工作包，`reviewer` 2 成员分别审阅一个分片，全部发布后自动 analyst 终验（新会话）并 main=auto 合回。不得用 fake/手写 state/人工 merge 代替真实运行。
+- 本轮真实结果与限制：CLI exit0，`state=finished steps=6`，约 22m47s，17/17 AC 通过，main `62a772d` 仅新增 6 个 owns 文件 +814/-0；两个 coder 成员各自在独立 worktree 完成 owns 改动（DSH 沙箱不能写 linked-worktree git 元数据，coder 报告 `git add/commit` exit128；由 Engine 自动提交），两个独立提交均成功合并；但本次写包是**顺序执行**（两步骤同 CreatedAt，WP-2 在 WP-1 完成后 6.478s 才实际启动；推断为 queued/等待，无即时快照），不是并行编码；两个 reviewer 审阅**真实并发**（重叠 180.566s），但均在两个 coder 完成后才启动；不宣称流水线化或并行写包。此为 CLI/Engine 路径，不等同 M3 真窗/完整产品门。
+- 仍未完成（不得冒充已解）：自定义角色参与自动派发/审阅/终验的能力语义（本轮仅验证内置 coder/reviewer 多成员）；多 coder 写包并行的必要性/可行性需先查顺序执行原因再设计验证；默认 Engine/新 UI 真窗多成员真实协作与既有角色 UX backlog。交付内两条非阻塞 minor：WP-1 README L90 失败示例触发方式不严谨（reviewer.dsh 已报）；独立审核补记 WP-2 `jsontool/README.md` L30/L37 把写 stdout 失败也承诺 stdout 空，而 `main.go` L50 可直接 Write 部分写出，原 reviewer.reviewer2 `issues=[]` 漏报——验收矩阵未覆盖 stdout 写失败，不能宣称该项通过，不改写交付。另外发现顶层 `coagents-cli -help`（不是只印 flag 帮助的 `run -help`）的 run 条目仍写“写角色/工作包/写计划尚未接线”，与本轮 `-work auto` 成功不符，疑似陈旧帮助文案待后续核对修正。完整证据/审核/交付见 `round125-multicoder-e2e` 证据目录与 Round125 计划。
