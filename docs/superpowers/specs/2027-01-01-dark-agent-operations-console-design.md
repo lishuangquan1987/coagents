@@ -242,6 +242,14 @@
 - 测试捕获力须如实：旧 HEAD overlay 对 stale「新建」与脏目标优先级有效；stale 角色行与 restore 子测旧 HEAD PASS，不能单独防该入口接线回归/证明优先级；reviewer 探针验证新码同角色目标消失、脏 Create+restore 等情形，可选补强。
 - 真实窗口：本轮尝试受 CUA 句柄锁/新文件名未获批准限制未完成，不把尝试截图计为 Round128–131 真窗验收；1024×768 新建布局及真实桌面脏草稿状态/拦截/孤儿/重滚/Notice 仍待验证。其余 backlog 同 Round130（自动流/并行调度/真窗真实多成员/O2/O3/命名/默认范围/按成员动态/用户化错误/CLI 陈旧文案/交付 minor）保持；不得当已完成。
 
+## 20. 角色动态按成员展示真实最新活动（Round 132）
+
+- 多成员角色（无模板加载错误且成员数 >1）在群聊「角色动态」中按成员顺序逐行展示 `短标签：各自最新一条真实群聊消息`；无记录成员显示「暂无活动记录」；角色级/已不在当前成员列表/旧作者的消息只单列为「其它活动：…」（取最新一条）。成员归属只接受 Author 精确等于 MemberID（trim），跳过 user/system；其它成员/其它角色消息不得计入。短标签优先 LocalID，缺失时 MemberID 点后段/完整 ID/未命名成员。摘要沿用 Summary→BodyText→Body→（无正文），截断 42。不推测运行状态，不推断实例/模型。
+- 单成员角色（或 0 成员）保持既有「最新：…」角色级口径；模板加载失败行仍只显示真实错误，不显示逐成员行。角色动态卡片顶部对齐；管理角色入口和真实 ID 语义不变。只改 UI 只读呈现/派生 helper，不改投影/命令/后端/权限/草稿。
+- 已知边界：畸形旧数据 Author 与 Role 冲突时 member 归属只按 Author（真实引擎 Role 由 Author 派生，当前不可达）；渲染签名未含 LocalID（依赖 MemberID=role.localID 当前不变量）；长摘要/多成员会折行增高卡片并挤压首屏聊天（可滚动，后续可折叠/限制行数）；单成员旧口径保留（已移除成员仍可显示最新）；零成员非错误/仅角色级作其它活动/摘要回退截断/Author-Role 冲突未入测试。
+- 验证要求：旧 HEAD `4c0e50b`+新测 overlay 主测应 FAIL（旧只有角色级最新），Error 回归测试旧/新均 PASS；新码 Tester 1584 验证逐成员、无记录、其它活动、不串成员/角色/用户系统、管理入口；全量 UI/GroupLayout/R124–131/P49/P50/cmd 两包/build/vet/gofmt/diffcheck 通过。本轮仅 Tester offscreen，无真窗验收。
+- 未修 backlog（见 Round132 计划）：自动工作流/一角色多 coder 写包并行/真窗真实多成员；角色 UX 其它项（O2/O3/命名/默认范围/按成员动态更多交互/用户化错误）；角色动态折叠/限行等可选优化；CLI 陈旧文案/交付 minor；不得当已完成。
+
 ### 16.1 Round 128 v2 更正（reviewer-r128 Blocker；以本节为准）
 
 - v1 仅 Prompt 4→3 行，reviewer 首轮不通过（1 Blocker）：3 角色夹具下 1024 新建 Add 可点，但创建 1 个自定义角色后（4 模板）/4~10 角色时底部角色坞换行变高，Add 仍被盖住、Click 失败。最终 v2：长表单（Create/Custom）「添加成员」紧贴首屏顶部主操作条下方独立一行（仍 actions.AddRoleMember，不依赖下方成员区/坞高度）；长表单成员标题行不再重复 Add；短表单内置成员成员区标题行仍保留 Add；Prompt 保持 3 行（BuiltinTemplate 4 行不变）；底部只留保存范围/保存取消；其它语义/旧测试不变。新 1024 测试改用 10 角色投影（角色坞换行）验证 Add 完整位于管理角色/发送区上方且直接 Click 成功、草稿 1→2 行、零命令；Round128 targeted、Round127/126/124 回归、全量 UI、cmd 两包、build/vet/gofmt/diffcheck 全 PASS（validation v2 4509B `E9E6D5FF…`，本轮无真窗 CUA，仅 Tester offscreen）。Delta/剩余观察见 summary/observation；未修 backlog 同 Round128 计划（自动流/并行调度/真窗真实多成员/O2/O3/角色 UX/CLI 陈旧文案等），不得当已完成。

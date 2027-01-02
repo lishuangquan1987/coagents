@@ -619,8 +619,9 @@ func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string)) {
 	}
 	consoleCard("角色动态", func() {
 		ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-			ant.Paragraph("来自本会话群聊的最新真实消息；没有记录的角色显示暂无活动，不推测正在执行的状态。", ant.TextSecondary()).Style(style.FontSize(12))
-			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Paragraph("来自本会话群聊的最新真实消息；多成员角色按成员分别列出各自最新一条，没有记录的角色/成员显示暂无活动，不推测正在执行的状态。", ant.TextSecondary()).Style(style.FontSize(12))
+			// 卡片顶部对齐：多成员角色的卡片会因逐成员记录而更高，避免单成员卡片被垂直居中显得错位。
+			ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Start)).Children(func() {
 				for _, rt := range v.RoleTemplates {
 					t := rt
 					name := m3GroupRoleNameOf(t)
@@ -646,6 +647,20 @@ func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string)) {
 						})
 						if strings.TrimSpace(t.Error) != "" {
 							ant.Paragraph("角色模板加载失败："+m3GroupTruncate(strings.TrimSpace(t.Error), 42), ant.TextWarning()).Style(style.FontSize(12))
+						} else if len(t.Members) > 1 {
+							// 多成员角色按真实成员逐行给出各自最新一条（作者精确匹配 MemberID）；不把某成员的活动
+							// 归给其它成员，也不因角色最新一条而掩盖其余成员的最近记录。
+							for _, mem := range t.Members {
+								memberLatest := m3GroupRoleMemberLatestActivity(v, mem.MemberID)
+								if memberLatest == "" {
+									memberLatest = "暂无活动记录"
+								}
+								ant.Paragraph(m3GroupRoleMemberLabel(mem)+"："+memberLatest, ant.TextSecondary()).Style(style.FontSize(12))
+							}
+							if other := m3GroupRoleOtherActivity(v, t.ID, t.Members); other != "" {
+								// 角色级/已不在当前成员列表的作者消息仍如实展示，不伪装成某个现存成员的活动。
+								ant.Paragraph("其它活动："+other, ant.TextSecondary()).Style(style.FontSize(12))
+							}
 						} else {
 							ant.Paragraph("最新："+latest, ant.TextSecondary()).Style(style.FontSize(12))
 						}
@@ -681,32 +696,100 @@ func m3GroupRoleName(v M3View, roleID string) string {
 	return "角色"
 }
 
-// m3GroupRoleLatestActivity 只从真实群聊气泡派生最近一条非用户/非系统消息；截断为单行短摘要。
+func m3GroupRoleBubbleBelongsToRole(b BubbleView, roleID string) bool {
+	m := b.Message
+	if m.Author == "user" || m.Author == "system" {
+		return false
+	}
+	role := m.Role
+	if role == "" {
+		role, _, _ = strings.Cut(m.Author, ".")
+	}
+	return role == roleID
+}
+
+func m3GroupBubbleActivityText(b BubbleView) string {
+	text := strings.TrimSpace(b.Summary)
+	if text == "" {
+		text = strings.TrimSpace(firstLine(b.BodyText))
+	}
+	if text == "" {
+		text = strings.TrimSpace(firstLine(b.Message.Body))
+	}
+	if text == "" {
+		return "（无正文）"
+	}
+	return m3GroupTruncate(text, 42)
+}
+
+// m3GroupRoleLatestActivity 只从真实群聊气泡派生该角色最近一条非用户/非系统消息；截断为单行短摘要。
+// 单成员角色仍使用这条角色级摘要（既有呈现不变）；多成员角色改按成员分别计算（见下）。
 func m3GroupRoleLatestActivity(v M3View, roleID string) string {
 	for i := len(v.Bubbles) - 1; i >= 0; i-- {
 		b := v.Bubbles[i]
-		m := b.Message
-		if m.Author == "user" || m.Author == "system" {
+		if !m3GroupRoleBubbleBelongsToRole(b, roleID) {
 			continue
 		}
-		role := m.Role
-		if role == "" {
-			role, _, _ = strings.Cut(m.Author, ".")
+		return m3GroupBubbleActivityText(b)
+	}
+	return ""
+}
+
+// m3GroupRoleMemberLabel 是成员在角色动态里的短标签：优先 localId（与群聊气泡作者短名一致），
+// 缺失时退回 MemberID 的点后段或完整 MemberID；不伪造实例/模型信息。
+func m3GroupRoleMemberLabel(mem RoleMemberSummary) string {
+	if local := strings.TrimSpace(mem.LocalID); local != "" {
+		return local
+	}
+	if _, short, ok := strings.Cut(mem.MemberID, "."); ok {
+		if short = strings.TrimSpace(short); short != "" {
+			return short
 		}
-		if role != roleID {
+	}
+	if id := strings.TrimSpace(mem.MemberID); id != "" {
+		return id
+	}
+	return "未命名成员"
+}
+
+// m3GroupRoleMemberLatestActivity 只接受 Author 精确等于该成员 MemberID 的真实消息；角色级/其它成员/
+// 其它角色的消息都不计入（不会把 coder.c2 的进度错归给 coder.c1）。没有记录返回空。
+func m3GroupRoleMemberLatestActivity(v M3View, memberID string) string {
+	memberID = strings.TrimSpace(memberID)
+	if memberID == "" {
+		return ""
+	}
+	for i := len(v.Bubbles) - 1; i >= 0; i-- {
+		b := v.Bubbles[i]
+		if b.Message.Author == "user" || b.Message.Author == "system" {
 			continue
 		}
-		text := strings.TrimSpace(b.Summary)
-		if text == "" {
-			text = strings.TrimSpace(firstLine(b.BodyText))
+		if strings.TrimSpace(b.Message.Author) != memberID {
+			continue
 		}
-		if text == "" {
-			text = strings.TrimSpace(firstLine(m.Body))
+		return m3GroupBubbleActivityText(b)
+	}
+	return ""
+}
+
+// m3GroupRoleOtherActivity 返回该角色最近一条不能归属到当前成员列表的消息（如角色级汇总、已移除成员
+// 或旧作者格式）；只作为“其它活动”展示，不冒充现存成员的活动。没有则返回空。
+func m3GroupRoleOtherActivity(v M3View, roleID string, members []RoleMemberSummary) string {
+	known := make(map[string]bool, len(members))
+	for _, mem := range members {
+		if id := strings.TrimSpace(mem.MemberID); id != "" {
+			known[id] = true
 		}
-		if text == "" {
-			return "（无正文）"
+	}
+	for i := len(v.Bubbles) - 1; i >= 0; i-- {
+		b := v.Bubbles[i]
+		if !m3GroupRoleBubbleBelongsToRole(b, roleID) {
+			continue
 		}
-		return m3GroupTruncate(text, 42)
+		if known[strings.TrimSpace(b.Message.Author)] {
+			continue
+		}
+		return m3GroupBubbleActivityText(b)
 	}
 	return ""
 }
