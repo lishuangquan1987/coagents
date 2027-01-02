@@ -618,6 +618,16 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 					ant.Paragraph("只修改名称/Prompt/Sandbox/启用状态、成员与高级字段（schema/owns）；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
 				}
 				renderM3RoleEditorTopActions(edit, actions, sigs)
+				// 长表单把「添加成员」紧贴首屏主操作条下方：底部角色坞在角色数多时可能换行变高，
+				// 成员标题行在 1024×768 可能仍被遮挡；顶部入口不依赖下方滚动位置，始终首屏可点。
+				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+					ant.Button("添加成员", ant.OnClick(func() {
+						if actions.AddRoleMember != nil {
+							actions.AddRoleMember()
+						}
+					}))
+					ant.Paragraph("先添加成员，再逐行配置 localId / 实例 / 模型（localId 可留空，保存时自动生成）。", ant.TextSecondary()).Style(style.FontSize(12))
+				})
 				if sigs.roleID.Peek() != edit.RoleID {
 					sigs.roleID.Set(edit.RoleID)
 				}
@@ -650,7 +660,9 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				})
 				ui.Column().Style(style.Gap(2), style.Width(style.Fill)).Children(func() {
 					ant.Paragraph("Prompt", ant.TextSecondary())
-					ant.TextArea(sigs.prompt, ant.TextAreaRows(4), ant.Placeholder("该角色的提示词（必填）"), ant.OnChange(func() {
+					// 3 行：1024×768 新建/编辑自定义角色时，让成员标题行（含添加成员）完整落在底部角色坞上方，
+					// 首屏直接可点；Prompt 仍可滚动输入与完整保存，不影响已冻结会话/后端语义。
+					ant.TextArea(sigs.prompt, ant.TextAreaRows(3), ant.Placeholder("该角色的提示词（必填）"), ant.OnChange(func() {
 						if actions.SetRoleDraftField != nil {
 							actions.SetRoleDraftField("prompt", sigs.prompt.Peek())
 						}
@@ -748,11 +760,13 @@ func renderM3RoleMembers(v M3View, edit RoleEditView, actions M3Actions, sigs *m
 		ant.Paragraph(fmt.Sprintf("成员（%d）", len(edit.Members)), ant.TextStrong())
 		ant.Paragraph("可添加多个成员/实例；成员 ID 可留空，保存时自动生成", ant.TextSecondary()).Style(style.FontSize(12))
 		ui.Row().Style(style.Grow(1)).Children(func() {})
-		ant.Button("添加成员", ant.OnClick(func() {
-			if actions.AddRoleMember != nil {
-				actions.AddRoleMember()
-			}
-		}))
+		if !m3RoleEditorLongForm(edit) {
+			ant.Button("添加成员", ant.OnClick(func() {
+				if actions.AddRoleMember != nil {
+					actions.AddRoleMember()
+				}
+			}))
+		}
 	})
 	if len(edit.Members) == 0 {
 		ant.Paragraph("当前没有成员行：至少需要 1 个成员，空列表保存会被后端拒绝并保留草稿。", ant.TextWarning())

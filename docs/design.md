@@ -1984,4 +1984,18 @@ runs/<run-id>/
 
 ---
 
+## 140. Round 128：1024×768 新建角色「添加成员」被角色坞遮挡修复（新 Goal Round7；关闭 Round127 O1）
+
+- **Goal/轮次/范围**：新 Goal `goal-b767…` active，Round 7/256；起点 HEAD=origin `36dd747`（Round7 起始补推 Round127 成功：首试 6.33s，84b2391→36dd747，终稿 0/0；追记 `round127-push-retry-round7.txt`）。Round127 审核 O1：1024×768 新建自定义角色时 Add Y=596.90753（H17.157715，底 614.065）被底部角色坞（管理角色 Y=605.9871）压住、直接 Click 失败；Custom 503.0/Builtin 210.0 可点。本轮只修 1024 新建首屏 O1；不改后端/命令/草稿/权限/文案；不重复添加按钮；不改旧测试。
+- **实现**：`internal/ui/m3_role_team_render.go` 36313B 828 行 `1316BA7110B192CC9B60F2E79504B4796F0CBED5AA61C72A717658C4943A0B2A`：Create/Custom 的 Prompt `ant.TextAreaRows(4)`→`ant.TextAreaRows(3)` 加注释（3 行仍可滚动输入/完整保存；布局密度让成员标题行+添加成员完整落在 1024 底部角色坞上方）；BuiltinTemplate 4 行不变，其余成员 helper/回调/文案语义不变。新 `internal/ui/m3_role_member_add_narrow_test.go` 2496B 59 行 `977353561EFC02467DDC08235E9D6C4C65EBEE277D898C32971D9D9E9EF8A2A3`：`TestRound128RoleMemberAdd1024CreateClickable`（1024×768、m3RoleCreateProjection(true)、角色面板→新建）：添加成员完整位于管理角色/发送区上方且直接 Click 成功、草稿 1→2 行、零命令。
+- **红绿**：旧 HEAD `36dd747` 代码 + 最终测试 overlay（detached worktree 已清理）exit1，Add Y=596.90753 底 614.065 > 管理角色 Y=605.9871；`round128-red-test.log` 949B `C0B3A6EC…`。`round128-validation.log` 4677B `5C32C97E…`（wall130.79s）：gofmt -l 两文件空 exit0；build ./... exit0 14.99s；vet ./internal/ui exit0 5.01s；diffcheck exit0；Round128 targeted PASS ok0.590s；Round127 回归 PASS ok0.723s；Round126 回归 PASS ok0.505s；Round124 回归 4 PASS ok0.705s；全量 internal/ui PASS ok54.143s（wall61.63s）；cmd/coagents ok1.780s；cmd/coagents-cli ok8.091s。未跑全仓/engine/workbench 全包/race/三端；**本轮无真窗 CUA，仅 Tester offscreen**（不宣称真窗验证）。
+- **审核（reviewer-r128，详见 summary/observation 与独立审核记录）**：待回填；文档/提交/证据计数见终稿。
+- **未修 backlog/边界（如实）**：①自定义角色仍不参与 engine 自动派发/审阅/终验（最大功能缺口）；Round125 一角色多 coder 写包仍顺序执行（gap 6.478s，根因未查/调度未改），reviewer 真并发但均在编码后启动；默认 Engine/新 UI 真实多成员协作未重验；②角色 UX 仍有 O2 测试加严、O3 文案、命名/默认范围/按成员动态/用户化错误、重击 dirty 提示/仅滚不重开；本轮 O1 只修 1024 新建，未新测 1024 编辑自定义/内置（旧已可点未纳入新测），其它窄尺寸未测；③顶层 CLI 帮助陈旧文案、交付 m-1/minor-N1 不在本轮；④真窗仅此前 R124/126/127；本轮 Tester offscreen；未跑完整产品门；外部 AGENTS.md 未 stage/commit；Goal active 不 complete。
+
+### 140.1 Round 128 v2 更正（reviewer-r128 Blocker 修复；以本节为准）
+
+- v1 仅 Prompt 4→3 行；reviewer 首轮不通过（1 Blocker）：3 角色夹具 1024 新建 Add 可点，但创建 1 个自定义角色后（4 模板）/4~10 角色时底部角色坞换行变高，Add 仍被盖住、Click 失败。最终 v2：长表单（Create/Custom）「添加成员」紧贴首屏顶部主操作条下方独立一行（仍 actions.AddRoleMember；不依赖下方成员区/坞高度）；长表单成员标题行不再重复 Add；短表单内置成员 Add 仍在成员区标题行；Prompt 保持 3 行（BuiltinTemplate 4 行不变）；底部只留保存范围/保存取消；其它语义/旧测试不变。最终指纹 `m3_role_team_render.go` 37051B 840 行 `BEB59593…`；新测 `m3_role_member_add_narrow_test.go` 2364B 58 行 `FC1D020B…`（10 角色 1024 新建，Add 完整在管理角色/发送区上方且 Click 成功、草稿 1→2 行、零命令）。红 `round128-red-test.log` 745B `6422BCE6…`；validation v2 `round128-validation.log` 4509B `E9E6D5FF…`（wall61.5s；Round128 target、Round127 3 子测、Round126/124 回归、全量 UI ok23.221s、cmd 两包、build/vet/gofmt/diffcheck 全 PASS）。本轮无真窗 CUA，仅 Tester offscreen。Delta/剩余观察见 summary/observation；未修 backlog（自动流/写包并行/真窗真实多成员/O2/O3/角色 UX/CLI 陈旧文案等）保持；Goal active 不 complete。
+
+---
+
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*
