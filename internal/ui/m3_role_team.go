@@ -300,7 +300,8 @@ func (c *M3Controller) CloseRoleEditor() {
 }
 
 // AddRoleMember 在草稿尾部追加一个空 localId 成员；若存在 available 实例则默认选中首个可用实例
-// （仍是草稿，用户可在实例下拉中修改；无可用实例时 AgentID 留空，保存由后端如实拒绝）。
+// （空 localId 在保存时自动补成唯一 memberN；用户可在实例下拉中修改；无可用实例时 AgentID 留空，
+// 保存由后端如实拒绝）。
 func (c *M3Controller) AddRoleMember() error {
 	instances := c.eng.Projection().Discovery.Instances
 	agentID := firstAvailableInstanceID(instances)
@@ -315,6 +316,36 @@ func (c *M3Controller) AddRoleMember() error {
 	c.roleEdit.Members = append(c.roleEdit.Members, RoleMemberDraft{AgentID: agentID})
 	c.roleEdit.Dirty = true
 	return nil
+}
+
+// roleMembersWithDefaultLocalIDs 为 localId 留空的成员生成唯一 memberN，返回新切片、不修改入参。
+// 这是成员编辑器的易用性兜底：新增成员默认不再逼用户先发明一个合法 ID，保存时才补；已有 ID 原样
+// 保留（非法/重复仍交后端如实拒绝），生成时大小写不敏感避开已有 ID，序号取最小可用值并随保存稳定。
+func roleMembersWithDefaultLocalIDs(members []RoleMemberDraft) []RoleMemberDraft {
+	out := append([]RoleMemberDraft(nil), members...)
+	used := make(map[string]bool, len(out))
+	for _, m := range out {
+		if id := strings.TrimSpace(m.LocalID); id != "" {
+			used[strings.ToLower(id)] = true
+		}
+	}
+	next := 1
+	for i := range out {
+		if strings.TrimSpace(out[i].LocalID) != "" {
+			continue
+		}
+		for {
+			candidate := fmt.Sprintf("member%d", next)
+			next++
+			if used[candidate] {
+				continue
+			}
+			used[candidate] = true
+			out[i].LocalID = candidate
+			break
+		}
+	}
+	return out
 }
 
 // RemoveRoleMember 按当前草稿下标移除一个成员。内置成员编辑允许暂时删到空列表（空列表保存由后端如实拒绝）；
@@ -571,7 +602,8 @@ func (c *M3Controller) SaveRoleDraft() error {
 		Workspace: d.Workspace, Scope: d.Scope, Create: d.Create, Custom: d.Custom,
 		BuiltinTemplate: d.BuiltinTemplate, Enabled: d.Enabled, Dirty: d.Dirty,
 	}
-	draft.Members = append([]RoleMemberDraft(nil), d.Members...)
+	// localId 留空不再直接送到后端报非法：保存时自动补成唯一 memberN，用户仍可自定义短 ID。
+	draft.Members = roleMembersWithDefaultLocalIDs(d.Members)
 	draft.Owns = append([]string(nil), d.Owns...)
 	c.mu.Unlock()
 

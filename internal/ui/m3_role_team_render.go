@@ -626,6 +626,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				if len(edit.Members) == 0 {
 					ant.Paragraph("当前没有成员行：至少需要 1 个成员，空列表保存会被后端拒绝并保留草稿。", ant.TextWarning())
 				}
+				ant.Paragraph("成员 ID 可留空，保存时会自动生成（如 member1）；也可按需改成易读的短 ID。", ant.TextSecondary()).Style(style.FontSize(12))
 				sigs.retain(len(edit.Members))
 				for i, m := range edit.Members {
 					idx := i
