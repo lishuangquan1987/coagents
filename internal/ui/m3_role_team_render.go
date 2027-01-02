@@ -137,7 +137,7 @@ func findDriverInstance(instances []DriverInstance, id string) *DriverInstance {
 }
 
 // m3RoleInstanceOptions 只列出 Status=available 的实例作为可选项（ID 为值，label 附带真名）；不可用实例
-// 不进入下拉，避免用户从编辑器选出后端必拒的成员。
+// 不被当作可选项，避免用户从编辑器选出后端必拒的成员。
 func m3RoleInstanceOptions(instances []DriverInstance) []ant.SelectItem[string] {
 	items := make([]ant.SelectItem[string], 0, len(instances))
 	for _, inst := range instances {
@@ -151,6 +151,49 @@ func m3RoleInstanceOptions(instances []DriverInstance) []ant.SelectItem[string] 
 		items = append(items, ant.SelectItem[string]{Label: label, Value: inst.ID})
 	}
 	return items
+}
+
+// m3RoleMemberInstanceOptions 在可用实例之外，为当前成员已选但不可用/未登记的实例保留一个带真实状态
+// 的「当前值」选项（与 m3RoleModelOptions 同口径）：既不静默改值，也不让下拉看起来像没选实例；
+// 该值是否可保存仍由后端同源预检裁决。当前值可用或为空时与 m3RoleInstanceOptions 完全一致。
+func m3RoleMemberInstanceOptions(instances []DriverInstance, current string) []ant.SelectItem[string] {
+	items := m3RoleInstanceOptions(instances)
+	if current == "" {
+		return items
+	}
+	for _, it := range items {
+		if it.Value == current {
+			return items
+		}
+	}
+	suffix := "未登记"
+	if inst := findDriverInstance(instances, current); inst != nil {
+		suffix = string(inst.Status)
+		if reason := strings.TrimSpace(inst.StatusReason); reason != "" {
+			suffix += "：" + reason
+		}
+	}
+	return append(items, ant.SelectItem[string]{Label: current + "（当前值 · " + suffix + "）", Value: current})
+}
+
+// m3RoleMemberInstanceIssue 返回当前成员实例不可保存的真实原因（空串=实例可用或尚未选择）。只用于
+// 编辑区的可读提示，不参与保存判断；不把不可用实例伪装成可用选项。
+func m3RoleMemberInstanceIssue(instances []DriverInstance, agentID string) string {
+	if agentID == "" {
+		return ""
+	}
+	inst := findDriverInstance(instances, agentID)
+	if inst == nil {
+		return "未在本机登记"
+	}
+	if inst.Status == agent.AgentAvailable {
+		return ""
+	}
+	issue := string(inst.Status)
+	if reason := strings.TrimSpace(inst.StatusReason); reason != "" {
+		issue += "：" + reason
+	}
+	return "不可用（" + issue + "）"
 }
 
 // m3RoleModelOptions 生成模型下拉：首项「跟随实例默认」=空值；实例支持 Caps.ModelOverride 时列出已探测
@@ -839,14 +882,16 @@ func renderM3RoleMembers(v M3View, edit RoleEditView, actions M3Actions, sigs *m
 			row.model.Set(member.Model)
 		}
 		modelItems := m3RoleModelOptions(v.DiscoveryInstances, member.AgentID, member.Model)
-		rowInstItems := instItems
+		// 逐行保留成员当前实例（即使已不可用/未登记），并显示真实状态；可用实例列表/顺序不变。
+		baseRowInstItems := m3RoleMemberInstanceOptions(v.DiscoveryInstances, member.AgentID)
+		rowInstItems := baseRowInstItems
 		rowModelItems := modelItems
 		localPlaceholder := "字母数字_-，最长 32"
 		if edit.Create || edit.Custom {
 			// 新建/编辑自定义角色表单允许新增多行；给每行选项加成员序号，既便于区分当前行，也让测试/无障碍标签唯一。
 			localPlaceholder = fmt.Sprintf("成员%d localId（字母数字_-，最长 32）", idx+1)
-			rowInstItems = make([]ant.SelectItem[string], len(instItems))
-			for j, it := range instItems {
+			rowInstItems = make([]ant.SelectItem[string], len(baseRowInstItems))
+			for j, it := range baseRowInstItems {
 				it.Label = fmt.Sprintf("成员%d · %s", idx+1, it.Label)
 				rowInstItems[j] = it
 			}
@@ -885,6 +930,13 @@ func renderM3RoleMembers(v M3View, edit RoleEditView, actions M3Actions, sigs *m
 				}
 			}))
 		})
+		if issue := m3RoleMemberInstanceIssue(v.DiscoveryInstances, member.AgentID); issue != "" {
+			label := fmt.Sprintf("#%d", idx+1)
+			if local := strings.TrimSpace(member.LocalID); local != "" {
+				label += " " + local
+			}
+			ant.Paragraph(fmt.Sprintf("%s：当前实例 %s %s；保存前请改选可用实例。", label, member.AgentID, issue), ant.TextWarning()).Style(style.FontSize(12))
+		}
 	}
 	if len(instItems) == 0 {
 		ant.Paragraph(m3RoleUnavailableInstancesText(v.DiscoveryInstances), ant.TextWarning())
