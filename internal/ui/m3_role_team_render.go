@@ -252,6 +252,16 @@ func (s *m3RoleTeamSignals) requestScroll(roleID string) {
 	}
 }
 
+// m3RoleEditEffectiveScrollTarget 返回角色入口点击后应滚入视口的编辑卡所属角色：当前有未保存且非新建的
+// 角色草稿时，打开其它角色会被 controller 拦下并保留原草稿，因此重滚目标应回到仍打开的原角色，
+// 而不是被拒绝的目标（否则用户只看到提示却找不到编辑器）。新建草稿固定渲染在角色团队卡顶部，无需重滚。
+func m3RoleEditEffectiveScrollTarget(v M3View, requested string) string {
+	if v.RoleEdit != nil && v.RoleEdit.Dirty && !v.RoleEdit.Create && v.RoleEdit.RoleID != "" && v.RoleEdit.RoleID != requested {
+		return v.RoleEdit.RoleID
+	}
+	return requested
+}
+
 // retain 把行信号数量对齐到当前草稿成员数：成员少时丢弃尾部，多时补新信号；值每次渲染从草稿同步。
 func (s *m3RoleTeamSignals) retain(n int) {
 	if n < 0 {
@@ -288,6 +298,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 				ant.Paragraph("每个角色可配多个成员与实例；模板保存只影响后续新建会话，不改已冻结会话与旧 run。", ant.TextSecondary()).Style(style.Grow(1), style.MinWidth(280))
 				if v.RoleCatalogEditable {
 					ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
+						sigs.requestScroll(m3RoleEditEffectiveScrollTarget(v, ""))
 						if actions.OpenNewRoleEditor != nil {
 							actions.OpenNewRoleEditor()
 						}
@@ -302,6 +313,14 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 			}
 			if v.RoleDelete != nil && !deleteInRow {
 				renderM3RoleDeleteConfirm(*v.RoleDelete, actions)
+			}
+			// 未保存草稿可能所属角色已被外部投影移除/改名来源：此时没有匹配角色行可挂编辑器，
+			// 该脏草稿又会被各入口保护拦下；必须在顶部保留编辑卡并说明现状，让用户可查看内容并
+			// 通过「取消」脱困（保存仍由后端校验拒绝），不能形成只能切会话的孤岛。
+			if v.RoleEdit != nil && !v.RoleEdit.Create && findRoleTemplateSummary(v.RoleTemplates, v.RoleEdit.RoleID) == nil {
+				ant.Alert("角色已不存在", ant.AlertType(ant.StatusWarning), ant.AlertDescription(fmt.Sprintf(
+					"角色 %q 已不在当前角色列表中（可能被外部删除，或来源/作用域已变化）。未保存草稿仍保留在下方，可复制其中内容；保存会被后端拒绝，点「取消」后可打开其它角色。", v.RoleEdit.RoleID)))
+				renderM3RoleEditor(v, *v.RoleEdit, actions, sigs)
 			}
 			if len(v.RoleTemplates) == 0 {
 				ant.Paragraph("当前没有可展示的角色模板。", ant.TextSecondary())
@@ -347,7 +366,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ant.Button("编辑角色", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
-						sigs.requestScroll(rt.ID)
+						sigs.requestScroll(m3RoleEditEffectiveScrollTarget(v, rt.ID))
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
@@ -364,19 +383,22 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 				if m3RoleBuiltinTemplateActions(rt) {
 					ant.Button("编辑角色", ant.OnClick(func() {
 						if actions.OpenBuiltinTemplateEditor != nil {
-							sigs.requestScroll(rt.ID)
+							sigs.requestScroll(m3RoleEditEffectiveScrollTarget(v, rt.ID))
 							actions.OpenBuiltinTemplateEditor(rt.ID)
 						}
 					}))
 				}
 				ant.Button("编辑成员", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
-						sigs.requestScroll(rt.ID)
+						sigs.requestScroll(m3RoleEditEffectiveScrollTarget(v, rt.ID))
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
 				if canRestore {
 					ant.Button("恢复默认", ant.OnClick(func() {
+						if v.RoleEdit != nil && v.RoleEdit.Dirty && !v.RoleEdit.Create && v.RoleEdit.RoleID == rt.ID {
+							sigs.requestScroll(rt.ID)
+						}
 						if actions.RestoreRoleDefault != nil {
 							actions.RestoreRoleDefault(rt.ID, "")
 						}

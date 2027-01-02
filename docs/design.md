@@ -2004,6 +2004,18 @@ runs/<run-id>/
 - **审核**：reviewer-r129 **通过（0 blocker / 0 major / 1 minor / 2 observation）**；独立复跑新测、P49/P50/P51、R124/126/127/128、生命周期定向及全量 UI（43.524s）PASS，gofmt/vet/diffcheck 0；旧 HEAD overlay 3 用例 FAIL/exit1；独立探针：逐键脏重绘后输入完整、1024/1584 dirty 状态 Tag/Cancel/Add 位于 dock/send 上方、保存失败重击保留草稿清旧 Notice、保存成功/取消/模式切换行为正确零命令。Minor 两处注释/失败文案已同步；Observation1 可选补干净态/清 Notice/UI Notice 断言（独立探针已验）；Observation2 保护仅限同角色重开与内置两视图切换，不同角色/新建/恢复默认仍按既有路径，保存失败后重击会清失败 Notice（草稿保留）。
 - **未修 backlog/边界**：自定义角色自动工作流能力语义；一角色多 coder 写包并行调度；默认 Engine/新 UI 真窗真实多成员；角色 UX 的 O2/O3/命名/默认范围/按成员动态/用户化错误等；本轮未做真窗/1024 新建真窗、其它窄尺寸/Notice 极长；不宣称全局脏草稿拦截或确认弹窗；顶层 CLI 陈旧文案、交付 minor 不在本轮；未跑全仓/engine/workbench 全包/race/三端/完整产品门；外部 `AGENTS.md` 未纳入；Goal active 不 complete。
 
+## 142. Round 130：全局未保存角色草稿保护（跨角色/新建/恢复默认）+ 拦下后自动回到原编辑器（新 Goal Round9）
+
+- **Goal/轮次/起点**：新 Goal `goal-b767…` active，Round 9/256；HEAD=origin=`7e65654`（Round129 已推送，0/0）。Round129 只保护同角色重开/内置两视图；评审 Obs2 指出跨角色/新建/恢复默认仍丢稿；本轮补全，并处理拦下后找不到原编辑器的问题。
+- **实现（3 生产 Go + 1 新测 + 5 docs；旧测试零改动）**：
+  - `internal/ui/m3_role_team.go` 40275B 937 行 `FB8CF5F0…`：OpenRoleEditor/OpenBuiltinTemplateEditor 在 `Dirty` 且 Create/RoleID 不同→保留原稿、清 roleDelete、Notice「当前有未保存的角色草稿；请先保存或取消，再打开其它角色（已保留当前草稿，未发送命令）」；同角色同视图静默保留，同角色内置模板↔成员仍原 Notice。OpenNewRoleEditor 对任何 Dirty（含 Create 自身）不再重置，Notice「…再新建自定义角色…」。RestoreRoleDefault：Dirty 且 Create→拦下+Notice「当前有未保存的新建角色草稿…」；Dirty 且 RoleID==被恢复角色→拦下+Notice「当前角色有未保存修改…」；脏草稿属其它角色（如 custom security）时 restore coder 仍允许并保留该草稿。均零命令、nil 返回（本地 no-op 保护）；Close/取消仍显式丢弃；删除（两阶段显式确认）、切会话/NewSession/OpenWorkspace 既有语义不变；干净草稿路径不变。
+  - `internal/ui/m3_role_team_render.go` 40015B 880 行 `89A5E53A…`：新增 `m3RoleEditEffectiveScrollTarget(v, requested)`；新建/角色行编辑角色/编辑成员/恢复默认与角色坞/角色动态入口，在脏非 Create 草稿拦下后把重滚目标改为仍打开的原角色（新建草稿固定卡顶部）。**孤儿脏草稿（reviewer Major）**：`renderM3RoleTeams` 在角色行与空列表早退前，若 `RoleEdit != nil && !Create && findRoleTemplateSummary(RoleTemplates, RoleID)==nil`，显示 Alert「角色已不存在」（外部删除/来源作用域变化；草稿保留可复制；保存会被后端拒绝；取消后可打开其它角色）+ 正常编辑卡；匹配行存在不触发不重复、空列表也保留。可取消脱困。
+  - `internal/ui/m3_group_layout.go` 34997B 879 行 `EE1E5278…`：openRoles 用点击时 snapshot() 算 effective；角色坞按钮改点击时 `m3RoleEditEffectiveScrollTarget(snapshot(), t.ID)`（DynamicOn key 不含草稿，闭包 v 可能为脏前旧捕获；实测旧捕获→被拦后未滚原编辑器）。
+  - 新 `internal/ui/m3_role_dirty_guard_global_test.go` 18726B 384 行 `8A888F9E…`：3 controller 测试（跨角色/新建/新建重击/内置模板/恢复默认保护、Close 后恢复、恢复默认跨角色允许、同视图重击清旧冲突 Notice）+ Tester 1584×1067 两个：dock 跨角色被拦→Notice/滚回原 uxcheck 编辑卡/脏提示/草稿保留/零命令，干净态「草稿未改动」/脏后「未保存修改」；孤儿脏草稿→Alert/编辑卡首屏/其它入口仍拦/取消后 coder 干净可开/零命令。
+- **红绿**：旧 HEAD `7e65654`+最终新测 overlay（含孤儿，detached worktree 已清理）exit1：跨角色/新建/内置分别被替换、恢复默认清草稿、Tester 切走无编辑卡、孤儿缺 Alert/编辑卡。`round130-red-test.log` 9854B `F84E80EC…`。最终 `round130-validation.log` 8253B `88212A08…`（wall121.29s）：gofmt -l 4 空；build 11.28s；vet 3.52s；diffcheck 0；Round130 targeted PASS ok0.540s（4 顶层）；Round129/128/127/126 回归 PASS；Round124 4 PASS；P49/P50 PASS；全量 internal/ui PASS ok40.674s（wall45.24s）；cmd/coagents PASS ok1.355s；cmd/coagents-cli PASS ok6.534s。本轮仅 Tester offscreen，无真窗 CUA。
+- **审核**：reviewer-r130 首轮通过（0 blocker；1 边界 major；3 可选 minor）；主控修复孤儿脏草稿并补 Tester；**delta 通过，Major 关闭**（独立复跑 Round130 4 顶层 PASS、gofmt/vet 通过）。Minor 未改：①目标 Error/消失校验先于 Dirty 守卫（草稿保留、零命令，Notice 为目标错误，不清 roleDelete）；②行/新建/恢复闭包用当前渲染 v（正常刷新后正确，极端无刷新点击旧滚动目标）；③新测范围（未断言拦下清 roleDelete、入口 UI 非逐一覆盖）。见 `round130-independent-review.log`。
+- **边界/未修 backlog**：删除自定义角色仍两阶段确认（显式破坏性流程）、切会话/NewSession/OpenWorkspace 仍清草稿（既有语义测试锁定）；保存失败重击保留草稿但清旧失败 Notice；孤儿草稿可看可取消、保存仍由后端拒绝；无全局模态确认弹窗/自动合并外部变化；无真窗/1024 新建真窗/其它窄尺寸/Notice 极长；角色 UX O2/O3/命名/默认范围/按成员动态/用户化错误、自动工作流/写包并行/真窗真实多成员、CLI 陈旧文案/交付 minor 均保持；未跑全仓/engine/workbench 全包/race/三端/完整产品门；外部 `AGENTS.md` 未纳入；Goal active 不 complete。
+
 ---
 
 *本文档随实现更新；变更先形成可审阅的规格差异，已定规则、验证证据与未来待议项分开。*

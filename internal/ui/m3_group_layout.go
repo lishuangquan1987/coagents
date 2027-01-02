@@ -65,7 +65,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 	openRoles := func(roleID string) {
 		panelSig.Set(m3GroupPanelRoles)
 		if roleID != "" && actions.OpenRoleEditor != nil {
-			roleSigs.requestScroll(roleID)
+			roleSigs.requestScroll(m3RoleEditEffectiveScrollTarget(snapshot(), roleID))
 			actions.OpenRoleEditor(roleID)
 		}
 	}
@@ -230,7 +230,9 @@ func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, roleSigs *
 					ant.Button(label, ant.Size(ant.Small), ant.OnClick(func() {
 						panelSig.Set(m3GroupPanelRoles)
 						if actions.OpenRoleEditor != nil {
-							roleSigs.requestScroll(t.ID)
+							// 角色坞 DynamicOn key 只含角色摘要，闭包里的 v 可能在草稿变脏前捕获；
+							// 点击时重新读 snapshot，才能把被拦下的跨角色点击重滚到仍打开的原脏草稿。
+							roleSigs.requestScroll(m3RoleEditEffectiveScrollTarget(snapshot(), t.ID))
 							actions.OpenRoleEditor(t.ID)
 						}
 					}))

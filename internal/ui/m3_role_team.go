@@ -188,6 +188,8 @@ func (c *M3Controller) roleEditNoticeLocked(err error) error {
 //   - 不存在/加载错误/local 等不可编辑后端：记录原因并返回错误、不建草稿、零命令。
 //
 // 初始 scope 按当前生效来源选择：Source=workspace → workspace，否则 user；Workspace 记录当前活动工作区。
+// 若已有未保存（Dirty）草稿：同角色同视图再次打开保留原草稿供外层重滚；同角色跨视图（内置模板↔成员编辑）
+// 保留原草稿并提示先保存/取消；不同角色或当前是未保存的新建草稿时保留原草稿并提示，不重建覆盖（零命令）。
 func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	roleID = strings.TrimSpace(roleID)
 	m1v := c.m1.View()
@@ -231,13 +233,15 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// 同一角色已有未保存草稿时，从角色坞/编辑入口再次打开不得重建并静默覆盖用户输入：
-	// 保留原草稿继续保存或取消；若入口想切换到另一种编辑视图，仅提示先保存/取消（零命令）。
-	if c.roleEdit != nil && !c.roleEdit.Create && c.roleEdit.RoleID == roleID && c.roleEdit.Dirty {
-		mismatch := c.roleEdit.BuiltinTemplate
+	// 已有未保存草稿时，从角色坞/编辑入口打开不得重建并静默覆盖用户输入：保留原草稿继续保存或取消；
+	// 同角色跨视图或切到其它角色/新建时只提示先保存/取消，外层仍按既有入口重滚（零命令）。
+	if c.roleEdit != nil && c.roleEdit.Dirty {
 		c.roleDelete = nil
 		c.notice = ""
-		if mismatch {
+		switch {
+		case c.roleEdit.Create || c.roleEdit.RoleID != roleID:
+			c.notice = "当前有未保存的角色草稿；请先保存或取消，再打开其它角色（已保留当前草稿，未发送命令）"
+		case c.roleEdit.BuiltinTemplate:
 			c.notice = "当前角色有未保存的内置角色修改；请先保存或取消，再切换到成员编辑（已保留当前草稿，未发送命令）"
 		}
 		return nil
@@ -251,7 +255,8 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 // OpenBuiltinTemplateEditor 打开“编辑内置角色”独立全字段草稿（零命令）：仅 engine 后端成功加载的内置
 // analyst/coder/reviewer（MembersEditable && !CustomEditable && Error==""）可用。populate Name/Prompt/
 // Enabled/Sandbox/Scope/Workspace/Members 以及只读高级字段 Approval/Schema/Owns/OwnsText
-// （缺省摘要分别归一 never/none/空）；LocalEngine/自定义/错误/不存在拒绝并记录 Notice。
+// （缺省摘要分别归一 never/none/空）；LocalEngine/自定义/错误/不存在拒绝并记录 Notice。已有未保存草稿时
+// 同角色同视图重开保留、成员视图切换保留并提示；不同角色/未保存的新建草稿同样保留并提示（零命令）。
 func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
 	roleID = strings.TrimSpace(roleID)
 	m1v := c.m1.View()
@@ -285,13 +290,15 @@ func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// 同 RoleID 未保存草稿同样不得被内置模板入口静默覆盖：同视图重开只保留并供外层重滚；
-	// 成员草稿切到内置模板编辑则提示先保存/取消（草稿保留，零命令）。
-	if c.roleEdit != nil && !c.roleEdit.Create && c.roleEdit.RoleID == roleID && c.roleEdit.Dirty {
-		mismatch := !c.roleEdit.BuiltinTemplate
+	// 未保存草稿不得被内置模板入口静默覆盖：同视图重开保留并供外层重滚；同角色成员草稿切模板、
+	// 或切到其它角色/新建草稿只提示先保存/取消（草稿保留，零命令）。
+	if c.roleEdit != nil && c.roleEdit.Dirty {
 		c.roleDelete = nil
 		c.notice = ""
-		if mismatch {
+		switch {
+		case c.roleEdit.Create || c.roleEdit.RoleID != roleID:
+			c.notice = "当前有未保存的角色草稿；请先保存或取消，再打开其它角色（已保留当前草稿，未发送命令）"
+		case !c.roleEdit.BuiltinTemplate:
 			c.notice = "当前角色有未保存的成员修改；请先保存或取消，再切换到内置角色编辑（已保留当前草稿，未发送命令）"
 		}
 		return nil
@@ -306,7 +313,8 @@ func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
 // 仅 RoleCatalogEditable=true 的 engine 后端允许；LocalEngine 明确记录只读原因且不建草稿。
 // 初始为 1 个成员空行（默认选首个 available 实例）、Sandbox=read-only、Scope=user，
 // Approval=never（只读固定）、Schema=none、Owns=[]/OwnsText=""；名称/ID/Prompt 待用户填写；
-// 保存由 save-role-template 后端校验后落盘。
+// 保存由 save-role-template 后端校验后落盘。已有未保存草稿（含新建草稿本身）时不重新开始，只保留草稿并
+// 提示先保存/取消（零命令）；干净草稿/无草稿仍按既有路径打开。
 func (c *M3Controller) OpenNewRoleEditor() error {
 	m1v := c.m1.View()
 	if !m1v.RoleCatalogEditable {
@@ -320,10 +328,15 @@ func (c *M3Controller) OpenNewRoleEditor() error {
 	}
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.roleEdit != nil && c.roleEdit.Dirty {
+		c.roleDelete = nil
+		c.notice = "当前有未保存的角色草稿；请先保存或取消，再新建自定义角色（已保留当前草稿，未发送命令）"
+		return nil
+	}
 	c.roleEdit = draft
 	c.roleDelete = nil
 	c.notice = ""
-	c.mu.Unlock()
 	return nil
 }
 
@@ -761,6 +774,8 @@ func (c *M3Controller) SaveRoleDraft() error {
 // RestoreRoleDefault 发送精确的 ui.Command{Kind:"restore-role-default", Fields:{role,scope,workspace}}；
 // scope 可为 user|workspace|空=effective。成功不清本地投影（由下一次 View 读真实投影），若当前草稿正是
 // 该角色则一并关闭；失败不改草稿、真实错误由 M1 Notice 展示。不可编辑后端（LocalEngine）拒绝发命令。
+// 若当前有未保存草稿会因「恢复默认」被丢弃（同角色草稿，或未保存的新建草稿可能占用该 ID），则保留草稿并
+// 提示先保存/取消，不发命令；编辑其它角色时的脏草稿不受影响，仍可恢复该内置角色默认。
 func (c *M3Controller) RestoreRoleDefault(roleID, scope string) error {
 	roleID = strings.TrimSpace(roleID)
 	scope = strings.TrimSpace(scope)
@@ -778,6 +793,18 @@ func (c *M3Controller) RestoreRoleDefault(roleID, scope string) error {
 		return c.recordNotice(fmt.Errorf("角色模板 %q 当前不可恢复默认：仅 engine 后端且仅内置 analyst/coder/reviewer 可配置成员（LocalEngine 只读），未发送任何命令", roleID))
 	}
 	c.mu.Lock()
+	if c.roleEdit != nil && c.roleEdit.Dirty {
+		if c.roleEdit.Create {
+			c.notice = "当前有未保存的新建角色草稿；请先保存或取消，再恢复默认（已保留当前草稿，未发送任何命令）"
+			c.mu.Unlock()
+			return nil
+		}
+		if c.roleEdit.RoleID == roleID {
+			c.notice = "当前角色有未保存修改；请先保存或取消，再恢复默认（已保留当前草稿，未发送任何命令）"
+			c.mu.Unlock()
+			return nil
+		}
+	}
 	c.notice = ""
 	c.mu.Unlock()
 	cmd := Command{Kind: "restore-role-default", Fields: map[string]string{
