@@ -363,14 +363,29 @@ func TestRound130OrphanDirtyDraftRemainsVisibleAndCancellable(t *testing.T) {
 		t.Fatalf("进入角色面板/孤儿提示/被拦下打开不得发送命令：%+v", eng.cmds)
 	}
 
-	// 「取消」必须可点并真正脱困：清掉孤儿草稿与拦截 Notice，之后能正常打开其它角色（干净新草稿）。
+	// 孤儿脏草稿同样受取消确认保护：首次「取消」只显示放弃确认并保留草稿；「确认放弃并取消」才清掉
+	// 孤儿草稿与拦截 Notice，之后能正常打开其它角色（干净新草稿）。全程零命令。
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("孤儿编辑卡「取消」应可直接点击：%v；texts=%v", err, tt.Texts())
 	}
 	bump()
 	tt.Frame()
+	e = c.View().RoleEdit
+	if e == nil || e.RoleID != "uxcheck" || !e.Dirty || e.Name != "体验检查（未保存草稿）" {
+		t.Fatalf("孤儿脏草稿首次取消不得直接丢弃，应保留等待确认：%+v", e)
+	}
+	joined = strings.Join(tt.Texts(), "\n")
+	for _, want := range []string{"放弃未保存修改？", "确认放弃并取消", "继续编辑"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("孤儿脏草稿取消确认区应显示 %q；texts=%v", want, tt.Texts())
+		}
+	}
+	if len(eng.cmds) != 0 {
+		t.Fatalf("孤儿草稿首次取消确认不得发送命令：%+v", eng.cmds)
+	}
+	p46TesterClickScrolling(t, tt, bump, "确认放弃并取消")
 	if c.View().RoleEdit != nil || c.View().Notice != "" {
-		t.Fatalf("取消后孤儿草稿与 Notice 应清空：edit=%+v notice=%q", c.View().RoleEdit, c.View().Notice)
+		t.Fatalf("确认放弃后孤儿草稿与 Notice 应清空：edit=%+v notice=%q", c.View().RoleEdit, c.View().Notice)
 	}
 	if err := c.OpenRoleEditor("coder"); err != nil {
 		t.Fatalf("取消孤儿草稿后打开 coder 失败：%v", err)

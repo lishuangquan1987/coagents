@@ -274,6 +274,11 @@ type m3RoleTeamSignals struct {
 	pendingRestoreRole      string
 	pendingRestoreSource    string
 	pendingRestoreWorkspace string
+	// pendingDiscardKey 是“取消（放弃未保存修改）”的 UI-only 待确认编辑器 key（新建固定 "create"、
+	// 编辑 "role:<ID>"；空串=无待确认，不能把默认空值当成匹配新建草稿的空 RoleID）。脏草稿首次点取消
+	// 只设置它并请求重绘（零命令）；确认区「继续编辑」保留草稿，「确认放弃并取消」才调用既有
+	// CloseRoleEditor。草稿变干净/切换编辑器/关闭时由渲染校验清除；干净草稿取消仍直接关闭。
+	pendingDiscardKey string
 	// scrollEpoch 是 UI-only 的响应式滚动请求代次：每次点击角色入口（即使打开的是同一个已打开角色、
 	// View.RoleEdit 值完全没变）都以 Signal.Update 递增，立即通知角色区 DynamicOn 重算签名并重渲染；
 	// 否则签名不变不会重跑编辑卡，挂起要等下一次 rev tick/草稿修改才生效。
@@ -319,6 +324,28 @@ func (s *m3RoleTeamSignals) clearRestoreConfirm() {
 		return
 	}
 	s.pendingRestoreRole, s.pendingRestoreSource, s.pendingRestoreWorkspace = "", "", ""
+}
+
+// clearDiscardConfirm 只丢弃“取消脏草稿”的本地待确认标记，零命令、不改草稿。
+func (s *m3RoleTeamSignals) clearDiscardConfirm() {
+	if s != nil {
+		s.pendingDiscardKey = ""
+	}
+}
+
+// m3RoleEditDiscardKey 返回角色编辑草稿的丢弃确认身份：新建草稿（恒 Create=true）没有稳定 RoleID，
+// 用固定 "create"；已有角色按 RoleID。空 RoleID 的异常非新建草稿返回空串（不进入待确认状态）。
+func m3RoleEditDiscardKey(edit *RoleEditView) string {
+	if edit == nil {
+		return ""
+	}
+	if edit.Create {
+		return "create"
+	}
+	if edit.RoleID == "" {
+		return ""
+	}
+	return "role:" + edit.RoleID
 }
 
 // latestView 返回点击时最新的 M3View：根布局通过 view 接线（可能已领先渲染闭包一帧）；未接线回退参数。
@@ -376,6 +403,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 	if v.RoleEdit == nil {
 		// 编辑器未打开（打开被拒/已保存/已取消）时丢弃挂起滚动，避免下一次无关打开被旧目标带着滚。
 		sigs.pendingScrollRole = ""
+		sigs.clearDiscardConfirm()
 	}
 	if sigs.pendingRestoreRole != "" {
 		// 待确认上下文必须仍与当前视图一致（角色仍存在且可恢复、生效层与工作区未变），否则丢弃，
@@ -760,28 +788,78 @@ func renderM3RoleScopeControl(edit RoleEditView, actions M3Actions, sigs *m3Role
 }
 
 // renderM3RoleCommitButtons 渲染主保存与取消按钮；长表单在首屏顶部和表单底部各有一份，同一动作。
-func renderM3RoleCommitButtons(edit RoleEditView, actions M3Actions) {
+// 脏草稿点「取消」先进入本地二次确认（pendingDiscardKey）：待确认期间这里不渲染保存/取消，避免
+// 误保存或第二次取消；干净草稿取消仍直接关闭。取消点击取 latestView，刚输入尚未重绘的脏稿也会被保护。
+func renderM3RoleCommitButtons(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
+	editKey := m3RoleEditDiscardKey(&edit)
+	if sigs != nil && sigs.pendingDiscardKey != "" && sigs.pendingDiscardKey == editKey && edit.Dirty {
+		return
+	}
 	ant.Button(m3RoleEditorSaveLabel(edit), ant.Primary(), ant.OnClick(func() {
 		if actions.SaveRoleDraft != nil {
 			_ = actions.SaveRoleDraft()
 		}
 	}))
 	ant.Button("取消", ant.OnClick(func() {
-		if actions.CloseRoleEditor != nil {
-			actions.CloseRoleEditor()
+		if sigs == nil {
+			if actions.CloseRoleEditor != nil {
+				actions.CloseRoleEditor()
+			}
+			return
 		}
+		fresh := sigs.latestView(v)
+		if fresh.RoleEdit == nil || !fresh.RoleEdit.Dirty {
+			sigs.clearDiscardConfirm()
+			if actions.CloseRoleEditor != nil {
+				actions.CloseRoleEditor()
+			}
+			return
+		}
+		if key := m3RoleEditDiscardKey(fresh.RoleEdit); key != "" {
+			sigs.pendingDiscardKey = key
+		}
+		sigs.refresh()
 	}))
+}
+
+// renderM3RoleDiscardConfirm 渲染“取消脏草稿”的本地确认区：只说明后果与两个选择，不发送命令。
+// 「确认放弃并取消」再次用最新视图确认该角色草稿仍脏才调用既有 CloseRoleEditor；「继续编辑」只清待确认。
+func renderM3RoleDiscardConfirm(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
+	ui.Column().Style(
+		style.Width(style.Fill), style.Gap(4), style.Padding(8),
+		style.Background(consoleBgSurface), style.Radius(8), style.BorderWidth(1), style.BorderColor(consoleBorder),
+	).Children(func() {
+		ant.Paragraph("放弃未保存修改？", ant.TextStrong())
+		ant.Paragraph("取消后将丢弃当前角色草稿（尚未写入模板，丢弃后不可恢复）。如仍需保留修改，请点「继续编辑」。", ant.TextSecondary())
+		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Button("确认放弃并取消", ant.Danger(), ant.OnClick(func() {
+				editKey := sigs.pendingDiscardKey
+				sigs.clearDiscardConfirm()
+				fresh := sigs.latestView(v)
+				if fresh.RoleEdit != nil && fresh.RoleEdit.Dirty && m3RoleEditDiscardKey(fresh.RoleEdit) == editKey {
+					if actions.CloseRoleEditor != nil {
+						actions.CloseRoleEditor()
+					}
+				}
+				sigs.refresh()
+			}))
+			ant.Button("继续编辑", ant.OnClick(func() {
+				sigs.clearDiscardConfirm()
+				sigs.refresh()
+			}))
+		})
+	})
 }
 
 // renderM3RoleEditorTopActions 为长表单提供首屏主操作条：保存范围与保存/取消不必滚到表单底部才可见。
 // 底部仍保留保存/取消（编辑完可直接点），不改变任何按钮文案、回调、草稿或后端语义。
-func renderM3RoleEditorTopActions(edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
+func renderM3RoleEditorTopActions(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	if !m3RoleEditorLongForm(edit) {
 		return
 	}
 	ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 		renderM3RoleScopeControl(edit, actions, sigs)
-		renderM3RoleCommitButtons(edit, actions)
+		renderM3RoleCommitButtons(v, edit, actions, sigs)
 	})
 }
 
@@ -825,7 +903,15 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 	}
 	card := consoleCard(title, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			editKey := m3RoleEditDiscardKey(&edit)
+			if sigs.pendingDiscardKey != "" && (sigs.pendingDiscardKey != editKey || !edit.Dirty) {
+				// 草稿已保存/关闭/换了角色：丢弃确认上下文失效，静默清除（零命令）。
+				sigs.clearDiscardConfirm()
+			}
 			renderM3RoleEditDraftStatus(edit)
+			if sigs.pendingDiscardKey != "" && sigs.pendingDiscardKey == editKey && edit.Dirty {
+				renderM3RoleDiscardConfirm(v, edit, actions, sigs)
+			}
 			if sigs.scope.Peek() != edit.Scope {
 				sigs.scope.Set(edit.Scope)
 			}
@@ -835,7 +921,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				} else {
 					ant.Paragraph("只修改名称/Prompt/Sandbox/启用状态、成员与高级字段（schema/owns）；角色 ID 与作用域（scope）不可更改。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
 				}
-				renderM3RoleEditorTopActions(edit, actions, sigs)
+				renderM3RoleEditorTopActions(v, edit, actions, sigs)
 				// 长表单把「添加成员」紧贴首屏主操作条下方：底部角色坞在角色数多时可能换行变高，
 				// 成员标题行在 1024×768 可能仍被遮挡；顶部入口不依赖下方滚动位置，始终首屏可点。
 				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
@@ -905,7 +991,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				}
 			} else if edit.BuiltinTemplate {
 				ant.Paragraph("只修改名称/Prompt/启用状态与保存范围；角色 ID/Sandbox 固定，成员由“编辑成员”配置。保存只写角色模板文件，不调用 Engine、不改已冻结会话/旧 run；仅影响下一次新建会话。", ant.TextSecondary())
-				renderM3RoleEditorTopActions(edit, actions, sigs)
+				renderM3RoleEditorTopActions(v, edit, actions, sigs)
 				if sigs.roleID.Peek() != edit.RoleID {
 					sigs.roleID.Set(edit.RoleID)
 				}
@@ -953,7 +1039,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				if !m3RoleEditorLongForm(edit) {
 					renderM3RoleScopeControl(edit, actions, sigs)
 				}
-				renderM3RoleCommitButtons(edit, actions)
+				renderM3RoleCommitButtons(v, edit, actions, sigs)
 			})
 		})
 	})

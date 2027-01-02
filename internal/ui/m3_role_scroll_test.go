@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	myui "github.com/egoist/mygo/ui"
@@ -223,12 +224,35 @@ func TestRound124AutoScrollOnlyOnce(t *testing.T) {
 	if e := c.View().RoleEdit; e == nil || e.RoleID != "uxcheck" || e.Name != "体验检查（已改）" {
 		t.Fatalf("滚动/重渲染后草稿应保留且反映本次编辑：%+v", e)
 	}
-	// 回到顶部取消（既有双向滚动 helper）。
+	// 草稿已脏：首次点取消只打开二次确认（零命令、草稿保留）；「继续编辑」保留修改，再次取消并「确认放弃并取消」才关闭。
 	p46TesterClickScrolling(t, tt, bump, "取消")
-	if c.View().RoleEdit != nil {
-		t.Fatalf("取消后应关闭编辑草稿：%+v", c.View().RoleEdit)
+	e := c.View().RoleEdit
+	if e == nil || !e.Dirty || e.RoleID != "uxcheck" || e.Name != "体验检查（已改）" {
+		t.Fatalf("脏草稿首次取消不得直接丢弃修改，应保留原草稿：%+v", e)
 	}
 	if len(eng.cmds) != 0 {
-		t.Fatalf("打开/滚动/取消不得发送命令：%+v", eng.cmds)
+		t.Fatalf("打开/滚动/首次取消确认不得发送命令：%+v", eng.cmds)
+	}
+	joined := strings.Join(tt.Texts(), "\n")
+	for _, want := range []string{"放弃未保存修改？", "确认放弃并取消", "继续编辑"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("脏草稿取消确认区应显示 %q；texts=%v", want, tt.Texts())
+		}
+	}
+	p46TesterClickScrolling(t, tt, bump, "继续编辑")
+	e = c.View().RoleEdit
+	if e == nil || !e.Dirty || e.Name != "体验检查（已改）" {
+		t.Fatalf("继续编辑应保留全部未保存修改：%+v", e)
+	}
+	if strings.Contains(strings.Join(tt.Texts(), "\n"), "确认放弃并取消") {
+		t.Fatalf("继续编辑后取消确认区应消失：texts=%v", tt.Texts())
+	}
+	p46TesterClickScrolling(t, tt, bump, "取消")
+	p46TesterClickScrolling(t, tt, bump, "确认放弃并取消")
+	if c.View().RoleEdit != nil {
+		t.Fatalf("确认放弃并取消后应关闭编辑草稿：%+v", c.View().RoleEdit)
+	}
+	if len(eng.cmds) != 0 {
+		t.Fatalf("打开/滚动/取消确认/放弃/关闭均不得发送命令：%+v", eng.cmds)
 	}
 }
