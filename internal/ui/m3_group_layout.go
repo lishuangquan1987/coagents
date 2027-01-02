@@ -65,7 +65,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 	openRoles := func(roleID string) {
 		panelSig.Set(m3GroupPanelRoles)
 		if roleID != "" && actions.OpenRoleEditor != nil {
-			roleSigs.pendingScrollRole = roleID
+			roleSigs.requestScroll(roleID)
 			actions.OpenRoleEditor(roleID)
 		}
 	}
@@ -204,7 +204,8 @@ func renderM3GroupPanelHeader(title, desc string, panelSig *ui.Signal[string]) {
 
 // renderM3GroupRoleDock 渲染底部输入框上方的角色行：只读展示每个角色及其真实成员数，点击角色
 // 或「管理角色」打开角色面板（增删改查/成员与实例编辑复用既有 renderM3RoleTeams）。
-// 点击具体角色还会打开其编辑草稿；roleSigs.pendingScrollRole 让编辑卡挂载时滚入视口（下方角色也能立即可见）。
+// 点击具体角色还会打开其编辑草稿；roleSigs.requestScroll 记录目标并响应式递增 UI-only 代次，
+// 让编辑卡挂载时滚入视口（下方角色、甚至已打开的同角色重击都能立即可见）。
 func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, roleSigs *m3RoleTeamSignals, panelSig *ui.Signal[string]) {
 	ui.DynamicOn(func() string { return m3GroupRoleDockSignature(snapshot()) }, func(string) {
 		v := snapshot()
@@ -229,9 +230,7 @@ func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, roleSigs *
 					ant.Button(label, ant.Size(ant.Small), ant.OnClick(func() {
 						panelSig.Set(m3GroupPanelRoles)
 						if actions.OpenRoleEditor != nil {
-							if roleSigs != nil {
-								roleSigs.pendingScrollRole = t.ID
-							}
+							roleSigs.requestScroll(t.ID)
 							actions.OpenRoleEditor(t.ID)
 						}
 					}))
@@ -271,7 +270,7 @@ func renderM3GroupRolesPanel(snapshot func() M3View, actions M3Actions, roleSigs
 		})
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.Gap(8)).Children(func() {
 			ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-				ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
+				ui.DynamicOn(func() string { return m3RoleTeamsRenderSignature(snapshot(), roleSigs) }, func(string) {
 					renderM3RoleTeams(snapshot(), actions, roleSigs)
 				})
 			})

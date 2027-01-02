@@ -87,6 +87,22 @@ func m3RoleTeamsSignature(v M3View) string {
 	return string(b)
 }
 
+// m3RoleTeamsRenderSignature 在视图签名之外读取 UI-only 的响应式滚动请求代次：点击角色坞/角色动态/
+// 角色行打开同一个已打开角色时视图值可能完全不变，仅靠 m3RoleTeamsSignature 不会触发 DynamicOn
+// 重渲染，编辑卡就不会消费挂起滚动。读取 scrollEpoch Signal 使该闭包订阅点击递增，本区只在这种情况下
+// 立即重渲染一次；命令/投影/草稿语义不变。
+func m3RoleTeamsRenderSignature(v M3View, sigs *m3RoleTeamSignals) string {
+	base := m3RoleTeamsSignature(v)
+	if sigs == nil {
+		return base
+	}
+	var epoch uint64
+	if sigs.scrollEpoch != nil {
+		epoch = sigs.scrollEpoch.Get()
+	}
+	return fmt.Sprintf("%s|scroll:%d", base, epoch)
+}
+
 // cloneDriverInstances 深拷贝发现实例切片（含 Missing/Models），M3View.DiscoveryInstances 不与投影共享底层数组。
 func cloneDriverInstances(in []DriverInstance) []DriverInstance {
 	if in == nil {

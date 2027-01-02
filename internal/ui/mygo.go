@@ -1072,7 +1072,7 @@ func renderM3Root(initial M3View, controller *M3Controller, actions M3Actions, r
 						// 否则其内部 hover/focus/open 信号会被重置，悬停边框闪烁且下拉刚打开就收起。
 						roleAnchor = ui.Column().Style(style.Width(style.Fill), style.Gap(0))
 						roleAnchor.Children(func() {
-							ui.DynamicOn(func() string { return m3RoleTeamsSignature(snapshot()) }, func(string) {
+							ui.DynamicOn(func() string { return m3RoleTeamsRenderSignature(snapshot(), roleSigs) }, func(string) {
 								v := snapshot()
 								renderM3RoleTeams(v, actions, roleSigs)
 							})

@@ -225,6 +225,10 @@ type m3RoleTeamSignals struct {
 	// pendingScrollRole 是本次 UI 点击要打开的角色编辑：只由角色坞/角色动态/角色行点击写入，
 	// 下一次渲染到该角色编辑器时把编辑卡滚入视口并清零。它不是业务状态，不参与投影/命令/持久化。
 	pendingScrollRole string
+	// scrollEpoch 是 UI-only 的响应式滚动请求代次：每次点击角色入口（即使打开的是同一个已打开角色、
+	// View.RoleEdit 值完全没变）都以 Signal.Update 递增，立即通知角色区 DynamicOn 重算签名并重渲染；
+	// 否则签名不变不会重跑编辑卡，挂起要等下一次 rev tick/草稿修改才生效。
+	scrollEpoch *ui.Signal[uint64]
 }
 
 func newM3RoleTeamSignals() *m3RoleTeamSignals {
@@ -232,6 +236,19 @@ func newM3RoleTeamSignals() *m3RoleTeamSignals {
 		scope: ui.NewSignal("user"), roleID: ui.NewSignal(""), name: ui.NewSignal(""),
 		prompt: ui.NewSignal(""), sandbox: ui.NewSignal("read-only"), enabled: ui.NewSignal("true"),
 		schema: ui.NewSignal("none"), approval: ui.NewSignal("never"), ownsText: ui.NewSignal(""),
+		scrollEpoch: ui.NewSignal[uint64](0),
+	}
+}
+
+// requestScroll 记录一次角色入口点击的滚动目标并响应式递增 UI-only 代次，保证同一角色已打开且
+// 视图值未变时角色区立即重渲染一次来消费挂起（无需等下一个 rev tick）；不发送命令、不修改投影。
+func (s *m3RoleTeamSignals) requestScroll(roleID string) {
+	if s == nil {
+		return
+	}
+	s.pendingScrollRole = roleID
+	if s.scrollEpoch != nil {
+		s.scrollEpoch.Update(func(n uint64) uint64 { return n + 1 })
 	}
 }
 
@@ -330,7 +347,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ant.Button("编辑角色", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
-						sigs.pendingScrollRole = rt.ID
+						sigs.requestScroll(rt.ID)
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
@@ -347,14 +364,14 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 				if m3RoleBuiltinTemplateActions(rt) {
 					ant.Button("编辑角色", ant.OnClick(func() {
 						if actions.OpenBuiltinTemplateEditor != nil {
-							sigs.pendingScrollRole = rt.ID
+							sigs.requestScroll(rt.ID)
 							actions.OpenBuiltinTemplateEditor(rt.ID)
 						}
 					}))
 				}
 				ant.Button("编辑成员", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
-						sigs.pendingScrollRole = rt.ID
+						sigs.requestScroll(rt.ID)
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
