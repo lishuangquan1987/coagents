@@ -8,7 +8,8 @@ import (
 
 // TestRound128RoleMemberAdd1024CreateClickable（Round7，关闭 Round127 审核 O1）：1024×768 新建自定义角色时，
 // 「添加成员」必须完整位于底部角色坞/发送区上方且可直接点击追加成员。使用 10 个角色（round124RoleProjection）
-// 让底部角色坞换行变高，复现 reviewer 指出的 4+ 角色场景；Add 置于长表单顶部主操作条下方，不随下方内容/坞高度失效。
+// 让底部角色坞换行变高，覆盖创建首个自定义角色后（4 模板）及 4~10 角色场景；Add 固定在长表单顶部主操作条
+// 下方，不随下方成员区内容/角色坞高度失效。
 func TestRound128RoleMemberAdd1024CreateClickable(t *testing.T) {
 	eng := &m3RoleCreateFake{m3FakeEngine: &m3FakeEngine{proj: round124RoleProjection()}}
 	c := NewM3Controller(eng)

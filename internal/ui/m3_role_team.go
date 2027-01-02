@@ -230,10 +230,21 @@ func (c *M3Controller) OpenRoleEditor(roleID string) error {
 	// 打开编辑器是新的本地操作：清掉之前遗留的本地错误提示，使 Notice 反映本次操作。
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 同一角色已有未保存草稿时，从角色坞/编辑入口再次打开不得重建并静默覆盖用户输入：
+	// 保留原草稿继续保存或取消；若入口想切换到另一种编辑视图，仅提示先保存/取消（零命令）。
+	if c.roleEdit != nil && !c.roleEdit.Create && c.roleEdit.RoleID == roleID && c.roleEdit.Dirty {
+		mismatch := c.roleEdit.BuiltinTemplate
+		c.roleDelete = nil
+		c.notice = ""
+		if mismatch {
+			c.notice = "当前角色有未保存的内置角色修改；请先保存或取消，再切换到成员编辑（已保留当前草稿，未发送命令）"
+		}
+		return nil
+	}
 	c.roleEdit = draft
 	c.roleDelete = nil
 	c.notice = ""
-	c.mu.Unlock()
 	return nil
 }
 
@@ -273,10 +284,21 @@ func (c *M3Controller) OpenBuiltinTemplateEditor(roleID string) error {
 	}
 	c.m1.clearLocalNotice()
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 同 RoleID 未保存草稿同样不得被内置模板入口静默覆盖：同视图重开只保留并供外层重滚；
+	// 成员草稿切到内置模板编辑则提示先保存/取消（草稿保留，零命令）。
+	if c.roleEdit != nil && !c.roleEdit.Create && c.roleEdit.RoleID == roleID && c.roleEdit.Dirty {
+		mismatch := !c.roleEdit.BuiltinTemplate
+		c.roleDelete = nil
+		c.notice = ""
+		if mismatch {
+			c.notice = "当前角色有未保存的成员修改；请先保存或取消，再切换到内置角色编辑（已保留当前草稿，未发送命令）"
+		}
+		return nil
+	}
 	c.roleEdit = draft
 	c.roleDelete = nil
 	c.notice = ""
-	c.mu.Unlock()
 	return nil
 }
 

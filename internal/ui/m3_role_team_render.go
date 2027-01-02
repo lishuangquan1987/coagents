@@ -586,14 +586,32 @@ func renderM3RoleEditorTopActions(edit RoleEditView, actions M3Actions, sigs *m3
 	})
 }
 
+// renderM3RoleEditDraftStatus 在编辑卡顶部展示草稿状态：Dirty 由 controller 草稿 setter 维护，界面此前
+// 仅靠按钮/标题无法看出是否有未保存修改；提示行不取代保存/取消，也不改命令语义。
+// 状态行在干净/脏两种状态下都渲染同一子元素结构、只换标签/文案：若首键后才插入新行，会改变控件树并让
+// 正在逐键输入的字段丢焦点（P49/P50 owns 逐键测试实测）；常驻行避免编辑时布局跳动。
+func renderM3RoleEditDraftStatus(edit RoleEditView) {
+	ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
+		status := "草稿未改动：保存前修改只留在本地草稿。"
+		if edit.Dirty {
+			ant.Tag("未保存修改", ant.TagWarning())
+			status = "保存或取消前不会写入角色模板；再次打开同一角色会保留当前草稿。"
+		} else {
+			ant.Tag("草稿未改动")
+		}
+		ant.Paragraph(status, ant.TextSecondary()).Style(style.FontSize(12))
+	})
+}
+
 // renderM3RoleEditor 渲染当前角色的内联编辑区：新建/编辑自定义角色显示名称/Prompt/Sandbox/成员/
 // 输出 Schema/只读审批策略/owns 白名单（编辑已有自定义角色另有启用/停用；ID/作用域只读不可改；
 // 新建 ID 可填、恒启用且 approval 固定 never，schema/owns 可在创建时选填默认 none/[]）；内置角色保持
 // 既有成员编辑，内置模板编辑显示名称/Prompt/启用停用（Sandbox 只读、无成员区、高级字段只读展示不可编辑）。
 // 每成员一行 localId / 可用实例 / 模型 / 移除。长表单（新建/自定义/内置模板）在说明下方有首屏主操作条
-// （保存范围+保存/取消），底部仍保留保存/取消；新建/自定义的成员区排在高级字段（schema/owns）之前，
-// 成员区标题行提供「添加成员」（不再埋在高级字段/表单底部）；成员短表单在成员区标题行提供添加成员，
-// 底部保留保存范围、保存/取消。信号从 View.RoleEdit 单向回填并回写草稿。
+// （保存范围+保存/取消），底部仍保留保存/取消；新建/自定义的成员区排在高级字段（schema/owns）之前。
+// 「添加成员」入口：新建/自定义长表单固定在顶部主操作条下方（不随下方成员行/角色坞滚动或换行失效），
+// 长表单成员区标题行不再重复显示；内置成员短表单在成员区标题行显示。成员行/高级字段按内容滚动，
+// 底部保留保存范围（短表单）或保存/取消（长表单顶部条原样）。信号从 View.RoleEdit 单向回填并回写草稿。
 func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals) {
 	instItems := m3RoleInstanceOptions(v.DiscoveryInstances)
 	title := "编辑成员 · " + edit.RoleID
@@ -608,6 +626,7 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 	}
 	card := consoleCard(title, func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+			renderM3RoleEditDraftStatus(edit)
 			if sigs.scope.Peek() != edit.Scope {
 				sigs.scope.Set(edit.Scope)
 			}
@@ -620,13 +639,12 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				renderM3RoleEditorTopActions(edit, actions, sigs)
 				// 长表单把「添加成员」紧贴首屏主操作条下方：底部角色坞在角色数多时可能换行变高，
 				// 成员标题行在 1024×768 可能仍被遮挡；顶部入口不依赖下方滚动位置，始终首屏可点。
-				ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
 					ant.Button("添加成员", ant.OnClick(func() {
 						if actions.AddRoleMember != nil {
 							actions.AddRoleMember()
 						}
 					}))
-					ant.Paragraph("先添加成员，再逐行配置 localId / 实例 / 模型（localId 可留空，保存时自动生成）。", ant.TextSecondary()).Style(style.FontSize(12))
 				})
 				if sigs.roleID.Peek() != edit.RoleID {
 					sigs.roleID.Set(edit.RoleID)
@@ -660,8 +678,8 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 				})
 				ui.Column().Style(style.Gap(2), style.Width(style.Fill)).Children(func() {
 					ant.Paragraph("Prompt", ant.TextSecondary())
-					// 3 行：1024×768 新建/编辑自定义角色时，让成员标题行（含添加成员）完整落在底部角色坞上方，
-					// 首屏直接可点；Prompt 仍可滚动输入与完整保存，不影响已冻结会话/后端语义。
+					// 3 行：紧凑首屏，让顶部添加成员入口与成员区在 1024×768 尽量多露出（添加成员本身固定在顶部）；
+					// Prompt 仍可滚动输入与完整保存，不影响已冻结会话/后端语义。
 					ant.TextArea(sigs.prompt, ant.TextAreaRows(3), ant.Placeholder("该角色的提示词（必填）"), ant.OnChange(func() {
 						if actions.SetRoleDraftField != nil {
 							actions.SetRoleDraftField("prompt", sigs.prompt.Peek())
@@ -751,9 +769,9 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 	}
 }
 
-// renderM3RoleMembers 渲染成员区：标题行在成员列表之前提供「添加成员」（而不是埋在高级字段/表单底部
-// 之下），让新建自定义角色、编辑自定义角色、编辑内置角色成员三类表单都能在首屏或成员区入口直接
-// 添加成员；行内仍逐成员编辑 localId/实例/模型/移除。只消费 controller 既有 AddRoleMember/Remove...
+// renderM3RoleMembers 渲染成员区：内置成员短表单在标题行提供「添加成员」（长表单的添加入口在顶部主操作条
+// 下方，标题行不再重复）；成员区在新建/编辑自定义角色中先于高级字段（schema/owns），行内逐成员编辑
+// localId/实例/模型/移除，下方成员行与高级字段可滚动。只消费 controller 既有 AddRoleMember/Remove...
 // 草稿回调，不改保存命令或权限语义。
 func renderM3RoleMembers(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals, instItems []ant.SelectItem[string]) {
 	ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {

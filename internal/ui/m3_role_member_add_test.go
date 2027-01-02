@@ -6,10 +6,11 @@ import (
 	myui "github.com/egoist/mygo/ui"
 )
 
-// TestRound127RoleMemberAddVisibleFirstScreen（Round6 UX）：新建自定义角色、编辑自定义角色、编辑内置角色成员
-// 三类表单的「添加成员」不再埋在高级字段/表单底部之下：它位于成员区标题行（成员列表之前），在 1584×1067
-// 首屏可见，可直接点击追加成员（零命令）；自定义角色表单中成员区在高级字段（schema/owns）之前，便于先配置
-// 成员再调整高级字段。旧代码中 custom/create 的高级字段先于成员区、添加成员在表单底部，首屏不可达（红测成立）。
+// TestRound127RoleMemberAddVisibleFirstScreen（Round6/7 UX）：新建自定义角色、编辑自定义角色、编辑内置角色成员
+// 三类表单在 1584×1067 首屏都能直接点「添加成员」追加成员（零命令）。最终 Round128 布局：新建/自定义长表单
+// 的添加按钮固定在顶部主操作条下方（不依赖下方成员区/角色坞高度）；内置成员短表单的添加按钮在成员区标题行。
+// 长表单成员区仍排在高级字段（schema/owns）之前。旧代码中 custom/create 的高级字段先于成员区、添加成员在
+// 表单底部（4 成员时首屏不可达），红测成立。
 func TestRound127RoleMemberAddVisibleFirstScreen(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -56,7 +57,7 @@ func TestRound127RoleMemberAddVisibleFirstScreen(t *testing.T) {
 			proj := round124RoleProjection()
 			if tc.extraMembers > 0 {
 				// 再给体验检查追加 3 个成员（共 4 行）：旧布局中「添加成员」在高级字段+全部成员行之后，
-				// 首屏不可达；新布局成员区标题行在高级字段之前，4 行成员时「添加成员」仍首屏可见。
+				// 首屏不可达；最终布局 Add 固定在长表单顶部主操作条下方（成员区仍先于高级字段），4 行成员时仍首屏可见。
 				for i := range proj.RoleTemplates {
 					if proj.RoleTemplates[i].ID != "uxcheck" {
 						continue
@@ -99,14 +100,14 @@ func TestRound127RoleMemberAddVisibleFirstScreen(t *testing.T) {
 				t.Fatalf("编辑标题应在首屏：title=%+v send=%+v", titleR, sendR)
 			}
 			if addR.Y < 0 || addR.Y+addR.H > sendR.Y {
-				t.Fatalf("%s：成员区标题行的「添加成员」应首屏可见（在固定发送区之上），不需要滚到高级字段/表单底部：add=%+v send=%+v texts=%v", tc.name, addR, sendR, tt.Texts())
+				t.Fatalf("%s：「添加成员」入口应首屏可见（长表单在顶部主操作条下方、内置成员在标题行；在固定发送区之上），不需要滚到高级字段/成员列表/表单底部：add=%+v send=%+v texts=%v", tc.name, addR, sendR, tt.Texts())
 			}
 			if tc.checkAdv {
 				if scopeR, scopeOK := tt.Find("保存范围"); !scopeOK || scopeR.Y >= addR.Y {
-					t.Fatalf("%s：顶部保存范围应仍在成员区之前：scope=%+v(%v) add=%+v", tc.name, scopeR, scopeOK, addR)
+					t.Fatalf("%s：顶部保存范围应仍在「添加成员」入口之前：scope=%+v(%v) add=%+v", tc.name, scopeR, scopeOK, addR)
 				}
 				if schemaR, schemaOK := tt.Find("输出 Schema"); !schemaOK || addR.Y >= schemaR.Y {
-					t.Fatalf("%s：成员区应在高级字段（输出 Schema）之前，先配置成员再调整高级字段：add=%+v schema=%+v(%v) texts=%v", tc.name, addR, schemaR, schemaOK, tt.Texts())
+					t.Fatalf("%s：成员区（标题/成员行）仍应先于高级字段（输出 Schema），先配置成员再调整高级字段：add=%+v schema=%+v(%v) texts=%v", tc.name, addR, schemaR, schemaOK, tt.Texts())
 				}
 			}
 			before := len(e.Members)
