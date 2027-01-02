@@ -809,7 +809,8 @@ func renderM3RoleEditor(v M3View, edit RoleEditView, actions M3Actions, sigs *m3
 func renderM3RoleMembers(v M3View, edit RoleEditView, actions M3Actions, sigs *m3RoleTeamSignals, instItems []ant.SelectItem[string]) {
 	ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
 		ant.Paragraph(fmt.Sprintf("成员（%d）", len(edit.Members)), ant.TextStrong())
-		ant.Paragraph("可添加多个成员/实例；成员 ID 可留空，保存时自动生成", ant.TextSecondary()).Style(style.FontSize(12))
+		// 标题行只提示多成员与每行可配的实例/模型；留空自动生成 ID 的细节由下方统一说明，避免重复同一句。
+		ant.Paragraph("可添加多个成员/实例；每行可选实例与模型", ant.TextSecondary()).Style(style.FontSize(12))
 		ui.Row().Style(style.Grow(1)).Children(func() {})
 		if !m3RoleEditorLongForm(edit) {
 			ant.Button("添加成员", ant.OnClick(func() {

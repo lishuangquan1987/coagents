@@ -558,7 +558,8 @@ func m3GroupChatRenderSignature(v M3View) string {
 	for _, rt := range v.RoleTemplates {
 		fmt.Fprintf(&b, "|rt=%s/%s/%t/%q/%d", rt.ID, rt.Name, rt.Enabled, rt.Error, len(rt.Members))
 		for _, m := range rt.Members {
-			fmt.Fprintf(&b, ":%s/%s/%s", m.MemberID, m.AgentID, m.Model)
+			// LocalID 是角色动态里成员的短标签（优先于 MemberID 点后段）；只改 LocalID 也应刷新角色动态。
+			fmt.Fprintf(&b, ":%s/%s/%s/%s", m.LocalID, m.MemberID, m.AgentID, m.Model)
 		}
 	}
 	for _, inst := range v.DiscoveryInstances {
@@ -651,7 +652,7 @@ func renderM3GroupRoleActivity(v M3View, openRoles func(roleID string)) {
 							// 多成员角色按真实成员逐行给出各自最新一条（作者精确匹配 MemberID）；不把某成员的活动
 							// 归给其它成员，也不因角色最新一条而掩盖其余成员的最近记录。
 							for _, mem := range t.Members {
-								memberLatest := m3GroupRoleMemberLatestActivity(v, mem.MemberID)
+								memberLatest := m3GroupRoleMemberLatestActivity(v, t.ID, mem.MemberID)
 								if memberLatest == "" {
 									memberLatest = "暂无活动记录"
 								}
@@ -752,16 +753,17 @@ func m3GroupRoleMemberLabel(mem RoleMemberSummary) string {
 	return "未命名成员"
 }
 
-// m3GroupRoleMemberLatestActivity 只接受 Author 精确等于该成员 MemberID 的真实消息；角色级/其它成员/
-// 其它角色的消息都不计入（不会把 coder.c2 的进度错归给 coder.c1）。没有记录返回空。
-func m3GroupRoleMemberLatestActivity(v M3View, memberID string) string {
+// m3GroupRoleMemberLatestActivity 只接受「属于该角色且 Author 精确等于该成员 MemberID」的真实消息；
+// 角色级/其它成员/其它角色的消息都不计入（不会把 coder.c2 的进度错归给 coder.c1，也不会把畸形旧数据
+// Author=coder.c1、Role=reviewer 的消息同时算进 coder.c1 与 reviewer）。没有记录返回空。
+func m3GroupRoleMemberLatestActivity(v M3View, roleID, memberID string) string {
 	memberID = strings.TrimSpace(memberID)
 	if memberID == "" {
 		return ""
 	}
 	for i := len(v.Bubbles) - 1; i >= 0; i-- {
 		b := v.Bubbles[i]
-		if b.Message.Author == "user" || b.Message.Author == "system" {
+		if !m3GroupRoleBubbleBelongsToRole(b, roleID) {
 			continue
 		}
 		if strings.TrimSpace(b.Message.Author) != memberID {

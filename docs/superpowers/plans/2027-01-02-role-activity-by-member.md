@@ -19,6 +19,7 @@
 **独立审核：** reviewer-r132 **通过；无 blocker / major；必须修项无**。独立复跑 Round132 targeted 2/2 PASS；全量 internal/ui PASS 104.345s；M3GroupLayout*/Round124 共 13 项 PASS；go vet/gofmt/diff --check 干净；旧 HEAD `4c0e50b` detached worktree+新测 overlay 主测 L57 FAIL（缺逐成员行），Error 测试旧码 PASS（仅回归护栏）；临时树清理；指纹与主控一致。离线探针（临时已清理）：1584/1024×768/1024×600/640×900 无横向溢出，Align Start 正常；4 成员+其它活动在 1024×768 占高约 390px，聊天被下推但可滚动；640×900 第三角色卡进入滚动区；空 MemberID、摘要回退、42 字截断、user/system、角色级、旧成员、跨角色同名 c1 均符合预期。**Observation/可选（非阻塞，未改）**：①member 匹配只看 Author 不看 Role：畸形旧数据 Author=coder.c1、Role=reviewer 会双归属 coder.c1 与 reviewer 最新；真实引擎 Role 由 Author 派生，当前不可达，可加护栏；②渲染签名未含 LocalID（依赖 MemberID=role.localID 不变量，当前恒成立）；③长摘要窄卡折 3 行、成员多时首屏挤压聊天，后续可折叠/限制行数；④测试未覆盖零成员非错误、仅角色级作其它活动、摘要回退/截断、Author/Role 冲突；⑤单成员旧口径保留（已移除成员仍可显示「最新」）；多成员分支的 latest 预计算多余但开销极小。
 
 **边界/未修 backlog：**
+- **Round133 更新**：可选 Obs ①（畸形 Author/Role 冲突双归属）与②（LocalID 未入聊天渲染签名）已在 Round133 修复（见 `2027-01-02-role-activity-guard-ui-hints.md`）；③长摘要/多成员卡片折行增高、④零成员/其它活动等测试覆盖缺口、⑤单成员旧口径/预计算冗余保留。
 - 多成员逐成员行仅在 `Error=="" && len(Members)>1`；不回填/不推测运行状态，不展示模型/实例推断，仅真实 Bubbles 最新一条摘要；角色级/未知作者只作「其它活动」；摘要截断 42；不折叠/不分页，成员多或摘要长时会增高角色动态卡（可滚动，但可能挤压首屏聊天）。单成员既有「最新：…」保持不变（含旧/未知作者消息）；畸形 Author/Role 冲突未加护栏（真实引擎不可达）。
 - ①自定义角色仍不参与 engine 自动派发/审阅/终验；一角色多 coder 写包仍顺序执行；默认 Engine/新 UI 真窗真实多成员协作未重验。②角色 UX 仍有 O2 测试加严、O3 文案、命名/默认范围/按成员动态的更多交互/用户化错误等；本轮无真窗/1024 新建真窗/其它窄尺寸专项真窗；上一轮真窗尝试受 CUA 锁限制未完成，本轮未重试。③顶层 CLI 帮助陈旧文案、交付 m-1/minor-N1 不在本轮。④未跑全仓/engine/workbench 全包/race/三端/完整产品门；外部 `AGENTS.md` 未纳入；Goal active 不标 complete。
 

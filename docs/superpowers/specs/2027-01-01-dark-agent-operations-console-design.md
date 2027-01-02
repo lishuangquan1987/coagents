@@ -250,6 +250,12 @@
 - 验证要求：旧 HEAD `4c0e50b`+新测 overlay 主测应 FAIL（旧只有角色级最新），Error 回归测试旧/新均 PASS；新码 Tester 1584 验证逐成员、无记录、其它活动、不串成员/角色/用户系统、管理入口；全量 UI/GroupLayout/R124–131/P49/P50/cmd 两包/build/vet/gofmt/diffcheck 通过。本轮仅 Tester offscreen，无真窗验收。
 - 未修 backlog（见 Round132 计划）：自动工作流/一角色多 coder 写包并行/真窗真实多成员；角色 UX 其它项（O2/O3/命名/默认范围/按成员动态更多交互/用户化错误）；角色动态折叠/限行等可选优化；CLI 陈旧文案/交付 minor；不得当已完成。
 
+## 21. 角色动态按成员展示的稳健性收尾 + 成员区提示去重（Round 133）
+
+- Round132 可选 Obs ①/② 收尾：成员最新活动归属须同时满足「消息属于该角色（Role 空时取 Author 点前段）」与「Author trim 精确等于成员 MemberID」，畸形的 Author/Role 冲突消息不再进入成员行（其它活动 helper 已先判角色，亦不进入该角色其它活动）；单成员角色级「最新」仍按真实 Role 口径，可能显示该冲突消息。`m3GroupChatRenderSignature` 成员指纹纳入 LocalID（LocalID/MemberID/AgentID/Model），仅 LocalID 变化也刷新角色动态短标签（MemberID 仍用于消息归属）；真实 Compile 通常两者同改，本项属签名完备性加固。
+- O3 文案：成员区标题行改为「可添加多个成员/实例；每行可选实例与模型」，保留下方「成员 ID 可留空，保存时会自动生成（如 member1）；也可按需改成易读的短 ID。」；两处不再重复同一句，旧断言不动；成员行/回调/其它行为不变。
+- 测试覆盖：旧 HEAD `5c0ee71`+新测 overlay 三条应全 FAIL（冲突误显、LocalID 签名不变、旧标题命中）；新码 coder c1/c2 冲突负例、reviewer 最新正常、仅 LocalID 变更签名/标签刷新、MemberID 归属不变、新建表单新标题与旧重复标题移除、零命令；全量 UI/GroupLayout/R124–132/P49/P50/cmd 通过。未覆盖 Role 空合法消息与冲突消息作其它活动负例（静态核对）；保留不折叠/限行/零成员等可选 backlog；本轮仅 Tester offscreen，无真窗；自动工作流/写包并行/真窗真实多成员/命名/默认范围/用户化错误/CLI 陈旧文案/交付 minor 保持；未跑全仓/engine/workbench 全包/race/三端/完整产品门；Goal active 不完成。
+
 ### 16.1 Round 128 v2 更正（reviewer-r128 Blocker；以本节为准）
 
 - v1 仅 Prompt 4→3 行，reviewer 首轮不通过（1 Blocker）：3 角色夹具下 1024 新建 Add 可点，但创建 1 个自定义角色后（4 模板）/4~10 角色时底部角色坞换行变高，Add 仍被盖住、Click 失败。最终 v2：长表单（Create/Custom）「添加成员」紧贴首屏顶部主操作条下方独立一行（仍 actions.AddRoleMember，不依赖下方成员区/坞高度）；长表单成员标题行不再重复 Add；短表单内置成员成员区标题行仍保留 Add；Prompt 保持 3 行（BuiltinTemplate 4 行不变）；底部只留保存范围/保存取消；其它语义/旧测试不变。新 1024 测试改用 10 角色投影（角色坞换行）验证 Add 完整位于管理角色/发送区上方且直接 Click 成功、草稿 1→2 行、零命令；Round128 targeted、Round127/126/124 回归、全量 UI、cmd 两包、build/vet/gofmt/diffcheck 全 PASS（validation v2 4509B `E9E6D5FF…`，本轮无真窗 CUA，仅 Tester offscreen）。Delta/剩余观察见 summary/observation；未修 backlog 同 Round128 计划（自动流/并行调度/真窗真实多成员/O2/O3/角色 UX/CLI 陈旧文案等），不得当已完成。
