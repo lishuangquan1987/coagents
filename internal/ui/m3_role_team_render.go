@@ -268,6 +268,12 @@ type m3RoleTeamSignals struct {
 	// pendingScrollRole 是本次 UI 点击要打开的角色编辑：只由角色坞/角色动态/角色行点击写入，
 	// 下一次渲染到该角色编辑器时把编辑卡滚入视口并清零。它不是业务状态，不参与投影/命令/持久化。
 	pendingScrollRole string
+	// pendingRestore* 是“恢复默认”的 UI-only 待确认快照：首次点击只记录角色/生效层/工作区并请求重绘，
+	// 不发送命令；确认时用最新视图校验上下文一致后才调用既有 RestoreRoleDefault。角色消失、来源/工作区
+	// 变化或打开编辑草稿时清除，避免在已变化的上下文里误删覆盖。
+	pendingRestoreRole      string
+	pendingRestoreSource    string
+	pendingRestoreWorkspace string
 	// scrollEpoch 是 UI-only 的响应式滚动请求代次：每次点击角色入口（即使打开的是同一个已打开角色、
 	// View.RoleEdit 值完全没变）都以 Signal.Update 递增，立即通知角色区 DynamicOn 重算签名并重渲染；
 	// 否则签名不变不会重跑编辑卡，挂起要等下一次 rev tick/草稿修改才生效。
@@ -297,6 +303,30 @@ func (s *m3RoleTeamSignals) requestScroll(roleID string) {
 	if s.scrollEpoch != nil {
 		s.scrollEpoch.Update(func(n uint64) uint64 { return n + 1 })
 	}
+}
+
+// refresh 仅递增 UI-only 渲染代次，让角色区立即重算签名并消费 pendingRestore* 等本地展示状态；
+// 不发送命令、不改草稿/投影。
+func (s *m3RoleTeamSignals) refresh() {
+	if s != nil && s.scrollEpoch != nil {
+		s.scrollEpoch.Update(func(n uint64) uint64 { return n + 1 })
+	}
+}
+
+// clearRestoreConfirm 只丢弃“恢复默认”的本地待确认快照，零命令。
+func (s *m3RoleTeamSignals) clearRestoreConfirm() {
+	if s == nil {
+		return
+	}
+	s.pendingRestoreRole, s.pendingRestoreSource, s.pendingRestoreWorkspace = "", "", ""
+}
+
+// latestView 返回点击时最新的 M3View：根布局通过 view 接线（可能已领先渲染闭包一帧）；未接线回退参数。
+func (s *m3RoleTeamSignals) latestView(fallback M3View) M3View {
+	if s != nil && s.view != nil {
+		return s.view()
+	}
+	return fallback
 }
 
 // effectiveScrollTarget 在点击时读取最新视图（若已由根布局接线），修正渲染闭包捕获旧草稿状态的问题；
@@ -347,6 +377,18 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 		// 编辑器未打开（打开被拒/已保存/已取消）时丢弃挂起滚动，避免下一次无关打开被旧目标带着滚。
 		sigs.pendingScrollRole = ""
 	}
+	if sigs.pendingRestoreRole != "" {
+		// 待确认上下文必须仍与当前视图一致（角色仍存在且可恢复、生效层与工作区未变），否则丢弃，
+		// 由用户重新点击“恢复默认”在最新上下文下确认；不改投影、不发命令。
+		rt := findRoleTemplateSummary(v.RoleTemplates, sigs.pendingRestoreRole)
+		canRestore := false
+		if rt != nil {
+			_, canRestore = m3RoleRowActions(*rt)
+		}
+		if rt == nil || !canRestore || rt.Source != sigs.pendingRestoreSource || v.Workspace != sigs.pendingRestoreWorkspace {
+			sigs.clearRestoreConfirm()
+		}
+	}
 	deleteInRow := v.RoleDelete != nil && findRoleTemplateSummary(v.RoleTemplates, v.RoleDelete.RoleID) != nil
 	consoleCard("角色团队（多成员 / 多实例）", func() {
 		ui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
@@ -354,6 +396,7 @@ func renderM3RoleTeams(v M3View, actions M3Actions, sigs *m3RoleTeamSignals) {
 				ant.Paragraph("每个角色可配多个成员与实例；模板保存只影响后续新建会话，不改已冻结会话与旧 run。", ant.TextSecondary()).Style(style.Grow(1), style.MinWidth(280))
 				if v.RoleCatalogEditable {
 					ant.Button("新建自定义角色", ant.Primary(), ant.OnClick(func() {
+						sigs.clearRestoreConfirm()
 						sigs.requestScroll(sigs.effectiveScrollTarget(""))
 						if actions.OpenNewRoleEditor != nil {
 							actions.OpenNewRoleEditor()
@@ -422,6 +465,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 			ui.Row().Style(style.Gap(6), style.Wrap(true), style.Align(style.Center)).Children(func() {
 				ant.Button("编辑角色", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
+						sigs.clearRestoreConfirm()
 						sigs.requestScroll(sigs.effectiveScrollTarget(rt.ID))
 						actions.OpenRoleEditor(rt.ID)
 					}
@@ -439,6 +483,7 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 				if m3RoleBuiltinTemplateActions(rt) {
 					ant.Button("编辑角色", ant.OnClick(func() {
 						if actions.OpenBuiltinTemplateEditor != nil {
+							sigs.clearRestoreConfirm()
 							sigs.requestScroll(sigs.effectiveScrollTarget(rt.ID))
 							actions.OpenBuiltinTemplateEditor(rt.ID)
 						}
@@ -446,19 +491,32 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 				}
 				ant.Button("编辑成员", ant.OnClick(func() {
 					if actions.OpenRoleEditor != nil {
+						sigs.clearRestoreConfirm()
 						sigs.requestScroll(sigs.effectiveScrollTarget(rt.ID))
 						actions.OpenRoleEditor(rt.ID)
 					}
 				}))
-				if canRestore {
+				if canRestore && sigs.pendingRestoreRole != rt.ID {
 					ant.Button("恢复默认", ant.OnClick(func() {
-						sigs.requestScroll(sigs.effectiveScrollTarget(rt.ID))
-						if actions.RestoreRoleDefault != nil {
-							actions.RestoreRoleDefault(rt.ID, "")
+						fresh := sigs.latestView(v)
+						sigs.clearRestoreConfirm()
+						if m3RoleRestoreDirtyBlocked(fresh.RoleEdit, rt.ID) {
+							// 既有脏草稿保护只拦新建草稿或目标角色自身脏稿：直接交给 controller 拦下并提示，
+							// 不打开确认、不发命令。其它角色脏稿不阻止恢复该角色（仍应走确认）。
+							sigs.requestScroll(sigs.effectiveScrollTarget(rt.ID))
+							if actions.RestoreRoleDefault != nil {
+								actions.RestoreRoleDefault(rt.ID, "")
+							}
+							return
 						}
+						sigs.pendingRestoreRole, sigs.pendingRestoreSource, sigs.pendingRestoreWorkspace = rt.ID, rt.Source, fresh.Workspace
+						sigs.refresh()
 					}))
 				}
 			})
+		}
+		if canRestore && sigs.pendingRestoreRole == rt.ID {
+			renderM3RoleRestoreConfirm(v, rt, actions, sigs)
 		}
 		if v.RoleDelete != nil && v.RoleDelete.RoleID == rt.ID {
 			renderM3RoleDeleteConfirm(*v.RoleDelete, actions)
@@ -467,6 +525,71 @@ func renderM3RoleRow(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *
 			renderM3RoleEditor(v, *v.RoleEdit, actions, sigs)
 		}
 	})
+}
+
+// renderM3RoleRestoreConfirm 渲染内置角色“恢复默认”的本地二次确认区：首次点击只设置 pendingRestore*，
+// 这里展示角色名/ID、当前生效覆盖层与工作区，并如实说明只删生效层（工作区优先于用户覆盖，可能回落）。
+// 确认才调用既有 RestoreRoleDefault；确认前用最新视图重新校验上下文/dirty，取消零命令。不是投影事实。
+func renderM3RoleRestoreConfirm(v M3View, rt RoleTemplateSummary, actions M3Actions, sigs *m3RoleTeamSignals) {
+	name := rt.Name
+	if name == "" {
+		name = rt.ID
+	}
+	ui.Column().Style(
+		style.Width(style.Fill), style.Gap(4), style.Padding(8),
+		style.Background(consoleBgSurface), style.Radius(8), style.BorderWidth(1), style.BorderColor(consoleBorder),
+	).Children(func() {
+		ant.Paragraph(fmt.Sprintf("待恢复默认：%s（%s）", name, rt.ID), ant.TextStrong())
+		ant.Paragraph("当前生效覆盖层："+m3RoleScopeText(rt.Source), ant.TextStrong())
+		if strings.TrimSpace(v.Workspace) != "" {
+			ant.Paragraph("当前工作区："+v.Workspace, ant.TextSecondary())
+		}
+		ant.Paragraph("确认后只删除该角色在当前生效层的覆盖文件（存在工作区覆盖时先删工作区层；否则删用户层）。若更低层仍有覆盖，会回落到该层并继续生效，可再次恢复默认。其它角色、其它层文件、已冻结会话与旧 run 不受影响；不调用 Engine。", ant.TextSecondary())
+		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Align(style.Center)).Children(func() {
+			ant.Button("确认恢复默认", ant.Danger(), ant.OnClick(func() {
+				fresh := sigs.latestView(v)
+				roleID := rt.ID
+				source := sigs.pendingRestoreSource
+				workspace := sigs.pendingRestoreWorkspace
+				if m3RoleRestoreDirtyBlocked(fresh.RoleEdit, roleID) {
+					// 待确认期间出现新建/同角色脏草稿：走既有保护，只提示不发送；待确认状态清除。
+					// 其它角色脏稿不阻止恢复该角色。
+					sigs.clearRestoreConfirm()
+					if actions.RestoreRoleDefault != nil {
+						actions.RestoreRoleDefault(roleID, "")
+					}
+					sigs.refresh()
+					return
+				}
+				freshRT := findRoleTemplateSummary(fresh.RoleTemplates, roleID)
+				stillRestorable := false
+				if freshRT != nil {
+					_, stillRestorable = m3RoleRowActions(*freshRT)
+				}
+				if freshRT == nil || !stillRestorable || freshRT.Source != source || fresh.Workspace != workspace {
+					// 上下文已变化（角色/覆盖层/工作区）：不发送，丢弃旧确认，回到最新视图重新选择。
+					sigs.clearRestoreConfirm()
+					sigs.refresh()
+					return
+				}
+				sigs.clearRestoreConfirm()
+				if actions.RestoreRoleDefault != nil {
+					actions.RestoreRoleDefault(roleID, "")
+				}
+				sigs.refresh()
+			}))
+			ant.Button("取消", ant.OnClick(func() {
+				sigs.clearRestoreConfirm()
+				sigs.refresh()
+			}))
+		})
+	})
+}
+
+// m3RoleRestoreDirtyBlocked 与 controller.RestoreRoleDefault 的脏草稿保护同口径：仅新建草稿或目标角色
+// 自身脏稿会阻止恢复默认；其它角色的脏稿保留但不阻止，不能被确认流程误当作阻断而绕过二次确认。
+func m3RoleRestoreDirtyBlocked(edit *RoleEditView, roleID string) bool {
+	return edit != nil && edit.Dirty && (edit.Create || edit.RoleID == roleID)
 }
 
 // renderM3RoleDeleteConfirm 渲染删除自定义角色的本地二次确认区：展示角色名/ID/作用域及影响范围，

@@ -134,10 +134,17 @@ func TestP47BuiltinTemplateTesterEditDisableReenableRestore(t *testing.T) {
 		t.Fatalf("重新启用后 Projection/RoleOptions 应恢复 analyst：rt=%+v opts=%v", rt, v.RoleOptions)
 	}
 
-	// 恢复默认：恢复初始 Name/Prompt/Enabled/Source builtin，清除 override。
+	// 恢复默认：先要求行内二次确认（首次点击零命令），确认后才恢复初始 Name/Prompt/Enabled/Source builtin。
 	p46TesterClickScrolling(t, tt, bump, "恢复默认")
+	if len(eng.cmds) != 2 {
+		t.Fatalf("首次点击恢复默认只应打开确认、不得发命令：%+v", eng.cmds)
+	}
+	if !tt.HasText("确认恢复默认") || !strings.Contains(strings.Join(tt.Texts(), "\n"), "待恢复默认：需求分析师（Tester改）（analyst）") {
+		t.Fatalf("首次点击恢复默认后应显示行内确认（角色/确认按钮）；texts=%v", tt.Texts())
+	}
+	p46TesterClickScrolling(t, tt, bump, "确认恢复默认")
 	if len(eng.cmds) != 3 || eng.cmds[2].Kind != "restore-role-default" {
-		t.Fatalf("Tester 点击恢复默认应发精确 restore-role-default：%+v", eng.cmds)
+		t.Fatalf("Tester 确认恢复默认应发精确 restore-role-default：%+v", eng.cmds)
 	}
 	v = c.View()
 	restored := p46UIFindRole(t, v.RoleTemplates, "analyst")

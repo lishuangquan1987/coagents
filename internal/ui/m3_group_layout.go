@@ -63,6 +63,7 @@ func renderM3GroupRoot(initial M3View, controller *M3Controller, actions M3Actio
 	}
 
 	openRoles := func(roleID string) {
+		roleSigs.clearRestoreConfirm()
 		panelSig.Set(m3GroupPanelRoles)
 		if roleID != "" && actions.OpenRoleEditor != nil {
 			roleSigs.requestScroll(roleSigs.effectiveScrollTarget(roleID))
@@ -230,6 +231,7 @@ func renderM3GroupRoleDock(snapshot func() M3View, actions M3Actions, roleSigs *
 						label += " · 已停用"
 					}
 					ant.Button(label, ant.Size(ant.Small), ant.OnClick(func() {
+						roleSigs.clearRestoreConfirm()
 						panelSig.Set(m3GroupPanelRoles)
 						if actions.OpenRoleEditor != nil {
 							roleSigs.requestScroll(roleSigs.effectiveScrollTarget(t.ID))

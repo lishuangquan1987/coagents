@@ -31,4 +31,4 @@
 - fallback 选项可重新点选但同值不触发 OnChange/Dirty/命令（口径同模型）；空 reason、Status 空、重复实例 ID 等异常投影未专项处理；Create 时 0 available 空 agent、空白 localID 的警告组合未补测；0 available 场景仅独立探针核对，未固化仓库测试。
 - 长期 backlog 保持：角色 UX 其它项（命名/默认范围/按成员动态更多交互/更广义用户化错误文案/O2 测试加严/角色动态折叠限行等）、自动工作流/自定义角色参与/一角色多 coder 写包并行/真窗真实多成员协作、CLI 陈旧文案/交付 minor；本轮无真窗/1024 新建真窗/其它窄尺寸专项真窗，上轮 CUA 锁未重试；未跑全仓/engine/workbench 全包/race/三端/完整产品门；外部 `AGENTS.md` 未纳入；Goal active 不 complete。
 
-**提交/交付：** 见证据目录 summary/observation/commit/final-git/push 日志（Round133 仍待补推；本轮提交见终稿）。
+**提交/交付：** 见证据目录 summary/observation/commit/final-git/push 日志终稿（Round134 提交 `0a9cce0` push attempt2 成功，`5c0ee71..0a9cce0`，HEAD=origin 0/0；Round133 `5a8d234` 随同送达（追记 `../round133-role-activity-guard-hints/round133-push-delivered-r13.txt`；Round134 证据见 Round134 目录 `round134-push-status.txt`/`round134-final-git-log.txt`）。
