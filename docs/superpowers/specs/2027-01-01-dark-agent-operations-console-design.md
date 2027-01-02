@@ -235,6 +235,13 @@
 - 验证要求：旧 HEAD `7e65654`+最终新测 overlay 应捕获跨角色/新建/恢复默认覆盖、Tester 切走/无编辑卡、孤儿无 Alert/编辑卡；新码 controller 与 Tester（含孤儿）通过；全量 UI（含 P49/P50）、R124/126/127/128/129、cmd 两包、build/vet/gofmt/diffcheck 通过。本轮仅 Tester offscreen。
 - 未修 backlog（见 Round130 计划）：自动工作流/一角色多 coder 写包并行/真窗真实多成员；角色 UX 其它项（O2/O3/命名/默认范围/按成员动态/用户化错误）、无真窗/其它窄尺寸/Notice 极长；顶部 CLI 陈旧文案与交付 minor；不得当已完成。
 
+## 19. 未保存角色草稿保护收尾：Dirty 优先于失效目标 + 实时滚动目标（Round 131）
+
+- 脏草稿守卫必须先于目标存在/模板 Error/能力/可恢复性校验：点已失效、加载失败或无法编辑的目标时，仍优先说明未保存草稿已保留、清掉旧待确认删除与旧提示、零命令，而不是只报目标错误；同角色同视图静默保留、跨视图/跨角色/新建/脏 Create 给对应 Notice。scope 参数非法仍在 Restore 最前校验；其它角色脏草稿不阻止恢复该内置默认，仍按目标真实状态校验并保留该草稿。Clean/保存/删除两阶段/会话切换/Close 不变。
+- 角色行/新建/恢复/角色动态/角色坞入口点击时通过根布局最新视图读取器计算有效重滚目标，不得依赖渲染闭包捕获的旧一帧草稿状态；未接线单元调用回退 requested。守卫与草稿赋值仍分两次取锁的理论并发间隙（UI 单线程）属已知观察项。
+- 测试捕获力须如实：旧 HEAD overlay 对 stale「新建」与脏目标优先级有效；stale 角色行与 restore 子测旧 HEAD PASS，不能单独防该入口接线回归/证明优先级；reviewer 探针验证新码同角色目标消失、脏 Create+restore 等情形，可选补强。
+- 真实窗口：本轮尝试受 CUA 句柄锁/新文件名未获批准限制未完成，不把尝试截图计为 Round128–131 真窗验收；1024×768 新建布局及真实桌面脏草稿状态/拦截/孤儿/重滚/Notice 仍待验证。其余 backlog 同 Round130（自动流/并行调度/真窗真实多成员/O2/O3/命名/默认范围/按成员动态/用户化错误/CLI 陈旧文案/交付 minor）保持；不得当已完成。
+
 ### 16.1 Round 128 v2 更正（reviewer-r128 Blocker；以本节为准）
 
 - v1 仅 Prompt 4→3 行，reviewer 首轮不通过（1 Blocker）：3 角色夹具下 1024 新建 Add 可点，但创建 1 个自定义角色后（4 模板）/4~10 角色时底部角色坞换行变高，Add 仍被盖住、Click 失败。最终 v2：长表单（Create/Custom）「添加成员」紧贴首屏顶部主操作条下方独立一行（仍 actions.AddRoleMember，不依赖下方成员区/坞高度）；长表单成员标题行不再重复 Add；短表单内置成员成员区标题行仍保留 Add；Prompt 保持 3 行（BuiltinTemplate 4 行不变）；底部只留保存范围/保存取消；其它语义/旧测试不变。新 1024 测试改用 10 角色投影（角色坞换行）验证 Add 完整位于管理角色/发送区上方且直接 Click 成功、草稿 1→2 行、零命令；Round128 targeted、Round127/126/124 回归、全量 UI、cmd 两包、build/vet/gofmt/diffcheck 全 PASS（validation v2 4509B `E9E6D5FF…`，本轮无真窗 CUA，仅 Tester offscreen）。Delta/剩余观察见 summary/observation；未修 backlog 同 Round128 计划（自动流/并行调度/真窗真实多成员/O2/O3/角色 UX/CLI 陈旧文案等），不得当已完成。
