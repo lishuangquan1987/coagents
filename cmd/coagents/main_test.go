@@ -35,20 +35,20 @@ func TestParseCLIBackendFlag(t *testing.T) {
 	globalDir := t.TempDir()
 	env := mapEnv(map[string]string{"COAGENTS_GLOBAL_DIR": globalDir})
 
-	t.Run("default backend is local", func(t *testing.T) {
+	t.Run("default backend is engine for M3", func(t *testing.T) {
 		cfg, err := parseCLI(nil, env)
 		if err != nil {
 			t.Fatalf("parseCLI: %v", err)
 		}
-		if cfg.backend != backendLocal || !cfg.scan || cfg.m1 || cfg.dir != "" || cfg.dataDir != "" {
-			t.Fatalf("默认应为 local/M3/scan=true 且无附加参数：%+v", cfg)
+		if cfg.backend != backendEngine || !cfg.scan || cfg.m1 || cfg.dir != "" || cfg.dataDir != "" {
+			t.Fatalf("默认应为 engine/M3/scan=true 且无附加参数：%+v", cfg)
 		}
 		if cfg.globalDir != globalDir || cfg.permissionModes != nil {
 			t.Fatalf("默认全局目录应来自 COAGENTS_GLOBAL_DIR、权限映射为空：%+v", cfg)
 		}
 	})
 
-	t.Run("engine is opt-in with data dir and flags", func(t *testing.T) {
+	t.Run("explicit engine keeps data dir and flags", func(t *testing.T) {
 		dataDir := filepath.Join(t.TempDir(), "engine-data")
 		config := mapEnv(map[string]string{
 			"COAGENTS_GLOBAL_DIR":           globalDir,
@@ -64,6 +64,16 @@ func TestParseCLIBackendFlag(t *testing.T) {
 		wantModes := map[string]string{"read-only": "ro-preset", "workspace-write": "rw-preset"}
 		if !reflect.DeepEqual(cfg.permissionModes, wantModes) {
 			t.Fatalf("权限映射 = %v, want %v", cfg.permissionModes, wantModes)
+		}
+	})
+
+	t.Run("local is explicit read-only opt-in", func(t *testing.T) {
+		cfg, err := parseCLI([]string{"-backend", "local"}, env)
+		if err != nil {
+			t.Fatalf("parseCLI: %v", err)
+		}
+		if cfg.backend != backendLocal || !cfg.scan || cfg.m1 || cfg.dir != "" || cfg.dataDir != "" {
+			t.Fatalf("显式 local 应为只读预览/M3/scan=true：%+v", cfg)
 		}
 	})
 
@@ -86,6 +96,19 @@ func TestParseCLIBackendFlag(t *testing.T) {
 		_, err := parseCLI([]string{"-m1", "-backend", "engine"}, env)
 		if err == nil {
 			t.Fatalf("-m1 -backend engine 应被拒绝")
+		}
+		if got := exitCode(err); got != 2 {
+			t.Fatalf("退出码 = %d, want 2: %v", got, err)
+		}
+		if !strings.Contains(err.Error(), "-m1 仅支持 -backend local") {
+			t.Fatalf("错误应明确说明 -m1 仅支持 local：%v", err)
+		}
+	})
+
+	t.Run("m1 alone requires explicit local backend", func(t *testing.T) {
+		_, err := parseCLI([]string{"-m1"}, env)
+		if err == nil {
+			t.Fatalf("-m1 未显式指定 -backend local 时应被拒绝，避免落入只读预览")
 		}
 		if got := exitCode(err); got != 2 {
 			t.Fatalf("退出码 = %d, want 2: %v", got, err)
@@ -225,7 +248,7 @@ func TestParseCLIEnvPermissionModes(t *testing.T) {
 	}
 }
 
-// TestRunHelpAndUsageErrors 验证 -h 退出 0 且帮助文案注明 opt-in；用法/backend/-m1 错误退出 2 并打印用法；
+// TestRunHelpAndUsageErrors 验证 -h 退出 0 且帮助文案说明默认 engine 与显式 local 预览；用法/backend/-m1 错误退出 2 并打印用法；
 // 环境解析错误退出 1 且不启动窗口/后端。
 func TestRunHelpAndUsageErrors(t *testing.T) {
 	var out bytes.Buffer
@@ -233,7 +256,11 @@ func TestRunHelpAndUsageErrors(t *testing.T) {
 		t.Fatalf("-h 退出码 = %d, want 0（输出：%s）", code, out.String())
 	}
 	help := out.String()
-	for _, want := range []string{"用法: coagents", "opt-in", "桌面单实例锁", "desktop.lock", "第二实例", "-backend", "local", "engine", "-data-dir", "-dir", "-m1", "-scan"} {
+	for _, want := range []string{
+		"用法: coagents", "默认使用真实 Engine", "显式 opt-in 的旧 M1/只读预览", "不支持配置角色成员",
+		"桌面单实例锁", "desktop.lock", "第二实例", "-backend", "local", "engine", "-data-dir", "-dir",
+		"-m1", "须同时指定 -backend local", "-scan",
+	} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("帮助文本缺少 %q：\n%s", want, help)
 		}
@@ -256,6 +283,14 @@ func TestRunHelpAndUsageErrors(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "-m1 仅支持 -backend local") {
 		t.Fatalf("-m1 engine 输出应说明组合被拒绝：\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"-m1"}, &out); code != 2 {
+		t.Fatalf("-m1 未显式指定 local 退出码 = %d, want 2", code)
+	}
+	if !strings.Contains(out.String(), "-m1 仅支持 -backend local") {
+		t.Fatalf("-m1 未显式指定 local 输出应说明需要 -backend local：\n%s", out.String())
 	}
 
 	out.Reset()
@@ -297,7 +332,7 @@ func TestRunEngineFailsClosedWithoutDriversAndReleasesDesktopLock(t *testing.T) 
 		t.Fatalf("无可用驱动时退出码 = %d, want 1（输出：%s）", code, out.String())
 	}
 	text := out.String()
-	for _, want := range []string{"coagents -backend engine 启动失败", "coagents-cli scan", "校准证书"} {
+	for _, want := range []string{"coagents Engine 后端启动失败", "coagents-cli scan", "校准证书"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("启动失败输出缺少 %q：\n%s", want, text)
 		}
@@ -328,6 +363,33 @@ func TestRunEngineFailsClosedWithoutDriversAndReleasesDesktopLock(t *testing.T) 
 	}
 	if len(entries) != 0 {
 		t.Fatalf("无驱动启动失败不应写出 run/session：%v", entries)
+	}
+}
+
+// TestRunDefaultsToEngineAndFailsClosedWithoutDrivers 验证不传 -backend 时走 engine 而非只读 local：
+// 无可用驱动与发现缓存时必须在启动窗口前失败，并留下 engine 错误提示；不能创建 LocalEngine 的 runs。
+func TestRunDefaultsToEngineAndFailsClosedWithoutDrivers(t *testing.T) {
+	isolateHome(t)
+	globalDir := t.TempDir()
+	dataRoot := t.TempDir()
+	t.Setenv("COAGENTS_GLOBAL_DIR", globalDir)
+	t.Setenv("COAGENTS_DSH_PERMISSION_MODES", "")
+	var out bytes.Buffer
+	code := run([]string{"-data-dir", dataRoot, "-scan=false"}, &out)
+	if code != 1 {
+		t.Fatalf("默认后端无可用驱动时退出码 = %d, want 1（输出：%s）", code, out.String())
+	}
+	text := out.String()
+	for _, want := range []string{"coagents Engine 后端启动失败", "coagents-cli scan", "校准证书"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("默认引擎启动失败输出缺少 %q：\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "用法: coagents") {
+		t.Fatalf("启动期失败不是用法错误，不应打印用法：\n%s", text)
+	}
+	if _, err := os.Stat(filepath.Join(globalDir, "runs")); !os.IsNotExist(err) {
+		t.Fatalf("默认 engine 启动失败不应创建 LocalEngine 的 <GlobalDir>/runs：err=%v", err)
 	}
 }
 

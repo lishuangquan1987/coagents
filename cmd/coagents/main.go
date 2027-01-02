@@ -1,5 +1,5 @@
 // Command coagents 启动 Coagents 原生桌面主窗口（默认 M3 群聊工作台，mygo-antdesign v2）。
-// 默认 -backend local 沿用 LocalEngine；-backend engine 是 opt-in 的真实 Engine 后端。
+// M3 默认使用真实 Engine 后端（-backend engine）；-backend local 仅保留为显式选择的旧 M1/只读预览。
 package main
 
 import (
@@ -58,13 +58,14 @@ type cliFlags struct {
 	dataDir string
 }
 
-// usageText 返回 coagents 的帮助文本（含 -backend engine 的 opt-in 说明与全部 flag）。
+// usageText 返回 coagents 的帮助文本（默认 engine、显式 -backend local 只读预览说明与全部 flag）。
 func usageText() string {
 	fs, _ := newFlagSet()
 	var b strings.Builder
 	b.WriteString("用法: coagents [flags]\n\n")
-	b.WriteString("Coagents 原生桌面工作台。默认 -backend local 沿用 LocalEngine；-backend engine 是 opt-in 的真实 Engine\n")
-	b.WriteString("（多角色调度/持久化 feed），需要可用校准驱动；无可用驱动时启动失败（exit 1）。\n\n")
+	b.WriteString("Coagents 原生桌面工作台。默认使用真实 Engine 后端（-backend engine；多角色调度/持久化 feed），\n")
+	b.WriteString("需要可用校准驱动；无可用驱动时启动失败（exit 1）。\n")
+	b.WriteString("-backend local 仅为显式 opt-in 的旧 M1/只读预览，不支持配置角色成员或真实协同。\n\n")
 	b.WriteString("桌面单实例锁：<GlobalDir>/locks/desktop.lock（local/engine 两种后端都会获取；同一 GlobalDir 的第二实例拒绝启动，exit 1）。\n\n")
 	b.WriteString("Flags:\n")
 	fs.SetOutput(&b)
@@ -78,10 +79,10 @@ func newFlagSet() (*flag.FlagSet, *cliFlags) {
 	fs := flag.NewFlagSet("coagents", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
-	fs.StringVar(&f.backend, "backend", backendLocal, "后端：local（默认，LocalEngine）或 engine（opt-in 的真实 Engine；需要可用校准驱动）")
+	fs.StringVar(&f.backend, "backend", backendEngine, "后端：engine（默认，真实 Engine；需要可用校准驱动）或 local（显式只读预览/旧 M1）")
 	fs.StringVar(&f.dataDir, "data-dir", "", "engine 后端的数据根（默认 <用户配置目录>/Coagents/engine，Linux 为 coagents/engine；仅 -backend engine 使用）")
 	fs.StringVar(&f.dir, "dir", "", "启动后自动打开的 Git 工作区目录（可选）")
-	fs.BoolVar(&f.m1, "m1", false, "使用旧版 M1 单页视图（默认启动 M3 群聊视图；仅支持 -backend local）")
+	fs.BoolVar(&f.m1, "m1", false, "使用旧版 M1 单页视图（须同时指定 -backend local；默认启动 M3 群聊工作台）")
 	fs.BoolVar(&f.scan, "scan", true, "首次无 agents.json 缓存时自动扫描本地 agent 驱动")
 	return fs, f
 }
@@ -107,7 +108,7 @@ func parseCLI(args []string, getenv func(string) string) (cliConfig, error) {
 		return cliConfig{}, &exitError{code: 2, err: fmt.Errorf("-backend 只接受 local 或 engine，收到 %q", f.backend)}
 	}
 	if f.m1 && f.backend == backendEngine {
-		return cliConfig{}, &exitError{code: 2, err: errors.New("-m1 仅支持 -backend local；engine 后端只提供 M3 视图")}
+		return cliConfig{}, &exitError{code: 2, err: errors.New("-m1 仅支持 -backend local；请显式指定 -backend local -m1 启动旧版 M1 视图（默认 engine 仅提供 M3）")}
 	}
 	if getenv == nil {
 		getenv = os.Getenv
@@ -200,7 +201,7 @@ func runApp(cfg cliConfig, output io.Writer) (err error) {
 			AutoScan:        cfg.scan,
 		})
 		if oerr != nil {
-			return fmt.Errorf("coagents -backend engine 启动失败: %w", oerr)
+			return fmt.Errorf("coagents Engine 后端启动失败: %w", oerr)
 		}
 		defer func() {
 			if cerr := app.Close(); cerr != nil {
@@ -220,7 +221,7 @@ func runApp(cfg cliConfig, output io.Writer) (err error) {
 		return nil
 	}
 
-	// 默认 local：保留既有 LocalEngine 逻辑，仅增加显式 GlobalDir/PermissionModes 与桌面锁。
+	// 显式 -backend local：仅保留旧 M1/只读预览的 LocalEngine 逻辑，不默认进入。
 	local := ui.NewLocalEngine(ui.LocalEngineOptions{
 		AutoScan:        cfg.scan,
 		GlobalDir:       cfg.globalDir,

@@ -123,7 +123,7 @@ func swapReadEngineSessions(t *testing.T, fn func(string) (workbench.EngineSessi
 
 // TestCLIHelpDocumentsEnginePathDataRootLockAndReadOnly 锁定新 help 契约：真实 Engine/OpenEngineApp、
 // -data-dir/-scan/-timeout、默认共享数据根与 .engine.lock 互斥、不同根并行、sessions 只读可并发、
-// 只读默认角色限制、LocalEngine 归档不触碰、桌面默认 -backend local 不变、scan/probe/doctor 控制面不变。
+// 只读默认角色限制、LocalEngine 归档不触碰、桌面 M3 默认 engine 且 local 仅显式只读预览、scan/probe/doctor 控制面不变。
 func TestCLIHelpDocumentsEnginePathDataRootLockAndReadOnly(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := run([]string{"-help"}, &out, &errBuf); code != 0 {
@@ -154,7 +154,8 @@ func TestCLIHelpDocumentsEnginePathDataRootLockAndReadOnly(t *testing.T) {
 		"没有持久化 Engine 会话",
 		"orphan-runs",
 		"session-missing",
-		"桌面 coagents 默认仍为 -backend local",
+		"桌面 coagents 的 M3 默认使用真实 Engine",
+		"-backend local 仅为显式只读预览/旧 M1",
 		"scan/probe/doctor 保持原控制面实现",
 	} {
 		if !strings.Contains(help, want) {

@@ -20,9 +20,9 @@
 // 实例绑定（失败不调用 Engine、草稿保留），每次续聊前由 driverboot.ValidateBindings 复核冻结绑定；
 // M3StepDetail 的真实 step 路由如实投影该 step 的 StopFacts（Unknown 保留，不伪造停止证明）。
 //
-// 它不是默认生产后端：桌面/CLI 运行路径仍由 ui.LocalEngine 提供；P2 尚未接真实驱动（Runner 由构造
-// Engine 的调用方提供）与 cmd 装配。草稿/工作区/最近目录只存在内存，重启不保留；命令 ID 确定性生成，
-// 由 Engine 幂等账本与版本号保证重放语义。
+// 桌面 M3 的默认启动（-backend engine）使用真实 Engine 与此 Backend；显式 -backend local 才走
+// ui.LocalEngine（旧 M1/只读预览）。真实 Runner 由构造 Engine 的调用方经 driverboot 装配。
+// 草稿/工作区/最近目录只存在内存，重启不保留；命令 ID 确定性生成，由 Engine 幂等账本与版本号保证重放语义。
 //
 // 所有权：Backend 不拥有 Engine，也不关闭 Engine；调用方负责在退出时调用 eng.Close()。
 // Backend 自身没有常驻文件句柄；每次只读查询都重新读取 Engine 最新投影，并按 ep.Version + 相关文件

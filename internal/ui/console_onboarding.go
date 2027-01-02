@@ -81,7 +81,7 @@ func renderConsoleOnboardingBanner(title, body string, accent style.Color) {
 
 // renderConsoleOnboarding 渲染无工作区时的居中引导卡：一句话价值说明 + 三步协作流程
 // （打开 Git 工作区 → 配置角色/实例 → 发起会话）+ 工作区目录输入 /「选择文件夹…」/
-// 「打开工作区」。engine 后端显示完整三步说明；默认 LocalEngine 后端只把第 1 步作为本窗口可执行
+// 「打开工作区」。engine 后端显示完整三步说明；显式 -backend local 的 LocalEngine 预览后端只把第 1 步作为本窗口可执行
 // 动作，第 2/3 步显式标注“需 engine 后端”并指向下方启动命令，不暗示当前窗口可配置角色或协同运行。
 // LocalEngine 额外展示只读引导与精确启动命令（等宽）；错误经真实 Notice 在卡片顶部就近显示，
 // 保证最小窗口 640×560 点击打开失败时首屏可见。所有业务操作只经 M3Actions 回调到 Controller，

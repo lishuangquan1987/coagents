@@ -4,7 +4,7 @@
 // store → driverboot → AgentRunner/Engine → Backend）新建会话并等待真实终态，sessions 只读
 // <DataRoot>/sessions 与 runs 的持久事实；两者都不再使用 ui.LocalEngine，也不读写 LocalEngine 的
 // <GlobalDir>/runs 归档。scan/probe/doctor 仍保留原控制面实现（LocalEngine/discovery）。
-// 桌面 coagents 默认仍为 -backend local，不因本工具而改变；-backend engine 为桌面显式 opt-in。
+// 桌面 coagents 的 M3 默认使用真实 Engine（-backend engine），不因本工具而改变；-backend local 仅为显式只读预览/旧 M1。
 // P7e 起：若自动派发的工作包尚未全部合并发布（例如已审阅通过停在 PkgPassed 等待人工确认合并），run 返回
 // outcome=awaiting-merge（不调用 run.finish、不误报 completed、不打印 Final），stderr 列出未发布包
 // ID[status] 并提示通过桌面/后续入口人工确认合并；exit 非零。awaiting 条件：存在未发布包、无
@@ -80,7 +80,7 @@ const usageText = `Coagents 命令行运维工具
   -help, -h  显示本帮助并退出（退出码 0）
 
 说明:
-  桌面 coagents 默认仍为 -backend local（LocalEngine）；run/sessions 切 Engine 不改变桌面默认。
+  桌面 coagents 的 M3 默认使用真实 Engine（-backend engine）；-backend local 仅为显式只读预览/旧 M1，不能配置角色成员。
   scan/probe/doctor 保持原控制面实现与语义不变（仅 run/sessions 走真实 Engine）。
 `
 

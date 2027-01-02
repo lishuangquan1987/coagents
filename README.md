@@ -4,6 +4,19 @@
 
 > 状态：核心实现已落地——M3 深色任务控制台、三角色编排、真实 DSH 协同、自动审阅/合并/终验与 main=auto 均已有实现与证据。真实三角色 × 每角色 1 个 DeepSeek Harness Agent 的计算器 E2E 已跑通并通过逐 AC 终验（见 [验收记录与复跑手册](docs/superpowers/real-calculator-e2e-runbook.md)）；M1 多厂商 real-entry、真窗等产品门仍 BLOCKED，详见[路线图](#路线图) 和[设计文档](docs/design.md)。
 
+## 启动
+
+在仓库根目录执行（M3 默认使用可配置角色与成员的真实 Engine 后端）：
+
+```powershell
+$env:GOTOOLCHAIN='local'; $env:CGO_ENABLED='0'; $env:GOPROXY='off'
+go run ./cmd/coagents -dir "E:\path\to\your-git-repo"
+```
+
+- 需要本机已有可用且已校准的 Agent CLI；首次发现/校准与 DSH 权限映射（`COAGENTS_DSH_PERMISSION_MODES`）等前置步骤见 [真实计算器 E2E 复跑手册](docs/superpowers/real-calculator-e2e-runbook.md)。没有可用驱动时默认启动会明确报错退出，不会静默进入只读模式。
+- `-data-dir` 可指定 Engine 数据目录（默认 `<用户配置目录>/Coagents/engine`）；通过 `-dir` 打开工作区，或在界面顶部「设置」里打开/切换 Git 工作区后新建会话。
+- `-backend local` 仅用于旧版 M1 或显式只读预览（例如 `go run ./cmd/coagents -backend local`；旧版 M1 须同时指定 `-backend local -m1`），不支持配置角色成员或运行真实协同。它不是默认后端。
+
 ## 为什么是它
 
 - **零账号**：打开即用。不登录、不注册、不做云端账号体系；模型凭证完全沿用各 CLI 自己的登录状态，Coagents 不读、不存 Key。

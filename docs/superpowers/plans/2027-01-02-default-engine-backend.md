@@ -1,0 +1,32 @@
+# Coagents — Round121：M3 默认改用可编辑的真实 Engine 后端（local 仅显式只读预览）
+
+> **面向 AI 代理的工作者：** 本计划记录用户反馈、实现、测试、审核与交付；步骤用复选框（`- [ ]`）跟踪，未完成项明确列出，不冒充完成。
+
+**用户反馈（2027-01-02 10:04 +08:00）：** 新建会话后找不到为角色添加 agent 的入口。复核当时运行的 `coagents` 进程：父进程命令为 `go run .\cmd\coagents\`，未带 `-backend`，按旧默认进入 `LocalEngine`（顶栏「本地只读」；角色只读展示，无「编辑成员 / 添加成员」）。用户随后指出：「默认是要人可以修改的呀。为什么有只读后端呢？让人很容易误解」。
+
+**目标/契约：** M3 默认启动即真实 Engine 后端（`-backend engine`，可配置角色与成员）；`-backend local` 仅保留为显式 opt-in 的旧 M1/只读预览，不再默认进入。默认 Engine 必须有可用且已校准的本机 Agent CLI；没有时 fail-closed（exit 1，提示 `coagents-cli scan`/校准证书），不得静默回退 local 只读。`local` 不删除（旧 M1、既有 UI 测试/预览仍依赖），但它仍不能配置成员并保留既有只读引导，仅在用户显式选择时出现。`-m1` 仅支持 local，须显式写 `-backend local -m1`。不改角色/成员编辑能力、Engine 协议/状态机、权限、UI 布局或业务命令。
+
+**实现范围：**
+- `cmd/coagents/main.go`：`newFlagSet` 的 `-backend` 默认值 `backendEngine`；usage/flag 文案改为「默认使用真实 Engine；local 为显式只读预览/旧 M1」；`-m1` 未显式指定 local 时 exit 2（提示须 `-backend local -m1`），显式 `-backend local` 仍可进入 M3 只读预览；Engine 启动失败前缀改为 `coagents Engine 后端启动失败: ...`；显式 local 分支注释同步。未新增/删除 flag，未改 `-data-dir/-dir/-scan` 语义与 Engine/local 启动流程。
+- `cmd/coagents-cli/main.go`：仅修正文件注释与 `-help` 中「桌面 coagents 默认仍为 -backend local」的过时说明；CLI 本体的 run/sessions/scan/probe/doctor 行为不变。
+- `README.md`：新增「启动」小节：默认 `go run ./cmd/coagents -dir "<git-repo>"` 即 Engine（可配置角色与成员）、需可用且已校准 CLI、无驱动 fail-closed；`-backend local` 仅旧 M1/显式只读预览（`-backend local -m1`），不是默认后端；并补首次发现/校准与 DSH 权限映射（`COAGENTS_DSH_PERMISSION_MODES`）前置步骤的 runbook 链接。
+- 测试：`cmd/coagents/main_test.go` 改默认断言为 engine，新增显式 local opt-in、`-m1` 单独使用被拒、默认无驱动 fail-closed（不创建 LocalEngine runs）；`cmd/coagents-cli/main_test.go` 更新 help 断言。未改 UI/角色/成员/自动合并/权限任何业务测试或实现。
+- 评审 M-1 修复（纯注释，无行为）：`internal/workbench/backend.go` 文件头改为「桌面 M3 默认启动（-backend engine）使用真实 Engine 与此 Backend；显式 -backend local 才走 ui.LocalEngine（旧 M1/只读预览）；Runner 由构造 Engine 的调用方经 driverboot 装配」；`internal/ui/console_onboarding.go` 注释改为「显式 -backend local 的 LocalEngine 预览后端」。`README.md` 前置步骤见上。
+- 文档：本计划 + spec §9 + `docs/design.md` §133 + `docs/superpowers/HANDOFF.md` §15.114 + `docs/acceptance/m3.md` Round121。
+
+**验证：**
+- 红测（旧 HEAD `92fdc3a` 代码 + 新测试文件，detached worktree）：`cmd/coagents` parse/help FAIL exit1（默认仍是 local；帮助缺新文案；`-m1` 单独未拒绝），`cmd/coagents-cli` help FAIL exit1；`round121-red-test.log` 2109B `2BCBF4B544C660CB2D69AA50F4989B900C0400698E99D2C5DF2B904903AA12D1`。
+- 最终验证：`round121-validation.log` **13673B / `1777822C3EEC9392D402590505921431B9157445A6DC5163616918B3C386B77C`**（6 Go 源/测试 + README 指纹；wall61.42s）：`gofmt -l` 6 文件无输出 exit0；`go build -buildvcs=false ./...` exit0 6.64s；`go vet ./cmd/coagents ./cmd/coagents-cli ./internal/ui ./internal/workbench` exit0 5.51s；`git diff --check HEAD` exit0；`go test ./cmd/coagents ./cmd/coagents-cli -count=1 -timeout 4m -v` exit0（**19 顶层 PASS / 0 FAIL**，ok0.569s/ok6.277s，wall9.6s；含默认 engine/显式 local/`-m1`/默认 fail-closed/帮助）；全量 `internal/ui` exit0（ok30.037s，wall38.06s）；构建真实二进制 `%TEMP%\coagents-r121.exe` 27900928B `E6D5C3118960799CCF2C232CA232CEB91BA61D95E10E2FE429BF078816A33726`，`-h` exit0（`round121-help.txt` 1372B `CEB0609B1D3EF18968B14241E961362990A2D6105C64EF45F016FB1CD223972E`，显示默认 engine/local 只读预览、`-m1` 须显式 local），`-m1` 单独 exit2（stderr 说明须 `-backend local -m1`）。（v1 早期日志 13259B `8BC83B37…` 的 wall80.04s 数值已被最终日志取代；最终 README 6255B `E6961FE6…` 含前置 runbook 链接。）
+- 黑盒 `round121-default-nodriver.log` 1151B `183C2B2E0A72740A10DA9C24DEE03238EA1C107D82262601C789ACD95AED385D`：构建二进制**不传 -backend**、隔离 `COAGENTS_GLOBAL_DIR`、空缓存 `-scan=false` 实际进程 exit1（0.43s），stderr 为 `coagents Engine 后端启动失败: ... no usable agent driver ... coagents-cli scan ... 校准证书 ...`、stdout 空；未创建 LocalEngine runs（engine 数据根被初始化为空 runs 目录，无 session/run）。未跑全仓/engine/workbench 全包/race/三端/真实 DSH、未开新真窗。
+- 事实核对（时间点，最终 observation 为准）：10:30 前后复核时用户旧 local 窗口 pid2692（10:02 启动的 `go run`）在运行；10:45:27 复核已无 coagents 进程、pid2692 已不存在；当时锁内容为 pid33740（10:37:47 的 `%TEMP%\go-build1166297474\...\coagents.exe` go run 风格），该进程已不在；10:52:57 复核仍无 coagents 进程，锁又被另一次 10:49:43 的外部 go run（pid30188，`%LOCALAPPDATA%\go-build\0d\...\coagents.exe`）覆盖，该进程也不在；10:52:18 主控 `FileShare.None` 探针确认两锁 `OS_LOCK_FREE=True`（遗留文件不阻塞）。这两次 go run **均非本轮发出**（本轮未调用 CUA、未用 `go run ./cmd/coagents` 开窗；仅 go test/gofmt/vet/build、构建二进制 -h/-m1 与隔离环境无驱动黑盒），来源/是否成功未确认（可能为外部/用户关闭旧窗后重启）；engine runs/ledger 未变。本轮不杀进程、不再开新真窗；不声称用户旧窗仍占锁、必须关闭 pid2692 或这些外部启动的成功/失败。另有：本机 `~/.coagents/agents.json` 已有 `dsh-native-8ac93cae` available（校准证书存在）；默认 engine 数据根 `<APPDATA>/Coagents/engine` 可只读列出旧 session `ws-1`（`coagents-cli sessions` exit0）。
+
+**审核/交付：**
+- [x] 全新只读 `reviewer-r121` 首轮：**通过（无阻塞 C/I；0C/0I/1M/4O）**。独立核验红测两命令 FAIL、绿测 gofmt/build/vet exit0、cmd 19 顶层 PASS、全量 UI PASS、无 `-backend` 黑盒 exit1 且无 LocalEngine runs/无进程；10 文件源码/测试/README 与证据哈希、四份证据、R114 交付 clean/main `316ff2a`/go test exit0/engine-state `5736F253…`/verdict 7/7 pass 与 R114/R98–R120 证据未改均相符；确认 10:37:47/10:49:43 两次外部 go run 与本轮无关（详见 observation）。**M-1（非阻塞、过时注释）已修**：`internal/workbench/backend.go` 与 `internal/ui/console_onboarding.go` 注释、README 前置链接；待 delta 复核。**O-3 已顺手补** README 前置 runbook 链接 + `COAGENTS_DSH_PERMISSION_MODES`。其余 O 保留/未采纳：O-1 fail-closed 新测未加 engine runs 为空/锁重取断言（既有显式 engine fail-closed 测试已覆盖锁释放，黑盒确认无 LocalEngine runs/engine 空 runs）；O-2 未常驻 flag 拼写/顺序矩阵（默认/显式/`-m1` 关键组合已测）；O-4 未归档 AutoScan=true 无驱动黑盒（reviewer 独立验证首次 9.77s exit1、缓存后 0.37s exit1；本轮归档的是 `-scan=false` 黑盒）。
+- [x] delta 复核：**通过（0C/0I/0M；无新 C/I/M）**。同 `reviewer-r121` 核对 M-1 两注释（纯注释，`3/3`、`1/1` numstat，无执行语句）、README 前置 runbook/`COAGENTS_DSH_PERMISSION_MODES` 链接属实；最终验证 13673B `1777822C…`/6 Go+README 指纹/help 1372B `CEB0609B…`/二进制同 hash/12 文件范围与文档一致；M-1、O-3 关闭，O-1/O-2/O-4 保留非阻塞可选残余；文档终稿已回填。
+- [x] 提交并尝试推送：最终 **12 文件**（6 tracked Go：`cmd/coagents/main.go`+测试、`cmd/coagents-cli/main.go`+测试、`internal/workbench/backend.go`、`internal/ui/console_onboarding.go`；README；新计划；docs 4：HANDOFF/design/m3/spec；不含外部 `AGENTS.md`）；确切 staged/提交/push 结果见本轮证据终稿。
+
+**说明/边界：**
+- 本轮不删除 `local` 只读后端：它仍是旧 M1（`-m1` 须显式 `-backend local`）、既有 UI 测试与预览的显式入口；仅取消默认地位，并在帮助/README/启动失败中明确它不能配置角色成员、不是默认。
+- 尚未在最终源码上用默认命令新开真实窗口验证：多次复核均无 coagents 进程，锁文件被未确认的外部 go run（10:37:47 pid33740、10:49:43 pid30188）覆盖，进程均不在且 10:52:18 OS 锁探针为 free；本轮未由自己开窗，也不声称这些外部启动的成功或失败。R120 已用真实窗口验证 Engine 后端的 D1 角色成员编辑路径；本轮以解析/帮助/无驱动 fail-closed 测试、黑盒二进制与 `-h`/`-m1` 验证路由；如用户重启后仍异常再实窗排查。
+- Goal 已在 rev28 标记 complete；本轮是后续用户反馈修复，不重开 Goal。
+- 残余：只读 local 后端仍存在（显式选择时），仍不能配置成员；默认 engine 无驱动时 exit1 而非进入界面；未跑全仓/engine/workbench 全包/race/三端/真实 DSH/新真窗；`m3.real-window` 完整门、`m1 real-*` 仍 BLOCKED；R114/R98–R120 证据未改；外部 `AGENTS.md` 未纳入。
